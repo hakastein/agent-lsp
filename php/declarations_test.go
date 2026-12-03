@@ -105,6 +105,14 @@ func TestDefinitionOfNames(t *testing.T) {
 		{"class at its declaration", place{"src/Shop/Cart.php", "Cart implements"},
 			[]string{"root src/Shop/Cart.php:13:13 Cart"}},
 		{"class declared nowhere", place{"src/app.php", "Missing()"}, nil},
+		{"class with a typed constant and property hooks", place{"src/app.php", "Coupon()"},
+			[]string{"root src/Shop/Coupon.php:6:7 Coupon"}},
+		{"method after a property with hooks and a default value, called on new without parentheses",
+			place{"src/app.php", "format()"}, []string{"root src/Shop/Coupon.php:30:21 format"}},
+		{"class in the type of a class constant", place{"src/Shop/Coupon.php", "Amount ZERO"},
+			[]string{"root src/Shop/Amount.php:5:7 Amount"}},
+		{"class of the stubs with typed constants", place{"src/app.php", `\ReflectionClass`},
+			[]string{"std Reflection/ReflectionClass.php:16:7 ReflectionClass"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -216,6 +224,17 @@ func TestSymbols(t *testing.T) {
 			"interface Countable: root web/Client.php:9:11 Countable",
 			"interface Countable: std Core/Core_c.php:736:11 Countable",
 		}},
+		{"Coupon", []string{"class Coupon: root src/Shop/Coupon.php:6:7 Coupon"}},
+		{"Coupon::LIMIT", []string{"classconst Coupon::LIMIT: root src/Shop/Coupon.php:8:22 LIMIT"}},
+		{"ReflectionClass", []string{"class ReflectionClass: std Reflection/ReflectionClass.php:16:7 ReflectionClass"}},
+		{"ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE", []string{
+			"classconst ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE: std Reflection/ReflectionClass.php:54:22 " +
+				"SKIP_INITIALIZATION_ON_SERIALIZE",
+		}},
+		{"IntlListFormatter", []string{
+			"class IntlListFormatter: std intl/IntlListFormatter.php:6:13 IntlListFormatter",
+		}},
+		{`Relay\KeyType`, []string{"enum KeyType: std relay/KeyType.php:8:6 KeyType"}},
 		{"Contracts", nil},
 		{"Nowhere", nil},
 	}
@@ -254,6 +273,13 @@ func TestOutline(t *testing.T) {
 			"method Loggable::log: root src/Shop/Util/functions.php:19:21 log",
 			"enum Suit: root src/Shop/Util/functions.php:24:6 Suit",
 			"classconst Suit::Hearts: root src/Shop/Util/functions.php:26:10 Hearts",
+		}},
+		{"src/Shop/Coupon.php", []string{
+			"class Coupon: root src/Shop/Coupon.php:6:7 Coupon",
+			"classconst Coupon::LIMIT: root src/Shop/Coupon.php:8:22 LIMIT",
+			"classconst Coupon::ZERO: root src/Shop/Coupon.php:9:26 ZERO",
+			"method Coupon::__construct: root src/Shop/Coupon.php:25:21 __construct",
+			"method Coupon::format: root src/Shop/Coupon.php:30:21 format",
 		}},
 		{"vendor/acme/lib/src/Client.php", []string{"class Client: vendor vendor/acme/lib/src/Client.php:5:7 Client"}},
 		{"composer.json", nil},

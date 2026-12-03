@@ -10,3 +10,5 @@ Shop\Util\money(3);
 echo strlen(PHP_VERSION), hex2bin('00');
 new \DateTime();
 new Missing();
+echo new \Shop\Coupon()->format();
+new \ReflectionClass('Shop\Coupon');

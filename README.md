@@ -194,9 +194,9 @@ one the top of the git checkout — is left to the program, as the module root o
   constant is its class without the namespace. Properties are not indexed.
 - A name of a class, a function or a constant resolves by the namespace and the `use` statements of its file, as in
   PHP: in `new`, `extends`, `implements`, trait `use`, `instanceof`, `catch`, static calls, class constants and
-  `::class`, types of parameters, returns and properties (also unions and intersections), attributes, function
-  calls, constants, and the names of `use` statements. An unqualified function or constant in a namespace that no
-  `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop` is
+  `::class`, types of parameters, returns, properties and class constants (also unions and intersections), attributes,
+  function calls, constants, and the names of `use` statements. An unqualified function or constant in a namespace that
+  no `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop` is
   `Shop\strlen` when that is declared, `strlen` otherwise.
 - Declarations come from the root, its `vendor/` directory and the stubs of the standard library (below); `Origin`
   is `""`, `"vendor"` or `"std"`. A declaration holds its range from its first attribute, modifier or keyword, its
@@ -213,16 +213,18 @@ one the top of the git checkout — is left to the program, as the module root o
 
 A method call is resolved when its receiver class is known from the code around it:
 
-- `(new Cart())->add()` and `(new Cart())?->add()`, anywhere, also at the top level of a file;
+- `(new Cart())->add()`, `new Cart()->add()` and `(new Cart())?->add()`, anywhere, also at the top level of a file;
 - `$cart->add()` inside a function, method or closure body where every assignment to `$cart` in that body is
   `new Cart(...)` of one class, the first of them comes before the call and nothing can bind `$cart` to another
   value. An arrow function sees the variables of its parent; a closure sees those it imports with `use` by value.
   Such a variable is known when, following the chain of arrow functions and `use` captures outward, it comes from a
   function, method or closure body where it is known; a chain that reaches the top level of the file gives an
   unknown variable.
-- A variable at the top level of a file is never known, also inside an arrow function or a closure that takes it
-  from there. A superglobal (`$GLOBALS`, `$_SERVER`, `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_SESSION`,
-  `$_REQUEST`, `$_ENV`, case-sensitive) is never known in any scope.
+- A variable at the top level of a file or in a class-like body outside a method, function or closure (such as a
+  property hook) is never known, also inside an arrow function or a closure that takes it from there; a class-like body
+  (from `{` to `}`, including an anonymous class) does not see or spoil variables of an enclosing function or method,
+  while arguments of `new class($x)` stay in the enclosing scope. A superglobal (`$GLOBALS`, `$_SERVER`, `$_GET`,
+  `$_POST`, `$_FILES`, `$_COOKIE`, `$_SESSION`, `$_REQUEST`, `$_ENV`, case-sensitive) is never known in any scope.
 - Any other write makes the variable unknown: another assignment, a compound assignment, `++`/`--`, a parameter,
   `foreach` (also by reference), `list(...)` and `[...]` destructuring (also with keys), `catch`, `global`,
   `static`, `unset`, a reference (`$y = &$x`, `use (&$x)`), and passing it as an argument (the parameter may be by
@@ -285,12 +287,19 @@ with each next root of the same files, such as a worktree; most of it is declara
 
 PHP is parsed by a fork of `github.com/VKCOM/php-parser` that `go.mod` puts in place with `replace`. Go applies
 `replace` only in the main module, so a program that imports agent-lsp copies that `replace` line into its own
-`go.mod`; without it the program is built with the upstream parser, which loses a class named `Enum` and strings
-with the `b` prefix.
+`go.mod`:
 
-The parser does not parse the syntax of PHP 8.3 and 8.4, such as typed class constants and property hooks. A file
-with it is indexed from the tree the parser recovers, and its syntax errors go to the diagnostic lines: the class
-that holds such syntax is not in the index, and its methods are indexed as functions.
+```
+replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203152245-5442e9a24d2f
+```
+
+Beyond upstream `VKCOM/php-parser`, the fork's `php8` grammar parses: a class named `Enum`, strings with the `b`
+prefix, typed class constants, property hooks (including with default values and on promoted constructor parameters),
+asymmetric visibility (`private(set)`, `protected(set)`, `public(set)`), `new` without parentheses before `->`, `::`
+and `[`, `readonly` anonymous classes, attributes on `const`, reserved words as enum `case` names, and
+`exit`/`die`/`clone` declarations in the stubs. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from
+the grammar (it was already a parse error; only the recovered tree changes). Without the `replace` line the program is
+built with the upstream parser, which loses classes that use this syntax.
 
 ## Development
 
