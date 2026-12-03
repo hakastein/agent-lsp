@@ -113,6 +113,12 @@ func TestDefinitionOfNames(t *testing.T) {
 			[]string{"root src/Shop/Amount.php:5:7 Amount"}},
 		{"class of the stubs with typed constants", place{"src/app.php", `\ReflectionClass`},
 			[]string{"std Reflection/ReflectionClass.php:16:7 ReflectionClass"}},
+		{"class from a file with DNF types", place{"src/app.php", "Pricing()"},
+			[]string{"root src/Shop/Pricing.php:5:7 Pricing"}},
+		{"class inside a DNF type group", place{"src/Shop/Pricing.php", `Amount&\Countable)|null $base`},
+			[]string{"root src/Shop/Amount.php:5:7 Amount"}},
+		{"class in dynamic class constant fetch", place{"src/Shop/Pricing.php", "Coupon::{$const}"},
+			[]string{"root src/Shop/Coupon.php:6:7 Coupon"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -226,6 +232,7 @@ func TestSymbols(t *testing.T) {
 		}},
 		{"Coupon", []string{"class Coupon: root src/Shop/Coupon.php:6:7 Coupon"}},
 		{"Coupon::LIMIT", []string{"classconst Coupon::LIMIT: root src/Shop/Coupon.php:8:22 LIMIT"}},
+		{"Pricing", []string{"class Pricing: root src/Shop/Pricing.php:5:7 Pricing"}},
 		{"ReflectionClass", []string{"class ReflectionClass: std Reflection/ReflectionClass.php:16:7 ReflectionClass"}},
 		{"ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE", []string{
 			"classconst ReflectionClass::SKIP_INITIALIZATION_ON_SERIALIZE: std Reflection/ReflectionClass.php:54:22 " +
@@ -281,6 +288,12 @@ func TestOutline(t *testing.T) {
 			"method Coupon::__construct: root src/Shop/Coupon.php:25:21 __construct",
 			"method Coupon::format: root src/Shop/Coupon.php:30:21 format",
 		}},
+		{"src/Shop/Pricing.php", []string{
+			"class Pricing: root src/Shop/Pricing.php:5:7 Pricing",
+			"classconst Pricing::EMPTY: root src/Shop/Pricing.php:7:43 EMPTY",
+			"method Pricing::apply: root src/Shop/Pricing.php:11:21 apply",
+			"method Pricing::reset: root src/Shop/Pricing.php:17:21 reset",
+		}},
 		{"vendor/acme/lib/src/Client.php", []string{"class Client: vendor vendor/acme/lib/src/Client.php:5:7 Client"}},
 		{"composer.json", nil},
 	}
@@ -316,6 +329,13 @@ func TestReferencesOfNames(t *testing.T) {
 		}},
 		{"constant of define, through the fallback", place{"src/Shop/Util/functions.php", "LOCAL'"},
 			[]place{{"src/Shop/Cart.php", "LOCAL;"}}},
+		{"class inside DNF type groups", place{"src/Shop/Amount.php", "Amount"}, []place{
+			{"src/Shop/Coupon.php", "Amount ZERO"},
+			{"src/Shop/Pricing.php", `Amount&\Countable)|null EMPTY`},
+			{"src/Shop/Pricing.php", `Amount&\Countable)|null $current`},
+			{"src/Shop/Pricing.php", `Amount&\Countable)|null $base`},
+			{"src/Shop/Pricing.php", "Amount&\\Countable)|null\n"},
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -290,16 +290,17 @@ PHP is parsed by a fork of `github.com/VKCOM/php-parser` that `go.mod` puts in p
 `go.mod`:
 
 ```
-replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203152245-5442e9a24d2f
+replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203163711-18a1b3420854
 ```
 
 Beyond upstream `VKCOM/php-parser`, the fork's `php8` grammar parses: a class named `Enum`, strings with the `b`
-prefix, typed class constants, property hooks (including with default values and on promoted constructor parameters),
-asymmetric visibility (`private(set)`, `protected(set)`, `public(set)`), `new` without parentheses before `->`, `::`
-and `[`, `readonly` anonymous classes, attributes on `const`, reserved words as enum `case` names, and
-`exit`/`die`/`clone` declarations in the stubs. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from
-the grammar (it was already a parse error; only the recovered tree changes). Without the `replace` line the program is
-built with the upstream parser, which loses classes that use this syntax.
+prefix, DNF types (`(A&B)|null`), dynamic class constant fetch (`Foo::{$name}`), typed class constants, property hooks
+(including with default values and on promoted constructor parameters), asymmetric visibility (`private(set)`,
+`protected(set)`, `public(set)`), `new` without parentheses before `->`, `::` and `[`, `readonly` anonymous classes,
+attributes on `const`, reserved words as enum `case` names, and `exit`/`die`/`clone` declarations in the stubs. The
+removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was already a parse error; only the
+recovered tree changes). Without the `replace` line the program is built with the upstream parser, which loses classes
+that use this syntax.
 
 ## Development
 
