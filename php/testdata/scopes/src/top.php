@@ -89,3 +89,23 @@ function localClass(): void
         }
     }
 }
+
+class Promoted
+{
+    public function __construct(
+        public int $a {
+            set(int $v) {
+                $z = new Cart();
+                $y = 5;
+            }
+        },
+        public int $b = 0 { get => $z->add('ctor-other-hook'); },
+        public int $c { get => $x->add('ctor-hook-outer'); },
+    ) {
+        $x = new Cart();
+        $x->add('ctor-body');
+        $y = new Cart();
+        $y->add('ctor-body-after-hook-write');
+        $z->add('ctor-from-hook');
+    }
+}

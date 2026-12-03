@@ -352,7 +352,6 @@ func (c *collector) ExprPreInc(n *ast.ExprPreInc)                         { c.sp
 func (c *collector) ExprPreDec(n *ast.ExprPreDec)                         { c.spoilTarget(n.Var) }
 func (c *collector) ExprPostInc(n *ast.ExprPostInc)                       { c.spoilTarget(n.Var) }
 func (c *collector) ExprPostDec(n *ast.ExprPostDec)                       { c.spoilTarget(n.Var) }
-func (c *collector) Parameter(n *ast.Parameter)                           { c.spoilTarget(n.Var) }
 func (c *collector) StmtCatch(n *ast.StmtCatch)                           { c.spoilTarget(n.Var) }
 func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)                   { c.spoilTarget(n.Var) }
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall)                 { c.call(n.Var, n.Method) }
@@ -360,6 +359,21 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) { c.ca
 
 // A variable passed as an argument may be passed by reference: without the callee's signature it may be rebound.
 func (c *collector) Argument(n *ast.Argument) { c.spoilTarget(unbracket(n.Expr)) }
+
+func (c *collector) Parameter(n *ast.Parameter) {
+	c.spoilTarget(n.Var)
+	tail := n.Var
+	if n.DefaultValue != nil {
+		tail = n.DefaultValue
+	}
+	if tail == nil {
+		return
+	}
+	// Bytes after the variable or default value hold promoted property hooks; isolate them from the constructor.
+	if p, tp := n.GetPosition(), tail.GetPosition(); p != nil && tp != nil && p.EndPos > tp.EndPos {
+		c.scopes = append(c.scopes, &scope{start: tp.EndPos, end: p.EndPos, opaque: true, vars: map[string]*binding{}})
+	}
+}
 
 func (c *collector) ExprArrayItem(n *ast.ExprArrayItem) {
 	if n.AmpersandTkn != nil {
@@ -558,7 +572,7 @@ func variable(e ast.Vertex) string {
 type scope struct {
 	start, end int // the byte range of the scope's node
 	parent     *scope
-	opaque     bool            // no variable is known: the file's top level or a class-like body
+	opaque     bool            // no variable is known: the file's top level, a class-like body or promoted property hooks
 	arrow      bool            // an arrow function sees every variable of its parent it does not write
 	uses       []closureUse    // a closure's `use` list
 	imports    map[string]bool // a closure sees the variables of its parent it imports by value with `use`
@@ -605,9 +619,8 @@ func (s *scope) spoil(name string) {
 	b.bad = true
 }
 
-// classOf is the class of variable name at byte offset at; "" when the class is not known. A variable of the
-// top level is never known: `include`, `global` and `$GLOBALS` in any file, also one the index does not hold,
-// may write it.
+// classOf is the class of variable name at byte offset at; "" when the class is not known. An opaque scope
+// (the file's top level, a class-like body or promoted property hooks) never knows a variable.
 func (s *scope) classOf(name string, at int) string {
 	if s.opaque || s.dynamic {
 		return ""
