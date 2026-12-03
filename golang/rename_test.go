@@ -13,6 +13,7 @@ import (
 
 const (
 	discountGo     = "cart/discount_windows.go"
+	linksGo        = "cart/links.go"
 	listGo         = "cart/list.go"
 	restockGo      = "cart/restock_darwin.go"
 	saveGo         = "cart/save.go"
@@ -68,6 +69,18 @@ func TestRename(t *testing.T) {
 			place{cartGo, "MinItems = 0"}, "Least", []place{{cartGo, "MinItems = 0"}}},
 		{"local variable with the name of a local in a file no platform builds", place{"cart/save_other_test.go", "t *testing"}, "tb",
 			[]place{{"cart/save_other_test.go", "t *testing"}, {"cart/save_other_test.go", "t.Fatal"}}},
+		{"doc comment edits only the leading name and doc links, not prose", place{linksGo, "Links = 0"}, "HardLinks", []place{
+			{linksGo, "Links counts"}, {linksGo, "Links] for"}, {linksGo, "Links = 0"}, {linksGo, "Links]."}, {linksGo, "Links + 1"},
+		}},
+		{"doc comment whose first word is not the name is not edited", place{linksGo, "Notes = Links"}, "Memos", []place{
+			{linksGo, "Notes = Links"},
+		}},
+		{"doc comment after a directive edits only the leading name of the next comment", place{linksGo, "Tags = 0"}, "Markers", []place{
+			{linksGo, "Tags marks"}, {linksGo, "Tags = 0"},
+		}},
+		{"doc comment starting with a longer word with the name as prefix is not edited", place{linksGo, "Kind = 0"}, "Sort", []place{
+			{linksGo, "Kind = 0"},
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -58,6 +58,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hakastein/agent-lsp/internal/gopls/cache"
 	"github.com/hakastein/agent-lsp/internal/gopls/cache/metadata"
@@ -1385,33 +1387,12 @@ func (r *renamer) update() (map[protocol.DocumentURI][]diff.Edit, error) {
 			continue
 		}
 
-		// Perform the rename in doc comments declared in the original package.
-		// go/parser strips out \r\n returns from the comment text, so go
-		// line-by-line through the comment text to get the correct positions.
-		docRegexp := regexp.MustCompile(`\b` + r.from + `\b`) // valid identifier => valid regexp
-		for _, comment := range doc.List {
-			if isDirective(comment.Text) {
-				continue
-			}
-			// TODO(adonovan): why are we looping over lines?
-			// Just run the loop body once over the entire multiline comment.
-			lines := strings.Split(comment.Text, "\n")
-			tokFile := pgf.Tok
-			commentLine := safetoken.Line(tokFile, comment.Pos())
-			uri := protocol.URIFromPath(tokFile.Name())
-			for i, line := range lines {
-				lineStart := comment.Pos()
-				if i > 0 {
-					lineStart = tokFile.LineStart(commentLine + i)
-				}
-				for _, locs := range docRegexp.FindAllIndex([]byte(line), -1) {
-					edit, err := posEdit(tokFile, lineStart+token.Pos(locs[0]), lineStart+token.Pos(locs[1]), r.to)
-					if err != nil {
-						return nil, err // can't happen
-					}
-					result[uri] = append(result[uri], edit)
-				}
-			}
+		edit, ok, err := docNameEdit(pgf.Tok, doc, r.from, r.to)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			result[pgf.URI] = append(result[pgf.URI], edit)
 		}
 	}
 
@@ -1424,6 +1405,42 @@ func (r *renamer) update() (map[protocol.DocumentURI][]diff.Edit, error) {
 	}
 
 	return result, nil
+}
+
+// docNameEdit renames only the leading symbol name on the first line of doc's first non-directive comment so prose stays intact.
+func docNameEdit(tok *token.File, doc *ast.CommentGroup, from, to string) (diff.Edit, bool, error) {
+	for _, comment := range doc.List {
+		if isDirective(comment.Text) {
+			continue
+		}
+		text := comment.Text
+		if len(text) < 2 {
+			return diff.Edit{}, false, nil
+		}
+		// Only horizontal spaces on the first line: go/parser strips \r, so
+		// offsets before any newline match the file bytes on CRLF too.
+		offset := 2
+		for offset < len(text) && (text[offset] == ' ' || text[offset] == '\t') {
+			offset++
+		}
+		rest := text[offset:]
+		if !strings.HasPrefix(rest, from) {
+			return diff.Edit{}, false, nil
+		}
+		if len(rest) > len(from) {
+			rn, _ := utf8.DecodeRuneInString(rest[len(from):])
+			if rn == '_' || unicode.IsLetter(rn) || unicode.IsDigit(rn) {
+				return diff.Edit{}, false, nil
+			}
+		}
+		start := comment.Pos() + token.Pos(offset)
+		edit, err := posEdit(tok, start, start+token.Pos(len(from)), to)
+		if err != nil {
+			return diff.Edit{}, false, err
+		}
+		return edit, true, nil
+	}
+	return diff.Edit{}, false, nil
 }
 
 // updateCommentDocLinks updates each doc comment in the package
