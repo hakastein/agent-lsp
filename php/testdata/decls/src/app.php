@@ -12,3 +12,4 @@ new \DateTime();
 new Missing();
 echo new \Shop\Coupon()->format();
 new \ReflectionClass('Shop\Coupon');
+new \Shop\Pricing();
