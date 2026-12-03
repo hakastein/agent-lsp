@@ -22,6 +22,11 @@ class Coupon
         }
     }
 
+    public function __construct(
+        public string $tag = '' { get => $this->tag; },
+    ) {
+    }
+
     public function format(): string
     {
         return $this->percent . '%';

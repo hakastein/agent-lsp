@@ -41,5 +41,51 @@ class Till
     {
         $x = new Cart();
         $x->add('method-body');
+        new class {
+            public int $p {
+                get => $x->add('method-anon-hook');
+            }
+        };
+    }
+}
+
+function anonHook(): void
+{
+    $x = new Cart();
+    $y = new Cart();
+    $c = new class {
+        public int $p {
+            get => $x->add('anon-hook-outer');
+            set(int $v) {
+                $y = 5;
+            }
+        }
+    };
+    $y->add('after-anon-hook');
+}
+
+function anonArg(): void
+{
+    $x = new Cart();
+    new class($x) {};
+    $x->add('after-anon-arg');
+}
+
+function localClass(): void
+{
+    $x = new Cart();
+    class Local
+    {
+        public int $a {
+            set(int $v) {
+                $z = new Cart();
+            }
+        }
+        public int $b {
+            get => $z->add('other-hook');
+        }
+        public int $c {
+            get => $x->add('local-class-hook');
+        }
     }
 }

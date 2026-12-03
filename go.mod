@@ -24,4 +24,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203144914-c138d1d6269d
+replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203152245-5442e9a24d2f
