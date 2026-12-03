@@ -1407,6 +1407,7 @@ func (r *renamer) update() (map[protocol.DocumentURI][]diff.Edit, error) {
 	return result, nil
 }
 
+// docNameEdit renames only the leading symbol name on the first line of doc's first non-directive comment so prose stays intact.
 func docNameEdit(tok *token.File, doc *ast.CommentGroup, from, to string) (diff.Edit, bool, error) {
 	for _, comment := range doc.List {
 		if isDirective(comment.Text) {
