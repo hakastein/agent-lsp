@@ -76,7 +76,7 @@ func (c *collector) declaration(kind agentlsp.Kind, name, node ast.Vertex, body 
 		return Decl{}, false
 	}
 	return Decl{Kind: kind, Name: string(id.Value), NameRange: c.lines.span(id.Position), Range: c.lines.span(p),
-		Signature: c.signature(p.StartPos, p.EndPos, body), Doc: c.doc(p.StartPos)}, true
+		Signature: c.signature(p.StartPos, p.EndPos, body), Doc: c.doc(node)}, true
 }
 
 // startOf is the byte offset of the token t, -1 for none.
@@ -110,56 +110,428 @@ func (c *collector) signature(start, end, body int) string {
 	return string(bytes.TrimRight(text, " \t\r\n"))
 }
 
-// doc is the doc comment `/** … */` that ends right before start, with white space and at most one line break
+// doc is the doc comment `/** … */` that ends right before node, with white space and at most one line break
 // between them; "" for none.
-func (c *collector) doc(start int) string {
-	open, end := c.docBounds(start)
-	if open < 0 {
+func (c *collector) doc(node ast.Vertex) string {
+	t := docToken(firstToken(node))
+	if t == nil {
 		return ""
 	}
-	if pd, ok := c.docs[open]; ok {
+	if pd, ok := c.docs[t.Position.StartPos]; ok {
 		return pd.text
 	}
-	return string(c.lines.src[open:end])
+	return string(t.Value)
 }
 
-// docBounds is the byte range [open, end) of the doc comment `/** … */` that ends right before start, with white
-// space and at most one line break between them; (-1, -1) for none.
-func (c *collector) docBounds(start int) (int, int) {
-	src := c.lines.src
-	end := start
+// docToken returns the T_DOC_COMMENT token immediately preceding t in its FreeFloating list, with only white space
+// and at most one line break between them; nil for none.
+func docToken(t *token.Token) *token.Token {
+	if t == nil || len(t.FreeFloating) == 0 {
+		return nil
+	}
 	nl := 0
-	for end > 0 {
-		switch src[end-1] {
-		case ' ', '\t', '\r':
-			end--
-		case '\n':
-			nl++
+	for i := len(t.FreeFloating) - 1; i >= 0; i-- {
+		ff := t.FreeFloating[i]
+		switch ff.ID {
+		case token.T_WHITESPACE:
+			nl += bytes.Count(ff.Value, []byte("\n"))
 			if nl > 1 {
-				return -1, -1
+				return nil
 			}
-			end--
+		case token.T_DOC_COMMENT:
+			if ff.Position == nil {
+				return nil
+			}
+			return ff
 		default:
-			goto check
+			return nil
 		}
 	}
-check:
-	if end < 5 || src[end-1] != '/' || src[end-2] != '*' {
-		return -1, -1
+	return nil
+}
+
+// firstToken returns the leftmost token of v, whose FreeFloating list holds any doc comment attached to v.
+func firstToken(v ast.Vertex) *token.Token {
+	if v == nil {
+		return nil
 	}
-	for i := end - 4; i >= 0; i-- {
-		if src[i] == '*' && src[i+1] == '/' {
-			return -1, -1
+	switch n := v.(type) {
+	case *ast.AttributeGroup:
+		return n.OpenAttributeTkn
+	case *ast.Identifier:
+		return n.IdentifierTkn
+	case *ast.Name:
+		if len(n.Parts) > 0 {
+			return firstToken(n.Parts[0])
 		}
-		if src[i] == '/' && src[i+1] == '*' && i+2 < end-2 && src[i+2] == '*' {
-			return i, end
+	case *ast.NameFullyQualified:
+		return n.NsSeparatorTkn
+	case *ast.NameRelative:
+		return n.NsTkn
+	case *ast.NamePart:
+		return n.StringTkn
+	case *ast.Nullable:
+		return n.QuestionTkn
+	case *ast.Union:
+		if len(n.Types) > 0 {
+			return firstToken(n.Types[0])
 		}
+	case *ast.Intersection:
+		if len(n.Types) > 0 {
+			return firstToken(n.Types[0])
+		}
+	case *ast.Parameter:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if len(n.Modifiers) > 0 {
+			return firstToken(n.Modifiers[0])
+		}
+		if n.Type != nil {
+			return firstToken(n.Type)
+		}
+		if n.AmpersandTkn != nil {
+			return n.AmpersandTkn
+		}
+		if n.VariadicTkn != nil {
+			return n.VariadicTkn
+		}
+		return firstToken(n.Var)
+	case *ast.StmtClass:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if len(n.Modifiers) > 0 {
+			return firstToken(n.Modifiers[0])
+		}
+		return n.ClassTkn
+	case *ast.StmtInterface:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		return n.InterfaceTkn
+	case *ast.StmtTrait:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		return n.TraitTkn
+	case *ast.StmtEnum:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		return n.EnumTkn
+	case *ast.EnumCase:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		return n.CaseTkn
+	case *ast.StmtFunction:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		return n.FunctionTkn
+	case *ast.StmtClassMethod:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if len(n.Modifiers) > 0 {
+			return firstToken(n.Modifiers[0])
+		}
+		return n.FunctionTkn
+	case *ast.StmtPropertyList:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if len(n.Modifiers) > 0 {
+			return firstToken(n.Modifiers[0])
+		}
+		if n.Type != nil {
+			return firstToken(n.Type)
+		}
+		if len(n.Props) > 0 {
+			return firstToken(n.Props[0])
+		}
+	case *ast.StmtProperty:
+		return firstToken(n.Var)
+	case *ast.StmtClassConstList:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if len(n.Modifiers) > 0 {
+			return firstToken(n.Modifiers[0])
+		}
+		return n.ConstTkn
+	case *ast.StmtConstList:
+		return n.ConstTkn
+	case *ast.StmtTraitUse:
+		return n.UseTkn
+	case *ast.StmtExpression:
+		return firstToken(n.Expr)
+	case *ast.StmtReturn:
+		return n.ReturnTkn
+	case *ast.StmtEcho:
+		return n.EchoTkn
+	case *ast.StmtThrow:
+		return n.ThrowTkn
+	case *ast.StmtIf:
+		return n.IfTkn
+	case *ast.StmtElse:
+		return n.ElseTkn
+	case *ast.StmtElseIf:
+		return n.ElseIfTkn
+	case *ast.StmtFor:
+		return n.ForTkn
+	case *ast.StmtForeach:
+		return n.ForeachTkn
+	case *ast.StmtWhile:
+		return n.WhileTkn
+	case *ast.StmtDo:
+		return n.DoTkn
+	case *ast.StmtSwitch:
+		return n.SwitchTkn
+	case *ast.StmtTry:
+		return n.TryTkn
+	case *ast.StmtCatch:
+		return n.CatchTkn
+	case *ast.StmtFinally:
+		return n.FinallyTkn
+	case *ast.StmtUnset:
+		return n.UnsetTkn
+	case *ast.StmtGlobal:
+		return n.GlobalTkn
+	case *ast.StmtStatic:
+		return n.StaticTkn
+	case *ast.StmtBreak:
+		return n.BreakTkn
+	case *ast.StmtContinue:
+		return n.ContinueTkn
+	case *ast.StmtGoto:
+		return n.GotoTkn
+	case *ast.StmtCase:
+		return n.CaseTkn
+	case *ast.StmtDefault:
+		return n.DefaultTkn
+	case *ast.ExprClosure:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if n.StaticTkn != nil {
+			return n.StaticTkn
+		}
+		return n.FunctionTkn
+	case *ast.ExprArrowFunction:
+		if len(n.AttrGroups) > 0 {
+			return firstToken(n.AttrGroups[0])
+		}
+		if n.StaticTkn != nil {
+			return n.StaticTkn
+		}
+		return n.FnTkn
+	case *ast.ExprVariable:
+		if n.DollarTkn != nil {
+			return n.DollarTkn
+		}
+		return firstToken(n.Name)
+	case *ast.ExprAssign:
+		return firstToken(n.Var)
+	case *ast.ExprAssignReference:
+		return firstToken(n.Var)
+	case *ast.ExprAssignBitwiseAnd:
+		return firstToken(n.Var)
+	case *ast.ExprAssignBitwiseOr:
+		return firstToken(n.Var)
+	case *ast.ExprAssignBitwiseXor:
+		return firstToken(n.Var)
+	case *ast.ExprAssignCoalesce:
+		return firstToken(n.Var)
+	case *ast.ExprAssignConcat:
+		return firstToken(n.Var)
+	case *ast.ExprAssignDiv:
+		return firstToken(n.Var)
+	case *ast.ExprAssignMinus:
+		return firstToken(n.Var)
+	case *ast.ExprAssignMod:
+		return firstToken(n.Var)
+	case *ast.ExprAssignMul:
+		return firstToken(n.Var)
+	case *ast.ExprAssignPlus:
+		return firstToken(n.Var)
+	case *ast.ExprAssignPow:
+		return firstToken(n.Var)
+	case *ast.ExprAssignShiftLeft:
+		return firstToken(n.Var)
+	case *ast.ExprAssignShiftRight:
+		return firstToken(n.Var)
+	case *ast.ExprFunctionCall:
+		return firstToken(n.Function)
+	case *ast.ExprMethodCall:
+		return firstToken(n.Var)
+	case *ast.ExprNullsafeMethodCall:
+		return firstToken(n.Var)
+	case *ast.ExprPropertyFetch:
+		return firstToken(n.Var)
+	case *ast.ExprNullsafePropertyFetch:
+		return firstToken(n.Var)
+	case *ast.ExprStaticCall:
+		return firstToken(n.Class)
+	case *ast.ExprStaticPropertyFetch:
+		return firstToken(n.Class)
+	case *ast.ExprClassConstFetch:
+		return firstToken(n.Class)
+	case *ast.ExprArrayDimFetch:
+		return firstToken(n.Var)
+	case *ast.ExprNew:
+		return n.NewTkn
+	case *ast.ExprClone:
+		return n.CloneTkn
+	case *ast.ExprBrackets:
+		return n.OpenParenthesisTkn
+	case *ast.ExprArray:
+		if n.ArrayTkn != nil {
+			return n.ArrayTkn
+		}
+		return n.OpenBracketTkn
+	case *ast.ExprList:
+		if n.ListTkn != nil {
+			return n.ListTkn
+		}
+		return n.OpenBracketTkn
+	case *ast.ExprThrow:
+		return n.ThrowTkn
+	case *ast.ExprYield:
+		return n.YieldTkn
+	case *ast.ExprYieldFrom:
+		return n.YieldFromTkn
+	case *ast.ExprInclude:
+		return n.IncludeTkn
+	case *ast.ExprIncludeOnce:
+		return n.IncludeOnceTkn
+	case *ast.ExprRequire:
+		return n.RequireTkn
+	case *ast.ExprRequireOnce:
+		return n.RequireOnceTkn
+	case *ast.ExprEval:
+		return n.EvalTkn
+	case *ast.ExprExit:
+		return n.ExitTkn
+	case *ast.ExprPrint:
+		return n.PrintTkn
+	case *ast.ExprIsset:
+		return n.IssetTkn
+	case *ast.ExprEmpty:
+		return n.EmptyTkn
+	case *ast.ExprMatch:
+		return n.MatchTkn
+	case *ast.ExprPostInc:
+		return firstToken(n.Var)
+	case *ast.ExprPostDec:
+		return firstToken(n.Var)
+	case *ast.ExprPreInc:
+		return n.IncTkn
+	case *ast.ExprPreDec:
+		return n.DecTkn
+	case *ast.ExprBooleanNot:
+		return n.ExclamationTkn
+	case *ast.ExprBitwiseNot:
+		return n.TildaTkn
+	case *ast.ExprErrorSuppress:
+		return n.AtTkn
+	case *ast.ExprUnaryMinus:
+		return n.MinusTkn
+	case *ast.ExprUnaryPlus:
+		return n.PlusTkn
+	case *ast.ExprConstFetch:
+		return firstToken(n.Const)
+	case *ast.ExprInstanceOf:
+		return firstToken(n.Expr)
+	case *ast.ExprTernary:
+		return firstToken(n.Cond)
+	case *ast.ExprCastArray:
+		return n.CastTkn
+	case *ast.ExprCastBool:
+		return n.CastTkn
+	case *ast.ExprCastDouble:
+		return n.CastTkn
+	case *ast.ExprCastInt:
+		return n.CastTkn
+	case *ast.ExprCastObject:
+		return n.CastTkn
+	case *ast.ExprCastString:
+		return n.CastTkn
+	case *ast.ExprCastUnset:
+		return n.CastTkn
+	case *ast.ExprBinaryBitwiseAnd:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryBitwiseOr:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryBitwiseXor:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryBooleanAnd:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryBooleanOr:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryCoalesce:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryConcat:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryDiv:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryEqual:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryGreater:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryGreaterOrEqual:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryIdentical:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryLogicalAnd:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryLogicalOr:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryLogicalXor:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryMinus:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryMod:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryMul:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryNotEqual:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryNotIdentical:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryPlus:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryPow:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryShiftLeft:
+		return firstToken(n.Left)
+	case *ast.ExprBinaryShiftRight:
+		return firstToken(n.Left)
+	case *ast.ExprBinarySmaller:
+		return firstToken(n.Left)
+	case *ast.ExprBinarySmallerOrEqual:
+		return firstToken(n.Left)
+	case *ast.ExprBinarySpaceship:
+		return firstToken(n.Left)
+	case *ast.ScalarString:
+		return n.StringTkn
+	case *ast.ScalarLnumber:
+		return n.NumberTkn
+	case *ast.ScalarDnumber:
+		return n.NumberTkn
+	case *ast.ScalarEncapsed:
+		return n.OpenQuoteTkn
+	case *ast.ScalarHeredoc:
+		return n.OpenHeredocTkn
+	case *ast.ScalarMagicConstant:
+		return n.MagicConstTkn
 	}
-	return -1, -1
+	return nil
 }
 
 func (c *collector) StmtConstList(n *ast.StmtConstList) {
-	c.collectDoc(n.Position, false)
+	c.collectDoc(n, false)
 	for _, k := range n.Consts {
 		if k, ok := k.(*ast.StmtConstant); ok {
 			if d, ok := c.declaration(agentlsp.KindConst, k.Name, n, -1); ok {
@@ -173,7 +545,7 @@ func (c *collector) StmtConstList(n *ast.StmtConstList) {
 func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 	var docRels []Relation
 	if p := n.GetPosition(); p != nil {
-		pd := c.collectDoc(p, false)
+		pd := c.collectDoc(n, false)
 		docRels = c.types(nil, pd.docType("var", ""), p.StartPos)
 	}
 	priv := hasModifier(n.Modifiers, "private")
@@ -198,7 +570,7 @@ func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 }
 
 func (c *collector) EnumCase(n *ast.EnumCase) {
-	c.collectDoc(n.Position, false)
+	c.collectDoc(n, false)
 	if d := c.member(agentlsp.KindClassConst, n.Name, n, -1); d != nil && n.Position != nil {
 		if cls := c.classKeyAt(n.Position.StartPos); cls != "" {
 			d.Relations = []Relation{{Kind: RelType, Target: cls}}
@@ -229,7 +601,7 @@ func (c *collector) define(n *ast.ExprFunctionCall) {
 	c.decls = append(c.decls, Decl{
 		Key: constKey(fqn), Kind: agentlsp.KindConst, Name: fqn[strings.LastIndex(fqn, `\`)+1:],
 		NameRange: Range{Start: c.lines.at(s.Position.StartPos + open + 1), End: c.lines.at(s.Position.EndPos - 1)},
-		Range:     c.lines.span(p), Signature: c.signature(p.StartPos, p.EndPos, -1), Doc: c.doc(p.StartPos),
+		Range:     c.lines.span(p), Signature: c.signature(p.StartPos, p.EndPos, -1), Doc: c.doc(n),
 	})
 }
 

@@ -27,18 +27,38 @@ class ExtraTags extends Collection
      * @phpstan-self-out Box<Foo>
      * @psalm-this-out Box<Bar>
      * @phan-real-return Foo
+     * @return mixed @see helperFunc()
      * @param $error_type[optional]
      * @param &$ref[required]
      * @param ...$rest[optional]
      * @param LocalImported $imp
      */
-    public function check($a, $error_type = null, &$ref = null, ...$rest): void
+    public function check($a, $error_type = null, &$ref = null, ...$rest)
     {
-        $closure = /** @template T @param T $z @param Foo $c */ function ($z, $c) {
+        $single = /** @param Foo $c */ function ($c) {
+            return $c;
+        };
+        $closure = /**
+         * @template T
+         * @param T $z
+         */ function ($z) {
             /** @var T $inner */
             $inner = $z;
             return $inner;
         };
-        $arrow = /** @template T @param T $z @return Bar */ fn ($z) => $z;
+        $arrow = /**
+         * @template T
+         * @param T $z
+         * @return Bar
+         */ fn ($z) => $z;
+
+        $fake = "/** @see Foo"; /* plain */ helperFunc();
+        return [$single, $closure, $arrow, $fake];
     }
+}
+
+/** @param Bar $a1 @param Foo $b1 */
+function sameLineTags($a1, $b1): void
+{
+    $b1->bar();
 }

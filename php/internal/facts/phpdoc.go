@@ -160,16 +160,17 @@ func (pd *parsedDoc) docTypeMatch(tag, name string, exactVar bool) string {
 	return best
 }
 
-// parseDoc returns the cached parsedDoc directly before start, or nil for none.
-func (c *collector) parseDoc(start int) *parsedDoc {
-	open, end := c.docBounds(start)
-	if open < 0 {
+// parseDoc returns the cached parsedDoc directly before node, or nil for none.
+func (c *collector) parseDoc(node ast.Vertex) *parsedDoc {
+	t := docToken(firstToken(node))
+	if t == nil {
 		return nil
 	}
+	open := t.Position.StartPos
 	if pd, ok := c.docs[open]; ok {
 		return pd
 	}
-	text := string(c.lines.src[open:end])
+	text := string(t.Value)
 	pd := &parsedDoc{text: text, start: open}
 	if strings.ContainsRune(text, '@') {
 		forEachBlockTag(text, func(t docTag) bool {
@@ -237,14 +238,18 @@ func (c *collector) resolveDocValueType(raw string, at int) string {
 	return c.classKeyOf(docNameVertex(raw), &position.Position{StartPos: at})
 }
 
-// collectDoc scans the docblock directly before p (once per docblock) and records its links and member accesses,
+// collectDoc scans the docblock directly before node (once per docblock) and records its links and member accesses,
 // returning the cached parsedDoc for callers that also inspect its tags. When scopeNode is true (class-like,
-// function, method, closure or arrow function), `@template` and local type alias names are registered for p's range.
-func (c *collector) collectDoc(p *position.Position, scopeNode bool) *parsedDoc {
+// function, method, closure or arrow function), `@template` and local type alias names are registered for node's range.
+func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
+	if node == nil {
+		return nil
+	}
+	p := node.GetPosition()
 	if p == nil {
 		return nil
 	}
-	pd := c.parseDoc(p.StartPos)
+	pd := c.parseDoc(node)
 	if pd == nil || pd.collected {
 		return pd
 	}
@@ -446,11 +451,11 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 				switch {
 				case docTypeTags[kind], prefix != "" && docPrefixedTypeTags[kind]:
 					typStart, typEnd := scanDocTypeRange(doc, bodyOff, limit)
-					varName, afterVar := scanDocVar(doc, typEnd, limit)
+					varName := scanDocVar(doc, typEnd, limit)
 					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, varName: varName, bodyOff: bodyOff, bodyEnd: typEnd}) {
 						return
 					}
-					i = advanceAfterTag(doc, afterVar, limit)
+					i = nextLineStart(doc, typEnd, limit)
 					continue
 				case prefix != "" && docAssertTags[kind]:
 					tOff := skipAssertModifiers(doc, bodyOff, limit)
@@ -458,7 +463,7 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, bodyOff: bodyOff, bodyEnd: typEnd}) {
 						return
 					}
-					i = advanceAfterTag(doc, typEnd, limit)
+					i = nextLineStart(doc, typEnd, limit)
 					continue
 				case kind == "method":
 					sigEnd := scanMethodEnd(doc, bodyOff, limit)
@@ -472,7 +477,7 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 					if !fn(docTag{kind: kind, prefix: prefix, bodyOff: bodyOff, bodyEnd: tEnd}) {
 						return
 					}
-					i = advanceAfterTag(doc, tEnd, limit)
+					i = nextLineStart(doc, tEnd, limit)
 					continue
 				case prefix != "" && kind == "type":
 					tEnd := scanTypeAliasEnd(doc, bodyOff, limit)
@@ -544,19 +549,6 @@ func nextLineStart(doc string, i, limit int) int {
 		return i + rel + 1
 	}
 	return limit
-}
-
-// advanceAfterTag continues on the same line when another `@tag` follows immediately (e.g. single-line closure
-// docblocks `/** @template T @param T $x */`), otherwise skips to the next line.
-func advanceAfterTag(doc string, i, limit int) int {
-	k := i
-	for k < limit && (doc[k] == ' ' || doc[k] == '\t') {
-		k++
-	}
-	if k < limit && doc[k] == '@' {
-		return k
-	}
-	return nextLineStart(doc, k, limit)
 }
 
 // isNextLineBlockTag reports whether the line starting after the newline at i begins with a block tag `@...`.
@@ -723,10 +715,8 @@ func isThisPrefix(doc string, i, limit int) bool {
 	return i+5 == limit || !isIdentChar(doc[i+5])
 }
 
-// scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line
-// and returns the name and the offset immediately after it (or the original offset when no variable follows).
-func scanDocVar(doc string, i, limit int) (string, int) {
-	orig := i
+// scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line.
+func scanDocVar(doc string, i, limit int) string {
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
@@ -737,14 +727,14 @@ func scanDocVar(doc string, i, limit int) (string, int) {
 		i += 3
 	}
 	if i >= limit || doc[i] != '$' {
-		return "", orig
+		return ""
 	}
 	i++
 	start := i
 	for i < limit && isIdentChar(doc[i]) {
 		i++
 	}
-	return doc[start:i], i
+	return doc[start:i]
 }
 
 // scanMethodEnd finds the end offset of a `@method` signature, spanning lines while inside balanced brackets.
@@ -799,7 +789,7 @@ func scanTemplateEnd(doc string, start, limit int) int {
 		}
 		_, i = scanDocTypeRange(doc, i, limit)
 	}
-	return i
+	return endOfLine(doc, i, limit)
 }
 
 func parseDocTemplateBounds(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {

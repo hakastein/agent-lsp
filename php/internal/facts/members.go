@@ -876,7 +876,7 @@ func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {
 	if p == nil {
 		return
 	}
-	pd := c.collectDoc(p, false)
+	pd := c.collectDoc(n, false)
 	types := c.types(n.Type, pd.docType("var", ""), p.StartPos)
 	if hasModifier(n.Modifiers, "private") {
 		types = append(types, Relation{Kind: RelPrivate})
@@ -910,7 +910,7 @@ func (c *collector) property(v, node ast.Vertex, types []Relation) {
 // variable or default value (promoted property hooks) are isolated in an opaque scope.
 func (c *collector) Parameter(n *ast.Parameter) {
 	p := n.GetPosition()
-	c.collectDoc(p, false)
+	c.collectDoc(n, false)
 	tail := n.Var
 	if n.DefaultValue != nil {
 		tail = n.DefaultValue
@@ -952,7 +952,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 	if n.Position == nil {
 		return
 	}
-	c.collectDoc(n.Position, false)
+	c.collectDoc(n, false)
 	k := c.classDeclAt(n.Position.StartPos)
 	if k == nil || k.decl < 0 {
 		return
