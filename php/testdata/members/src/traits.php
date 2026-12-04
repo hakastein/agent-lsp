@@ -89,6 +89,11 @@ trait Fluent
     {
         return $this;
     }
+
+    public function meStatic(): static
+    {
+        return $this;
+    }
 }
 
 class Widget
@@ -121,4 +126,17 @@ function useTraitsAndEnums(Widget $w): void
     $s = Suit::Hearts;
     $s->label();
     Suit::from('h')->label();
+}
+
+class SubWidget extends Widget
+{
+    public function own(): void
+    {
+    }
+}
+
+function useSubclassTraitReturn(SubWidget $d): void
+{
+    $d->me()->own();
+    $d->meStatic()->own();
 }

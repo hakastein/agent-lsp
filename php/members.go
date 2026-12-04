@@ -104,35 +104,40 @@ func (r *resolver) fail(err error) {
 	}
 }
 
-// member is the key of the member of the kind with the name that the class-like class has: its own, or the first
-// concrete one found in its traits (honoring insteadof and as), then its parents, then its interfaces, falling back
-// to an abstract declaration if no concrete one exists; "" for none.
+// member is the key of the member of the kind with the name that the class-like class has.
 func (r *resolver) member(class, kind, name string, seen map[string]bool) string {
+	key, _ := r.memberOwner(class, kind, name, seen)
+	return key
+}
+
+// memberOwner finds the member of kind with name that class has and the class-like that supplies it (class itself
+// when declared directly or brought in by its traits, or the ancestor class that declared or used the trait).
+func (r *resolver) memberOwner(class, kind, name string, seen map[string]bool) (key, owner string) {
 	visit := class + "\x00" + strings.ToLower(name)
 	if seen[visit] {
-		return ""
+		return "", ""
 	}
 	seen[visit] = true
-	fallback := ""
-	take := func(key string) bool {
-		if key == "" {
+	fallback, fallbackOwner := "", ""
+	take := func(k, o string) bool {
+		if k == "" {
 			return false
 		}
-		if kind == facts.MemberMethod && r.isAbstract(key) {
+		if kind == facts.MemberMethod && r.isAbstract(k) {
 			if fallback == "" {
-				fallback = key
+				fallback, fallbackOwner = k, o
 			}
 			return false
 		}
 		return true
 	}
-	if key := facts.MemberKey(kind, class, name); r.isDeclared(key) {
-		if take(key) {
-			return key
+	if k := facts.MemberKey(kind, class, name); r.isDeclared(k) {
+		if take(k, class) {
+			return k, class
 		}
 	}
-	if key := r.traitMember(class, kind, name, seen); take(key) {
-		return key
+	if k := r.traitMember(class, kind, name, seen); take(k, class) {
+		return k, class
 	}
 	rels := r.rels(class)
 	for _, via := range []string{facts.RelExtends, facts.RelImplements} {
@@ -140,12 +145,12 @@ func (r *resolver) member(class, kind, name string, seen map[string]bool) string
 			if rel.Kind != via {
 				continue
 			}
-			if key := r.member(rel.Target, kind, name, seen); take(key) {
-				return key
+			if k, o := r.memberOwner(rel.Target, kind, name, seen); take(k, o) {
+				return k, o
 			}
 		}
 	}
-	return fallback
+	return fallback, fallbackOwner
 }
 
 // traitMember finds a member of kind with name supplied to class by its traits (honoring insteadof and as).
@@ -237,7 +242,7 @@ func (r *resolver) classes(raw string) []string {
 			fn = rec.Fallback
 		}
 		for _, rel := range r.rels(fn) {
-			if rel.Kind == facts.RelType && rel.Target != facts.Static {
+			if rel.Kind == facts.RelType && rel.Target != facts.Static && rel.Target != facts.Self {
 				cs = append(cs, rel.Target)
 			}
 		}
@@ -249,7 +254,7 @@ func (r *resolver) classes(raw string) []string {
 	for _, step := range rec.Steps {
 		var next []string
 		for _, c := range cs {
-			m := r.member(c, step.Kind, step.Name, map[string]bool{})
+			m, owner := r.memberOwner(c, step.Kind, step.Name, map[string]bool{})
 			if m == "" {
 				continue
 			}
@@ -258,6 +263,8 @@ func (r *resolver) classes(raw string) []string {
 				case rel.Kind != facts.RelType:
 				case rel.Target == facts.Static:
 					next = append(next, c)
+				case rel.Target == facts.Self:
+					next = append(next, owner)
 				default:
 					next = append(next, rel.Target)
 				}

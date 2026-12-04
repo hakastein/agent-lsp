@@ -15,8 +15,8 @@ import (
 // Relation ties a declaration to a class-like or records trait adaptation / abstractness: a class-like to the traits
 // it uses, the classes or interfaces it extends, the interfaces it implements, and its trait insteadof/as rules; a
 // function or method to the classes it returns (and RelAbstract when abstract); a property or class constant to the
-// classes of its type. Target is the key of the class-like, Static (the class of the receiver), a member key
-// (RelTraitExclude), or a TraitAlias value (RelTraitAlias).
+// classes of its type. Target is the key of the class-like, Static (the class of the receiver), Self (the class-like
+// that uses the trait), a member key (RelTraitExclude), or a TraitAlias value (RelTraitAlias).
 type Relation struct {
 	Kind   string // RelTrait, RelExtends, RelImplements, RelType, RelAbstract, RelTraitExclude or RelTraitAlias
 	Target string
@@ -33,9 +33,12 @@ const (
 	RelTraitAlias   = "a"
 )
 
-// Static is the target of a type that is the class of the receiver: `static`, `$this` in PHPDoc, and `self` in a
-// trait.
-const Static = "static"
+// Static is the target of a type that is the class of the receiver: `static`, and `$this` in PHPDoc.
+// Self is the target of `self` in a trait: the class-like that uses the trait.
+const (
+	Static = "static"
+	Self   = "self"
+)
 
 // TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original
 // method name (lower case). ParseTraitAlias decodes it.
@@ -542,12 +545,12 @@ func (c *collector) types(native ast.Vertex, doc string, at int) []Relation {
 	return out
 }
 
-// classesOf is the class-like keys of types, mapping Static to selfClass when inside a class-like.
+// classesOf is the class-like keys of types, mapping Static and Self to selfClass when inside a class-like.
 func classesOf(types []Relation, selfClass string) []string {
 	var keys []string
 	for _, t := range types {
 		target := t.Target
-		if target == Static {
+		if target == Static || target == Self {
 			target = selfClass
 		}
 		if target != "" && !slices.Contains(keys, target) {
@@ -579,7 +582,7 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 			return []string{Static}
 		case "self":
 			if c.inTrait(at) {
-				return []string{Static}
+				return []string{Self}
 			}
 		}
 	case *ast.Name:
@@ -590,7 +593,7 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 					return []string{Static}
 				case "self":
 					if c.inTrait(at) {
-						return []string{Static}
+						return []string{Self}
 					}
 				}
 			}
@@ -792,8 +795,8 @@ var docScalars = map[string]bool{"resource": true, "scalar": true, "numeric": tr
 	"double": true, "list": true, "number": true}
 
 // docTypes is the class-likes of a PHPDoc type at the byte offset at: each class of a union or an intersection, a
-// generic class without its parameters, Static for `static`, `$this`, and `self` in a trait. Arrays, scalars and
-// names that are not names of classes are none.
+// generic class without its parameters, Static for `static` and `$this`, Self for `self` in a trait. Arrays, scalars
+// and names that are not names of classes are none.
 func (c *collector) docTypes(text string, at int) []string {
 	if text == "" {
 		return nil
@@ -805,8 +808,12 @@ func (c *collector) docTypes(text string, at int) []string {
 			t = t[:i]
 		}
 		lower := strings.ToLower(t)
-		if lower == "$this" || lower == "static" || (lower == "self" && c.inTrait(at)) {
+		if lower == "$this" || lower == "static" {
 			out = append(out, Static)
+			continue
+		}
+		if lower == "self" && c.inTrait(at) {
+			out = append(out, Self)
 			continue
 		}
 		if !docClass.MatchString(t) || docScalars[lower] {

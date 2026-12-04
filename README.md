@@ -256,8 +256,8 @@ through its receiver:
   `eval`, `include`, `include_once`, `require`, `require_once`, or `parse_str` or `mb_parse_str` with one argument.
 - A type is the classes of the native type (`?Cart`, unions, intersections, DNF) or of PHPDoc (`@return`, `@var`,
   `@param`): PHPDoc when it names a class, the native type otherwise. A generic class in PHPDoc counts without its
-  parameters; arrays and scalars are no classes. `static`, `$this`, and `self` in a trait are the class of the
-  receiver.
+  parameters; arrays and scalars are no classes. `static` and `$this` are the class of the receiver; `self` in a
+  trait is the class-like that uses the trait.
 - The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
   parents and its interfaces; concrete declarations take precedence over abstract ones (an abstract trait method does
   not hide an inherited concrete method). The lookup runs at the question over the declarations of the root, `vendor/`
