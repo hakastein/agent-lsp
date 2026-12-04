@@ -78,6 +78,7 @@ func Parse(src []byte) (Facts, []string) {
 		kinds:       map[ast.Vertex]string{},
 		paramDoc:    map[ast.Vertex]string{},
 		closureCall: map[ast.Vertex]rawGuard{},
+		seenDocs:    map[int]bool{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
@@ -94,16 +95,18 @@ type collector struct {
 	kinds       map[ast.Vertex]string   // names of functions and constants; any other name is of a class
 	paramDoc    map[ast.Vertex]string   // doc comment of the enclosing function/method for each Parameter node
 	closureCall map[ast.Vertex]rawGuard // call and argument position receiving a closure or arrow function
+	seenDocs    map[int]bool            // byte offsets of docblocks already scanned for links and members
 
-	classes    []classDecl
-	decls      []Decl
-	members    []member
-	links      []Link
-	scopes     []*scope
-	events     []event
-	sites      []site
-	cands      []rawCandidate
-	noPosition bool // a scope or an event has no position: no variable is known
+	classes        []classDecl
+	templateScopes []templateScope
+	decls          []Decl
+	members        []member
+	links          []Link
+	scopes         []*scope
+	events         []event
+	sites          []site
+	cands          []rawCandidate
+	noPosition     bool // a scope or an event has no position: no variable is known
 }
 
 type classDecl struct {
@@ -410,6 +413,7 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 	if p == nil {
 		return
 	}
+	c.collectDoc(p, false)
 	doc := c.doc(p.StartPos)
 	if doc == "" {
 		return
@@ -432,37 +436,64 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 }
 
 func (c *collector) StmtStmtList(n *ast.StmtStmtList) { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtTry(n *ast.StmtTry)           { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtFinally(n *ast.StmtFinally)   { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtCase(n *ast.StmtCase)         { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtDefault(n *ast.StmtDefault)   { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtTry(n *ast.StmtTry) {
+	c.collectDoc(n.Position, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtFinally(n *ast.StmtFinally) {
+	c.collectDoc(n.Position, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtCase(n *ast.StmtCase) {
+	c.collectDoc(n.Position, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtDefault(n *ast.StmtDefault) {
+	c.collectDoc(n.Position, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtExpression(n *ast.StmtExpression) { c.collectDoc(n.Position, false) }
+func (c *collector) StmtReturn(n *ast.StmtReturn)         { c.collectDoc(n.Position, false) }
+func (c *collector) StmtEcho(n *ast.StmtEcho)             { c.collectDoc(n.Position, false) }
+func (c *collector) StmtThrow(n *ast.StmtThrow)           { c.collectDoc(n.Position, false) }
+func (c *collector) StmtSwitch(n *ast.StmtSwitch)         { c.collectDoc(n.Position, false) }
+func (c *collector) StmtStatic(n *ast.StmtStatic)         { c.collectDoc(n.Position, false) }
+func (c *collector) StmtBreak(n *ast.StmtBreak)           { c.collectDoc(n.Position, false) }
+func (c *collector) StmtContinue(n *ast.StmtContinue)     { c.collectDoc(n.Position, false) }
+func (c *collector) StmtGoto(n *ast.StmtGoto)             { c.collectDoc(n.Position, false) }
 
 func (c *collector) StmtIf(n *ast.StmtIf) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtElse(n *ast.StmtElse) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtElseIf(n *ast.StmtElseIf) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtFor(n *ast.StmtFor) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtWhile(n *ast.StmtWhile) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtDo(n *ast.StmtDo) {
+	c.collectDoc(n.Position, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
@@ -529,6 +560,7 @@ func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, bod
 		c.decls = append(c.decls, d)
 	}
 	c.classes = append(c.classes, decl)
+	c.collectDoc(p, true)
 	if body >= 0 {
 		// Isolate the class body from an enclosing function or method; `new class($x)` arguments precede `{`.
 		c.scopes = append(c.scopes, &scope{start: body, end: p.EndPos, opaque: true, vars: map[string]*binding{}})
@@ -564,6 +596,7 @@ func hasModifier(mods []ast.Vertex, want string) bool {
 }
 
 func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
+	c.collectDoc(n.Position, true)
 	body := -1 // a method without a body: its signature is its whole text
 	if n.Position != nil {
 		body = n.Position.EndPos
@@ -587,6 +620,7 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 }
 
 func (c *collector) StmtFunction(n *ast.StmtFunction) {
+	c.collectDoc(n.Position, true)
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))
 		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
@@ -635,6 +669,7 @@ func (c *collector) scope(n ast.Vertex, s *scope) {
 }
 
 func (c *collector) ExprAssign(n *ast.ExprAssign) {
+	c.collectDoc(n.Position, false)
 	name := variable(n.Var)
 	if name == "" || n.Position == nil {
 		c.spoilTarget(n.Var)
@@ -680,6 +715,7 @@ func (c *collector) ExprPostDec(n *ast.ExprPostDec)                   { c.spoilT
 func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)               { c.refTarget(n.Var) }
 
 func (c *collector) StmtCatch(n *ast.StmtCatch) {
+	c.collectDoc(n.Position, false)
 	c.blockHints(n.Stmts, n.Position)
 	if n.Var == nil {
 		return
@@ -719,6 +755,7 @@ func (c *collector) ExprArrayItem(n *ast.ExprArrayItem) {
 }
 
 func (c *collector) StmtForeach(n *ast.StmtForeach) {
+	c.collectDoc(n.Position, false)
 	c.spoilTarget(n.Key)
 	if n.AmpersandTkn != nil {
 		c.refTarget(n.Var)
@@ -731,12 +768,14 @@ func (c *collector) StmtForeach(n *ast.StmtForeach) {
 }
 
 func (c *collector) StmtGlobal(n *ast.StmtGlobal) {
+	c.collectDoc(n.Position, false)
 	for _, v := range n.Vars {
 		c.refTarget(v)
 	}
 }
 
 func (c *collector) StmtUnset(n *ast.StmtUnset) {
+	c.collectDoc(n.Position, false)
 	for _, v := range n.Vars {
 		c.spoilTarget(v)
 	}

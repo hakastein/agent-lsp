@@ -146,26 +146,6 @@ func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param 
 	return out
 }
 
-func docClosureThis(doc, name string) string {
-	if doc == "" || name == "" {
-		return ""
-	}
-	for _, tag := range []string{"phpstan-param-closure-this", "psalm-param-closure-this", "param-closure-this"} {
-		found := ""
-		forEachDocTag(doc, tag, func(typ, v string) bool {
-			if v == name {
-				found = typ
-				return false
-			}
-			return true
-		})
-		if found != "" {
-			return found
-		}
-	}
-	return ""
-}
-
 // paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
 // as callable: a candidate form is accepted only when the type does not accept string (or array) outside callable.
 func paramCallableMask(native ast.Vertex, doc string) int {
@@ -253,7 +233,7 @@ func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainA
 	if text == "" {
 		return false, false, false, false
 	}
-	for _, t := range splitDocUnion(text) {
+	for _, t := range splitDocTopTerms(text) {
 		t = strings.TrimPrefix(t, "?")
 		if strings.HasSuffix(t, "[]") {
 			plainArr = true

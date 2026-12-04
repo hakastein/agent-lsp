@@ -113,19 +113,26 @@ func (c *collector) signature(start, end, body int) string {
 // doc is the doc comment `/** … */` that ends right before start, with white space and at most one line break
 // between them; "" for none.
 func (c *collector) doc(start int) string {
+	d, _ := c.docAt(start)
+	return d
+}
+
+// docAt is doc(start) together with the byte offset where `/**` begins in the file; ("", -1) for none.
+func (c *collector) docAt(start int) (string, int) {
 	src := c.lines.src
 	before := bytes.TrimRight(src[:start], " \t\r\n")
 	if !bytes.HasSuffix(before, []byte("*/")) || bytes.Count(src[len(before):start], []byte("\n")) > 1 {
-		return ""
+		return "", -1
 	}
 	open := bytes.LastIndex(before, []byte("/**"))
 	if open < 0 || len(before)-open < 5 || bytes.Contains(before[open+3:len(before)-2], []byte("*/")) {
-		return ""
+		return "", -1
 	}
-	return string(before[open:])
+	return string(before[open:]), open
 }
 
 func (c *collector) StmtConstList(n *ast.StmtConstList) {
+	c.collectDoc(n.Position, false)
 	for _, k := range n.Consts {
 		if k, ok := k.(*ast.StmtConstant); ok {
 			if d, ok := c.declaration(agentlsp.KindConst, k.Name, n, -1); ok {
@@ -139,6 +146,7 @@ func (c *collector) StmtConstList(n *ast.StmtConstList) {
 func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 	var docRels []Relation
 	if p := n.GetPosition(); p != nil {
+		c.collectDoc(p, false)
 		docRels = c.types(nil, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
 	}
 	priv := hasModifier(n.Modifiers, "private")
@@ -163,6 +171,7 @@ func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 }
 
 func (c *collector) EnumCase(n *ast.EnumCase) {
+	c.collectDoc(n.Position, false)
 	if d := c.member(agentlsp.KindClassConst, n.Name, n, -1); d != nil && n.Position != nil {
 		if cls := c.classKeyAt(n.Position.StartPos); cls != "" {
 			d.Relations = []Relation{{Kind: RelType, Target: cls}}

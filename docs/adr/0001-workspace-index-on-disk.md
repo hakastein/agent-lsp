@@ -139,6 +139,30 @@ status: accepted
   или константы в namespace, которое не импортировано `use function`/`use const`, имеет запасное глобальное имя:
   `strlen()` в `namespace Shop` — это `Shop\strlen`, если он объявлен, иначе `strlen`. `self`, `static`, `parent`,
   встроенные типы и `true`, `false`, `null` связями не считаются.
+- Связи из PHPDoc — имена в тегах докблока прямо перед объявлением или оператором (не больше одного перевода строки),
+  записанные обычными связями и местами членов с диапазоном имени в файле:
+  - `@param`, `@return`, `@var`, `@throws`, `@property`, `@property-read`, `@property-write`, `@mixin`, `@extends`,
+    `@implements`, `@use`, `@template-extends`, `@template-implements`, `@template-use`, `@param-out`,
+    `@param-closure-this` (и те же с префиксом `@phpstan-`/`@psalm-`) — имена классов по всей структуре типа
+    (объединение, пересечение, DNF, `?Foo`, `Foo[]`, `array<K, Foo>`, `Collection<int, Foo>`, `array{a: Foo}`,
+    `list<Foo>`, `class-string<Foo>`, `callable(Foo): Bar`, `Closure(Foo): Bar`, условные типы, `Foo::CONST` как связь
+    класса и место константы класса со статическим доступом);
+  - `@method [static] Тип имя(Тип $a, …)` (и с префиксом) — имена классов в типе возврата, ограничениях шаблонов
+    метода и типах параметров; имя виртуального метода символом и связью не является;
+  - `@template`, `@template-covariant`, `@template-contravariant` (и с префиксом) — имена классов в ограничении
+    `of`/`as` и значении по умолчанию `=`;
+  - `@see`, `@uses`, `{@see …}`, `{@link …}` — FQSEN: `Класс` даёт связь класса, `функция()` — связь функции (с
+    запасным глобальным именем в namespace), `Класс::метод()`, `Класс::$св` (диапазон без `$`) и `Класс::КОНСТ` —
+    связь класса и место члена со статическим доступом (`self::`/`static::` — класс-подобное вокруг докблока,
+    `parent::` — его родитель); URL и остальные токены пропускаются.
+  Имена разрешаются по namespace и операторам `use` файла в точке докблока, ведущий `\` — от корня. Не считаются
+  связями слова прозы и описаний после типа, обычные комментарии (`//`, `/*`), встроенные типы и псевдотипы PHPStan
+  (`int`, `positive-int`, `non-empty-string`, `array-key`, `list`, `class-string`, `callable-string`, `numeric`,
+  `scalar`, `mixed`, `never`, `void`, `resource`, `iterable`, `object`, `self`, `static`, `$this`, `parent`, `true`,
+  `false`, `null` и остальные из `TypeNodeResolver` PHPStan), имена шаблонов из `@template`/`@template-covariant`/
+  `@template-contravariant` и локальных псевдонимов из `@phpstan-type`/`@psalm-type`/`@phpstan-import-type`/
+  `@psalm-import-type` в своей области (докблок и тело класс-подобного, функции или метода), ключи shape
+  (`array{a: Foo}`, кроме `Foo::KEY`), имена параметров `$x`.
 - Место члена — обращение к методу, свойству или константе класса-подобного (`->m()`, `?->m()`, `->p`, `?->p`,
   `::m()`, `::$p`, `::C`) с известным получателем: вид члена, имя (у статического свойства `::$p` — без `$`) и
   получатель — что файл говорит о классе получателя. Получатель — классы (`new X`, имя класса перед `::`; `self` и

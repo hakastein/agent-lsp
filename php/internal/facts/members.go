@@ -1,7 +1,6 @@
 package facts
 
 import (
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -868,249 +867,8 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 	return nil
 }
 
-type docVarTag struct {
-	typ, name string
-}
-
-// docVarTags returns every `@var T $name` tag in doc that names a variable.
-func docVarTags(doc string) []docVarTag {
-	var out []docVarTag
-	forEachDocTag(doc, "var", func(typ, name string) bool {
-		if name != "" {
-			out = append(out, docVarTag{typ: typ, name: name})
-		}
-		return true
-	})
-	return out
-}
-
-// docType returns the type text of the first tag of doc (return, var or param) for the variable name: a tag without
-// a variable fits any name, and any tag fits the name "".
-func docType(doc, tag, name string) string {
-	found := ""
-	forEachDocTag(doc, tag, func(typ, v string) bool {
-		if v == "" || name == "" || v == name {
-			found = typ
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func forEachDocTag(doc, tag string, fn func(typ, name string) bool) {
-	for i := 0; i < len(doc); i++ {
-		if doc[i] != '@' || (i > 0 && isIdentChar(doc[i-1])) {
-			continue
-		}
-		rest := doc[i+1:]
-		if !strings.HasPrefix(rest, tag) || len(rest) <= len(tag) || (rest[len(tag)] != ' ' && rest[len(tag)] != '\t') {
-			continue
-		}
-		j := i + 1 + len(tag)
-		for j < len(doc) && (doc[j] == ' ' || doc[j] == '\t') {
-			j++
-		}
-		typ, end := scanDocType(doc, j)
-		if typ == "" {
-			continue
-		}
-		if !fn(typ, scanDocVar(doc, end)) {
-			return
-		}
-	}
-}
-
-// scanDocType scans one PHPDoc type expression starting at start, keeping balanced brackets and callable return
-// types (`callable(int, string): bool`) intact.
-func scanDocType(doc string, start int) (string, int) {
-	i, depth := start, 0
-	afterReturnColon := false
-	for i < len(doc) {
-		ch := doc[i]
-		if ch == '\n' || ch == '\r' || (ch == '*' && i+1 < len(doc) && doc[i+1] == '/') {
-			break
-		}
-		switch ch {
-		case '(', '<', '{':
-			depth++
-			afterReturnColon = false
-			i++
-		case ')', '>', '}':
-			if depth > 0 {
-				depth--
-			}
-			i++
-		case ':':
-			if depth == 0 && i > start && doc[i-1] == ')' {
-				afterReturnColon = true
-			}
-			i++
-		case ' ', '\t':
-			if depth > 0 {
-				i++
-				continue
-			}
-			k := i
-			for k < len(doc) && (doc[k] == ' ' || doc[k] == '\t') {
-				k++
-			}
-			if afterReturnColon && k < len(doc) && doc[k] != '$' && doc[k] != '&' && doc[k] != '\n' && doc[k] != '\r' {
-				afterReturnColon = false
-				i = k
-				continue
-			}
-			if i > start && doc[i-1] == ')' && k < len(doc) && doc[k] == ':' {
-				afterReturnColon = true
-				i = k + 1
-				continue
-			}
-			return strings.TrimRight(doc[start:i], " \t"), i
-		default:
-			afterReturnColon = false
-			i++
-		}
-	}
-	return strings.TrimRight(doc[start:i], " \t"), i
-}
-
-// scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line.
-func scanDocVar(doc string, i int) string {
-	for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t') {
-		i++
-	}
-	if i < len(doc) && doc[i] == '&' {
-		i++
-	}
-	if strings.HasPrefix(doc[i:], "...") {
-		i += 3
-	}
-	if i >= len(doc) || doc[i] != '$' {
-		return ""
-	}
-	i++
-	start := i
-	for i < len(doc) && isIdentChar(doc[i]) {
-		i++
-	}
-	return doc[start:i]
-}
-
 func isIdentChar(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
-}
-
-// splitDocUnion splits a PHPDoc type expression on top-level `|` and `&` and unwraps balanced outer parentheses.
-func splitDocUnion(text string) []string { return splitDoc(text, "|&") }
-
-// splitDoc splits text on any top-level separator in seps and unwraps balanced outer parentheses.
-func splitDoc(text, seps string) []string {
-	var out []string
-	depth, start := 0, 0
-	flush := func(part string) {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return
-		}
-		if len(part) >= 2 && part[0] == '(' && part[len(part)-1] == ')' && balancedWrap(part) {
-			out = append(out, splitDoc(part[1:len(part)-1], seps)...)
-			return
-		}
-		out = append(out, part)
-	}
-	for i := 0; i < len(text); i++ {
-		switch text[i] {
-		case '(', '<', '{':
-			depth++
-		case ')', '>', '}':
-			if depth > 0 {
-				depth--
-			}
-		default:
-			if depth == 0 && strings.IndexByte(seps, text[i]) >= 0 {
-				flush(text[start:i])
-				start = i + 1
-			}
-		}
-	}
-	flush(text[start:])
-	return out
-}
-
-func balancedWrap(s string) bool {
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(', '<', '{':
-			depth++
-		case ')', '>', '}':
-			depth--
-			if depth == 0 {
-				return i == len(s)-1
-			}
-		}
-	}
-	return false
-}
-
-// docClass is a class name in PHPDoc, also qualified.
-var docClass = regexp.MustCompile(`^\\?[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*$`)
-
-// docScalars are the PHPDoc types that are not classes beside those PHP reserves.
-var docScalars = map[string]bool{"resource": true, "scalar": true, "numeric": true, "integer": true, "boolean": true,
-	"double": true, "list": true, "number": true}
-
-// docTypes is the class-likes of a PHPDoc type at the byte offset at: each union branch as a class key or an
-// `&`-joined intersection, a generic class without its parameters, Static for `static` and `$this`, Self for `self`
-// in a trait. Arrays, scalars and names that are not names of classes are none.
-func (c *collector) docTypes(text string, at int) []string {
-	if text == "" {
-		return nil
-	}
-	var out []string
-	for _, branch := range splitDoc(text, "|") {
-		var parts []string
-		for _, t := range splitDoc(branch, "&") {
-			if k := c.docSingleType(t, at); k != "" {
-				parts = append(parts, k)
-			}
-		}
-		parts = compactStrings(parts)
-		if len(parts) == 0 {
-			continue
-		}
-		if len(parts) > 1 {
-			slices.Sort(parts)
-		}
-		out = append(out, strings.Join(parts, "&"))
-	}
-	return out
-}
-
-func (c *collector) docSingleType(t string, at int) string {
-	t = strings.TrimPrefix(t, "?")
-	if i := strings.IndexAny(t, "<{"); i >= 0 {
-		t = t[:i]
-	}
-	lower := strings.ToLower(t)
-	if lower == "$this" || lower == "static" {
-		return Static
-	}
-	if lower == "self" && c.inTrait(at) {
-		return Self
-	}
-	if !docClass.MatchString(t) || docScalars[lower] {
-		return ""
-	}
-	parts := []ast.Vertex{}
-	for _, p := range strings.Split(strings.TrimPrefix(t, `\`), `\`) {
-		parts = append(parts, &ast.NamePart{Value: []byte(p)})
-	}
-	var name ast.Vertex = &ast.Name{Parts: parts}
-	if strings.HasPrefix(t, `\`) {
-		name = &ast.NameFullyQualified{Parts: parts}
-	}
-	return c.classKeyOf(name, &position.Position{StartPos: at})
 }
 
 func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {
@@ -1118,6 +876,7 @@ func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {
 	if p == nil {
 		return
 	}
+	c.collectDoc(p, false)
 	types := c.types(n.Type, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
 	if hasModifier(n.Modifiers, "private") {
 		types = append(types, Relation{Kind: RelPrivate})
@@ -1151,6 +910,7 @@ func (c *collector) property(v, node ast.Vertex, types []Relation) {
 // variable or default value (promoted property hooks) are isolated in an opaque scope.
 func (c *collector) Parameter(n *ast.Parameter) {
 	p := n.GetPosition()
+	c.collectDoc(p, false)
 	tail := n.Var
 	if n.DefaultValue != nil {
 		tail = n.DefaultValue
@@ -1192,6 +952,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 	if n.Position == nil {
 		return
 	}
+	c.collectDoc(n.Position, false)
 	k := c.classDeclAt(n.Position.StartPos)
 	if k == nil || k.decl < 0 {
 		return
