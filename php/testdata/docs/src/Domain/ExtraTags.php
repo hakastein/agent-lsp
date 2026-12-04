@@ -62,3 +62,27 @@ function sameLineTags($a1, $b1): void
 {
     $b1->bar();
 }
+
+/**
+ * @return ($x is int|string ? Foo : Bar)
+ */
+function condUnionBuiltin($x)
+{
+    return $x;
+}
+
+/**
+ * @return ($x is Foo|Bar ? Collection : Contract)
+ */
+function condUnionClass($x)
+{
+    return $x;
+}
+
+/**
+ * @return ($x is not Foo&Bar ? Collection : Contract)
+ */
+function condNotIntersection($x)
+{
+    return $x;
+}

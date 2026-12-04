@@ -1214,7 +1214,35 @@ func (p *docTypeParser) skipWS() {
 }
 
 func (p *docTypeParser) parseType() {
+	p.parseConditional()
+}
+
+func (p *docTypeParser) parseConditional() {
 	p.parseUnion()
+	p.skipWS()
+	saved := p.pos
+	if kw, after := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(kw, "is") &&
+		after < p.end && isWS(p.doc[after]) {
+		p.pos = after
+		p.skipWS()
+		if notKw, afterNot := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(notKw, "not") &&
+			afterNot < p.end && isWS(p.doc[afterNot]) {
+			p.pos = afterNot
+		}
+		p.parseUnion()
+		p.skipWS()
+		if p.pos < p.end && p.doc[p.pos] == '?' {
+			p.pos++
+			p.parseType()
+			p.skipWS()
+			if p.pos < p.end && p.doc[p.pos] == ':' {
+				p.pos++
+				p.parseType()
+			}
+			return
+		}
+		p.pos = saved
+	}
 }
 
 func (p *docTypeParser) parseUnion() {
@@ -1230,7 +1258,7 @@ func (p *docTypeParser) parseUnion() {
 }
 
 func (p *docTypeParser) parseIntersection() {
-	p.parseConditional()
+	p.parseUnary()
 	for {
 		p.skipWS()
 		if p.pos >= p.end || p.doc[p.pos] != '&' {
@@ -1241,35 +1269,7 @@ func (p *docTypeParser) parseIntersection() {
 			return
 		}
 		p.pos++
-		p.parseConditional()
-	}
-}
-
-func (p *docTypeParser) parseConditional() {
-	p.parseUnary()
-	p.skipWS()
-	saved := p.pos
-	if kw, after := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(kw, "is") &&
-		after < p.end && isWS(p.doc[after]) {
-		p.pos = after
-		p.skipWS()
-		if notKw, afterNot := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(notKw, "not") &&
-			afterNot < p.end && isWS(p.doc[afterNot]) {
-			p.pos = afterNot
-		}
 		p.parseUnary()
-		p.skipWS()
-		if p.pos < p.end && p.doc[p.pos] == '?' {
-			p.pos++
-			p.parseType()
-			p.skipWS()
-			if p.pos < p.end && p.doc[p.pos] == ':' {
-				p.pos++
-				p.parseType()
-			}
-			return
-		}
-		p.pos = saved
 	}
 }
 
