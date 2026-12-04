@@ -155,11 +155,12 @@ CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target);
 
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
-	root   string
-	vendor string // Composer vendor-dir relative to root with forward slashes, or ""
-	db     *cachedb.DB
-	salt   []byte
-	stubs  string // the root of the stubs in php1_files
+	root     string
+	vendor   string // Composer vendor-dir relative to root with forward slashes, or ""
+	db       *cachedb.DB
+	salt     []byte
+	stubs    string // the root of the stubs in php1_files
+	stubsDir string // <cache dir>/agent-lsp/php-stubs/<digest>
 }
 
 // Open opens the index of root, a directory with a composer.json file or a .git entry, and brings it up to the
@@ -190,11 +191,15 @@ func Open(root string, ignore []string, logf func(format string, args ...any)) (
 	if err != nil {
 		return nil, err
 	}
+	stubDir, err := stubsDir(stubs.digest)
+	if err != nil {
+		return nil, err
+	}
 	db, err := cachedb.Open(schema)
 	if err != nil {
 		return nil, err
 	}
-	ix := &Index{root: root, vendor: vendor, db: db, salt: s, stubs: "stubs:" + stubs.digest}
+	ix := &Index{root: root, vendor: vendor, db: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
 	if err := ix.open(stubs, ignore, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
@@ -652,19 +657,15 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 			&n.EndColumn, &r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
 			return err
 		}
-		switch {
-		case root == ix.stubs:
-			s.Origin = agentlsp.OriginStd
+		if root == ix.stubs {
 			var err error
-			if n.File, err = stubFile(strings.TrimPrefix(ix.stubs, "stubs:"), p); err != nil {
+			if n.File, err = stubFile(ix.stubsDir, p); err != nil {
 				return fmt.Errorf("php: %w", err)
 			}
-		case ix.isVendor(p):
-			s.Origin = agentlsp.OriginVendor
-			n.File = ix.path(p)
-		default:
+		} else {
 			n.File = ix.path(p)
 		}
+		s.Origin = ix.Origin(n.File)
 		r.File = n.File
 		out = append(out, s)
 		return nil
@@ -737,6 +738,23 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 		return nil, nil
 	}
 	return []string{key}, ix.db.Err(err)
+}
+
+// Origin says where the file at the absolute path lives, by the rule of the Origin of a Declaration: in the stubs,
+// under the Composer vendor directory of the root (vendor/ or config.vendor-dir) or a vendor path segment, under the
+// root, or elsewhere, as a dependency. The path is matched as given, without resolving symlinks; the file need not
+// exist.
+func (ix *Index) Origin(path string) agentlsp.Origin {
+	if withinDir(ix.stubsDir, path) {
+		return agentlsp.OriginStd
+	}
+	if rel, err := filepath.Rel(ix.root, path); err == nil && filepath.IsLocal(rel) {
+		if ix.isVendor(filepath.ToSlash(rel)) {
+			return agentlsp.OriginVendor
+		}
+		return agentlsp.OriginRoot
+	}
+	return agentlsp.OriginModule
 }
 
 // path is the absolute path of the file p of the root.
