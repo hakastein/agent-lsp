@@ -876,8 +876,8 @@ func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {
 	if p == nil {
 		return
 	}
-	c.collectDoc(p, false)
-	types := c.types(n.Type, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
+	pd := c.collectDoc(p, false)
+	types := c.types(n.Type, pd.docType("var", ""), p.StartPos)
 	if hasModifier(n.Modifiers, "private") {
 		types = append(types, Relation{Kind: RelPrivate})
 	}
@@ -926,7 +926,7 @@ func (c *collector) Parameter(n *ast.Parameter) {
 		c.spoilTarget(n.Var)
 		return
 	}
-	types := c.types(n.Type, docType(c.paramDoc[n], "param", name), p.StartPos)
+	types := c.types(n.Type, c.paramDoc[n].docType("param", name), p.StartPos)
 	if len(n.Modifiers) > 0 {
 		propTypes := types
 		if hasModifier(n.Modifiers, "private") {

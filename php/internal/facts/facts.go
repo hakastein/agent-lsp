@@ -76,9 +76,9 @@ func Parse(src []byte) (Facts, []string) {
 		ns:          nsresolver.NewNamespace(""),
 		skip:        map[ast.Vertex]bool{},
 		kinds:       map[ast.Vertex]string{},
-		paramDoc:    map[ast.Vertex]string{},
+		paramDoc:    map[ast.Vertex]*parsedDoc{},
 		closureCall: map[ast.Vertex]rawGuard{},
-		seenDocs:    map[int]bool{},
+		docs:        map[int]*parsedDoc{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
@@ -90,12 +90,12 @@ func Parse(src []byte) (Facts, []string) {
 type collector struct {
 	visitor.Null
 	lines       lines
-	ns          *nsresolver.Namespace   // the namespace and the use statements in effect where the traversal is
-	skip        map[ast.Vertex]bool     // names that name no declaration: namespace names, names of use statements
-	kinds       map[ast.Vertex]string   // names of functions and constants; any other name is of a class
-	paramDoc    map[ast.Vertex]string   // doc comment of the enclosing function/method for each Parameter node
-	closureCall map[ast.Vertex]rawGuard // call and argument position receiving a closure or arrow function
-	seenDocs    map[int]bool            // byte offsets of docblocks already scanned for links and members
+	ns          *nsresolver.Namespace     // the namespace and the use statements in effect where the traversal is
+	skip        map[ast.Vertex]bool       // names that name no declaration: namespace names, names of use statements
+	kinds       map[ast.Vertex]string     // names of functions and constants; any other name is of a class
+	paramDoc    map[ast.Vertex]*parsedDoc // parsed doc comment of the enclosing function/method for each Parameter node
+	closureCall map[ast.Vertex]rawGuard   // call and argument position receiving a closure or arrow function
+	docs        map[int]*parsedDoc        // parsed docblocks keyed by the byte offset of `/**`
 
 	classes        []classDecl
 	templateScopes []templateScope
@@ -413,13 +413,12 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 	if p == nil {
 		return
 	}
-	c.collectDoc(p, false)
-	doc := c.doc(p.StartPos)
-	if doc == "" {
+	pd := c.collectDoc(p, false)
+	if pd == nil {
 		return
 	}
 	selfClass := c.classKeyAt(p.StartPos)
-	for _, tag := range docVarTags(doc) {
+	for _, tag := range pd.varTags() {
 		cs := classesOf(c.types(nil, tag.typ, p.StartPos), selfClass)
 		if len(cs) == 0 {
 			continue
@@ -577,12 +576,12 @@ func (c *collector) relations(kind string, names []ast.Vertex, p *position.Posit
 	return out
 }
 
-func (c *collector) setParamDoc(params []ast.Vertex, doc string) {
-	if doc == "" {
+func (c *collector) setParamDoc(params []ast.Vertex, pd *parsedDoc) {
+	if pd == nil || len(pd.tags) == 0 {
 		return
 	}
 	for _, p := range params {
-		c.paramDoc[p] = doc
+		c.paramDoc[p] = pd
 	}
 }
 
@@ -596,7 +595,7 @@ func hasModifier(mods []ast.Vertex, want string) bool {
 }
 
 func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
-	c.collectDoc(n.Position, true)
+	pd := c.collectDoc(n.Position, true)
 	body := -1 // a method without a body: its signature is its whole text
 	if n.Position != nil {
 		body = n.Position.EndPos
@@ -606,33 +605,34 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 		body = startOf(list.OpenCurlyBracketTkn)
 	}
 	if d := c.member(agentlsp.KindMethod, n.Name, n, body); d != nil {
-		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
+		d.Relations = c.types(n.ReturnType, pd.docType("return", ""), n.Position.StartPos)
 		if hasModifier(n.Modifiers, "abstract") || !hasBody {
 			d.Relations = append(d.Relations, Relation{Kind: RelAbstract})
 		}
 		if hasModifier(n.Modifiers, "private") {
 			d.Relations = append(d.Relations, Relation{Kind: RelPrivate})
 		}
-		d.Params = c.declParams(n.Params, d.Doc, n.Position.StartPos)
-		c.setParamDoc(n.Params, d.Doc)
+		d.Params = c.declParams(n.Params, pd, n.Position.StartPos)
+		c.setParamDoc(n.Params, pd)
 	}
 	c.scope(n, &scope{})
 }
 
 func (c *collector) StmtFunction(n *ast.StmtFunction) {
-	c.collectDoc(n.Position, true)
+	pd := c.collectDoc(n.Position, true)
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))
-		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
-		d.Params = c.declParams(n.Params, d.Doc, n.Position.StartPos)
+		d.Relations = c.types(n.ReturnType, pd.docType("return", ""), n.Position.StartPos)
+		d.Params = c.declParams(n.Params, pd, n.Position.StartPos)
 		c.decls = append(c.decls, d)
-		c.setParamDoc(n.Params, d.Doc)
+		c.setParamDoc(n.Params, pd)
 	}
 	c.scope(n, &scope{})
 	c.blockHints(n.Stmts, n.Position)
 }
 
 func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
+	c.collectDoc(n.Position, true)
 	s := &scope{arrow: true, closure: true, staticClosure: n.StaticTkn != nil}
 	if !s.staticClosure {
 		if g, ok := c.closureCall[n]; ok {
@@ -643,6 +643,7 @@ func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 }
 
 func (c *collector) ExprClosure(n *ast.ExprClosure) {
+	c.collectDoc(n.Position, true)
 	s := &scope{imports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
 	if !s.staticClosure {
 		if g, ok := c.closureCall[n]; ok {
@@ -669,7 +670,7 @@ func (c *collector) scope(n ast.Vertex, s *scope) {
 }
 
 func (c *collector) ExprAssign(n *ast.ExprAssign) {
-	c.collectDoc(n.Position, false)
+	pd := c.collectDoc(n.Position, false)
 	name := variable(n.Var)
 	if name == "" || n.Position == nil {
 		c.spoilTarget(n.Var)
@@ -678,7 +679,7 @@ func (c *collector) ExprAssign(n *ast.ExprAssign) {
 	r := c.recv(n.Expr)
 	// `/** @var T $x */` or `/** @var T */` right before the assignment states what it gives.
 	selfClass := c.classKeyAt(n.Position.StartPos)
-	if cs := classesOf(c.types(nil, docType(c.doc(n.Position.StartPos), "var", name), n.Position.StartPos),
+	if cs := classesOf(c.types(nil, pd.docType("var", name), n.Position.StartPos),
 		selfClass); len(cs) > 0 {
 		r = recv{classes: cs, caller: selfClass}
 	}

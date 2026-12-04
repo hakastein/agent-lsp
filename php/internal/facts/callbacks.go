@@ -117,7 +117,7 @@ var (
 	qualifiedIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
 
-func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param {
+func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Param {
 	var out []Param
 	for i, p := range params {
 		param, ok := p.(*ast.Parameter)
@@ -127,10 +127,10 @@ func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param 
 		name := variable(param.Var)
 		var paramDoc string
 		if name != "" {
-			paramDoc = docType(doc, "param", name)
+			paramDoc = pd.docType("param", name)
 		}
 		callable := paramCallableMask(param.Type, paramDoc)
-		closureThis := strings.Join(compactStrings(c.docTypes(docClosureThis(doc, name), at)), "|")
+		closureThis := strings.Join(compactStrings(c.docTypes(pd.docClosureThis(name), at)), "|")
 		byRef := param.AmpersandTkn != nil
 		if callable != 0 || byRef || closureThis != "" {
 			out = append(out, Param{

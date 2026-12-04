@@ -1,0 +1,44 @@
+<?php
+
+namespace Domain;
+
+/**
+ * @phpstan-type AliasBody array{item: Foo, alt: Bar}
+ * @psalm-type PsalmAlias = Bar
+ * @phpstan-type GenericAlias<G of Foo> array{v: G, b: Bar}
+ * @phpstan-import-type Imported from Bar as LocalImported
+ * @psalm-import-type OtherImported from Foo
+ * @phpstan-require-extends Foo
+ * @psalm-require-implements Contract
+ * @phpstan-sealed Foo|Bar
+ * @psalm-inheritors Foo
+ * @phan-inherits Collection<int, Bar>
+ * @see SOME_CONST
+ * @see \Domain\SOME_CONST
+ * @see JSON_THROW_ON_ERROR
+ */
+class ExtraTags extends Collection
+{
+    /**
+     * @phpstan-assert Foo $a
+     * @phpstan-assert-if-true !Bar $a
+     * @phpstan-assert-if-false =Foo $a->prop
+     * @psalm-assert !=Bar $a
+     * @phpstan-self-out Box<Foo>
+     * @psalm-this-out Box<Bar>
+     * @phan-real-return Foo
+     * @param $error_type[optional]
+     * @param &$ref[required]
+     * @param ...$rest[optional]
+     * @param LocalImported $imp
+     */
+    public function check($a, $error_type = null, &$ref = null, ...$rest): void
+    {
+        $closure = /** @template T @param T $z @param Foo $c */ function ($z, $c) {
+            /** @var T $inner */
+            $inner = $z;
+            return $inner;
+        };
+        $arrow = /** @template T @param T $z @return Bar */ fn ($z) => $z;
+    }
+}

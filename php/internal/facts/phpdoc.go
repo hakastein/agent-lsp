@@ -39,8 +39,8 @@ var docBuiltinTypes = map[string]bool{
 	"key-of": true, "value-of": true, "int-mask-of": true, "int-mask": true, "template-type": true,
 }
 
-// docTypeTags are the normalized block tags (after stripping optional phpstan-/psalm- prefix) whose payload begins
-// with a PHPDoc type expression.
+// docTypeTags are the normalized block tags (with or without phpstan-/psalm-/phan- prefix) whose payload begins with
+// a PHPDoc type expression. Source: phpstan/phpdoc-parser src/Parser/PhpDocParser.php (parseTagValue).
 var docTypeTags = map[string]bool{
 	"param": true, "return": true, "var": true, "throws": true,
 	"property": true, "property-read": true, "property-write": true, "mixin": true,
@@ -49,27 +49,50 @@ var docTypeTags = map[string]bool{
 	"param-out": true, "param-closure-this": true,
 }
 
-// templateScope records template (and local type alias) names valid inside [start, end) byte offsets.
+// docPrefixedTypeTags are block tags that carry a type expression only when prefixed with phpstan-/psalm-/phan-.
+// Source: phpstan/phpdoc-parser src/Parser/PhpDocParser.php (parseTagValue).
+var docPrefixedTypeTags = map[string]bool{
+	"require-extends": true, "require-implements": true,
+	"sealed": true, "inheritors": true,
+	"self-out": true, "this-out": true,
+	"inherits": true, "real-return": true,
+}
+
+// docAssertTags are prefixed assertion tags (`@phpstan-assert*`, `@psalm-assert*`, `@phan-assert*`) whose type may be
+// preceded by `!` and/or `=`.
+var docAssertTags = map[string]bool{
+	"assert": true, "assert-if-true": true, "assert-if-false": true,
+}
+
+// templateScope records template and local type alias names valid inside [start, end) byte offsets.
 type templateScope struct {
 	start, end int
 	names      map[string]bool
 }
 
+// parsedDoc caches the raw text and parsed block tags of one docblock so each docblock is scanned once per file.
+type parsedDoc struct {
+	text      string
+	start     int
+	tags      []docTag
+	collected bool
+}
+
 // docTag is one block tag scanned from a PHPDoc comment, with byte offsets relative to the docblock string.
 type docTag struct {
-	kind     string // normalized tag name without phpstan-/psalm- prefix
-	prefix   string // "", "phpstan-", or "psalm-"
-	typStart int    // start offset of type expression in doc (for docTypeTags)
-	typEnd   int    // end offset of type expression in doc (for docTypeTags)
+	kind     string // normalized tag name without phpstan-/psalm-/phan- prefix
+	prefix   string // "", "phpstan-", "psalm-", or "phan-"
+	typStart int    // start offset of type expression in doc (for type-carrying tags)
+	typEnd   int    // end offset of type expression in doc (for type-carrying tags)
 	varName  string // optional variable name without "$" (for @param, @var, @param-out, @param-closure-this)
 	bodyOff  int    // start offset of the tag body (after tag name and horizontal spaces)
 	bodyEnd  int    // end offset of the tag body
 }
 
-// docRef is a class link, function link or member access extracted from a PHPDoc tag, with byte offsets in doc.
+// docRef is a class link, function link, constant link or member access extracted from a PHPDoc tag.
 type docRef struct {
-	kind       string // classRef, functionRef, MemberMethod, MemberProperty or MemberConst
-	name       string // raw class/function name (for links) or member name (for member accesses)
+	kind       string // classRef, functionRef, constRef, MemberMethod, MemberProperty or MemberConst
+	name       string // raw class/function/constant name (for links) or member name (for member accesses)
 	class      string // raw class name ("self", "static", "parent", or class name) for member accesses
 	start, end int    // byte offsets in doc for Link.Name or Member.Range
 }
@@ -78,47 +101,49 @@ type docVarTag struct {
 	typ, name string
 }
 
-// docVarTags returns every `@var T $name` (and prefixed) tag in doc that names a variable.
-func docVarTags(doc string) []docVarTag {
+// varTags returns every `@var T $name` (and prefixed) tag in pd that names a variable.
+func (pd *parsedDoc) varTags() []docVarTag {
+	if pd == nil || len(pd.tags) == 0 {
+		return nil
+	}
 	var out []docVarTag
-	forEachBlockTag(doc, func(t docTag) bool {
+	for _, t := range pd.tags {
 		if t.kind == "var" && t.typStart < t.typEnd && t.varName != "" {
-			out = append(out, docVarTag{typ: doc[t.typStart:t.typEnd], name: t.varName})
+			out = append(out, docVarTag{typ: pd.text[t.typStart:t.typEnd], name: t.varName})
 		}
-		return true
-	})
+	}
 	return out
 }
 
-// docType returns the type text of the highest-priority tag of doc (phpstan- > psalm- > plain) for the variable name:
+// docType returns the type text of the highest-priority tag of pd (phpstan- > psalm- > plain) for the variable name:
 // a tag without a variable fits any name, and any tag fits the name "".
-func docType(doc, tag, name string) string {
-	return docTypeMatch(doc, tag, name, false)
+func (pd *parsedDoc) docType(tag, name string) string {
+	return pd.docTypeMatch(tag, name, false)
 }
 
-func docClosureThis(doc, name string) string {
-	if doc == "" || name == "" {
+func (pd *parsedDoc) docClosureThis(name string) string {
+	if pd == nil || name == "" {
 		return ""
 	}
-	return docTypeMatch(doc, "param-closure-this", name, true)
+	return pd.docTypeMatch("param-closure-this", name, true)
 }
 
-func docTypeMatch(doc, tag, name string, exactVar bool) string {
-	if doc == "" {
+func (pd *parsedDoc) docTypeMatch(tag, name string, exactVar bool) string {
+	if pd == nil || len(pd.tags) == 0 {
 		return ""
 	}
 	bestPrio := -1
 	best := ""
-	forEachBlockTag(doc, func(t docTag) bool {
+	for _, t := range pd.tags {
 		if t.kind != tag || t.typStart >= t.typEnd {
-			return true
+			continue
 		}
 		if exactVar {
 			if t.varName != name {
-				return true
+				continue
 			}
 		} else if t.varName != "" && name != "" && t.varName != name {
-			return true
+			continue
 		}
 		prio := 0
 		switch t.prefix {
@@ -129,11 +154,31 @@ func docTypeMatch(doc, tag, name string, exactVar bool) string {
 		}
 		if prio > bestPrio {
 			bestPrio = prio
-			best = doc[t.typStart:t.typEnd]
+			best = pd.text[t.typStart:t.typEnd]
 		}
-		return true
-	})
+	}
 	return best
+}
+
+// parseDoc returns the cached parsedDoc directly before start, or nil for none.
+func (c *collector) parseDoc(start int) *parsedDoc {
+	open, end := c.docBounds(start)
+	if open < 0 {
+		return nil
+	}
+	if pd, ok := c.docs[open]; ok {
+		return pd
+	}
+	text := string(c.lines.src[open:end])
+	pd := &parsedDoc{text: text, start: open}
+	if strings.ContainsRune(text, '@') {
+		forEachBlockTag(text, func(t docTag) bool {
+			pd.tags = append(pd.tags, t)
+			return true
+		})
+	}
+	c.docs[open] = pd
+	return pd
 }
 
 // docTypes is the class-likes of a PHPDoc type at the byte offset at: each union branch as a class key or an
@@ -192,24 +237,24 @@ func (c *collector) resolveDocValueType(raw string, at int) string {
 	return c.classKeyOf(docNameVertex(raw), &position.Position{StartPos: at})
 }
 
-// collectDoc scans the docblock directly before p (once per docblock) and records its class/function links and
-// member accesses. When scopeNode is true (class-like, function or method), `@template` and local type alias names
-// declared in the docblock are registered for p's byte range.
-func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
+// collectDoc scans the docblock directly before p (once per docblock) and records its links and member accesses,
+// returning the cached parsedDoc for callers that also inspect its tags. When scopeNode is true (class-like,
+// function, method, closure or arrow function), `@template` and local type alias names are registered for p's range.
+func (c *collector) collectDoc(p *position.Position, scopeNode bool) *parsedDoc {
 	if p == nil {
-		return
+		return nil
 	}
-	doc, docStart := c.docAt(p.StartPos)
-	if doc == "" || c.seenDocs[docStart] {
-		return
+	pd := c.parseDoc(p.StartPos)
+	if pd == nil || pd.collected {
+		return pd
 	}
-	c.seenDocs[docStart] = true
+	pd.collected = true
 
-	var tags []docTag
-	forEachBlockTag(doc, func(t docTag) bool {
-		tags = append(tags, t)
-		return true
-	})
+	doc := pd.text
+	hasInline := strings.Contains(doc, "{@")
+	if len(pd.tags) == 0 && !hasInline {
+		return pd
+	}
 
 	// Pass 1: gather template and local type alias names declared in this docblock.
 	var declared map[string]bool
@@ -222,7 +267,7 @@ func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
 		}
 		declared[name] = true
 	}
-	for _, t := range tags {
+	for _, t := range pd.tags {
 		switch t.kind {
 		case "template", "template-covariant", "template-contravariant":
 			if name, _ := scanIdentAt(doc, t.bodyOff, t.bodyEnd); name != "" {
@@ -261,9 +306,9 @@ func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
 	// Pass 2: collect links and member sites from every block tag and inline tag.
 	var refs []docRef
 	emit := func(r docRef) { refs = append(refs, r) }
-	for _, t := range tags {
+	for _, t := range pd.tags {
 		switch {
-		case docTypeTags[t.kind]:
+		case docTypeTags[t.kind], t.prefix != "" && (docPrefixedTypeTags[t.kind] || docAssertTags[t.kind]):
 			if t.typStart < t.typEnd {
 				walkDocType(doc, t.typStart, t.typEnd, templates, emit)
 			}
@@ -271,14 +316,21 @@ func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
 			parseDocMethod(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case t.kind == "template" || t.kind == "template-covariant" || t.kind == "template-contravariant":
 			parseDocTemplateBounds(doc, t.bodyOff, t.bodyEnd, templates, emit)
+		case t.prefix != "" && t.kind == "type":
+			parseDocTypeAlias(doc, t.bodyOff, t.bodyEnd, templates, emit)
+		case t.prefix != "" && t.kind == "import-type":
+			parseDocImportType(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case (t.kind == "see" || t.kind == "uses") && t.prefix == "":
 			parseDocFQSEN(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		}
 	}
-	scanInlineDocTags(doc, templates, emit)
+	if hasInline {
+		scanInlineDocTags(doc, templates, emit)
+	}
 
 	at := p.StartPos
 	selfClass := c.classKeyAt(at)
+	docStart := pd.start
 	for _, r := range refs {
 		span := Range{Start: c.lines.at(docStart + r.start), End: c.lines.at(docStart + r.end)}
 		switch r.kind {
@@ -288,6 +340,10 @@ func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
 			}
 		case functionRef:
 			if key, fallback := c.resolveName(docNameVertex(r.name), functionRef); key != "" {
+				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span})
+			}
+		case constRef:
+			if key, fallback := c.resolveName(docNameVertex(r.name), constRef); key != "" {
 				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span})
 			}
 		case MemberMethod, MemberProperty, MemberConst:
@@ -305,6 +361,7 @@ func (c *collector) collectDoc(p *position.Position, scopeNode bool) {
 			})
 		}
 	}
+	return pd
 }
 
 func (c *collector) docStaticRecv(class string, at int) recv {
@@ -387,13 +444,21 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 					bodyOff++
 				}
 				switch {
-				case docTypeTags[kind]:
+				case docTypeTags[kind], prefix != "" && docPrefixedTypeTags[kind]:
 					typStart, typEnd := scanDocTypeRange(doc, bodyOff, limit)
-					varName := scanDocVar(doc, typEnd, limit)
+					varName, afterVar := scanDocVar(doc, typEnd, limit)
 					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, varName: varName, bodyOff: bodyOff, bodyEnd: typEnd}) {
 						return
 					}
-					i = nextLineStart(doc, typEnd, limit)
+					i = advanceAfterTag(doc, afterVar, limit)
+					continue
+				case prefix != "" && docAssertTags[kind]:
+					tOff := skipAssertModifiers(doc, bodyOff, limit)
+					typStart, typEnd := scanDocTypeRange(doc, tOff, limit)
+					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, bodyOff: bodyOff, bodyEnd: typEnd}) {
+						return
+					}
+					i = advanceAfterTag(doc, typEnd, limit)
 					continue
 				case kind == "method":
 					sigEnd := scanMethodEnd(doc, bodyOff, limit)
@@ -407,11 +472,18 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 					if !fn(docTag{kind: kind, prefix: prefix, bodyOff: bodyOff, bodyEnd: tEnd}) {
 						return
 					}
+					i = advanceAfterTag(doc, tEnd, limit)
+					continue
+				case prefix != "" && kind == "type":
+					tEnd := scanTypeAliasEnd(doc, bodyOff, limit)
+					if !fn(docTag{kind: "type", prefix: prefix, bodyOff: bodyOff, bodyEnd: tEnd}) {
+						return
+					}
 					i = nextLineStart(doc, tEnd, limit)
 					continue
-				case prefix != "" && (kind == "type" || kind == "import-type"):
+				case prefix != "" && kind == "import-type":
 					lineEnd := endOfLine(doc, bodyOff, limit)
-					if !fn(docTag{kind: kind, prefix: prefix, bodyOff: bodyOff, bodyEnd: lineEnd}) {
+					if !fn(docTag{kind: "import-type", prefix: prefix, bodyOff: bodyOff, bodyEnd: lineEnd}) {
 						return
 					}
 					i = nextLineStart(doc, lineEnd, limit)
@@ -437,24 +509,54 @@ func splitTagPrefix(raw string) (prefix, kind string) {
 	if rest, ok := strings.CutPrefix(raw, "psalm-"); ok {
 		return "psalm-", rest
 	}
+	if rest, ok := strings.CutPrefix(raw, "phan-"); ok {
+		return "phan-", rest
+	}
 	return "", raw
 }
 
-func endOfLine(doc string, i, limit int) int {
-	for i < limit && doc[i] != '\n' && doc[i] != '\r' {
+// skipAssertModifiers skips optional `!` (negation) and `=` (equality) before the type in `@phpstan-assert*`.
+func skipAssertModifiers(doc string, i, limit int) int {
+	if i < limit && doc[i] == '!' {
 		i++
+		for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+			i++
+		}
+	}
+	if i < limit && doc[i] == '=' {
+		i++
+		for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+			i++
+		}
 	}
 	return i
 }
 
+func endOfLine(doc string, i, limit int) int {
+	if rel := strings.IndexAny(doc[i:limit], "\n\r"); rel >= 0 {
+		return i + rel
+	}
+	return limit
+}
+
 func nextLineStart(doc string, i, limit int) int {
-	for i < limit && doc[i] != '\n' {
-		i++
+	if rel := strings.IndexByte(doc[i:limit], '\n'); rel >= 0 {
+		return i + rel + 1
 	}
-	if i < limit && doc[i] == '\n' {
-		i++
+	return limit
+}
+
+// advanceAfterTag continues on the same line when another `@tag` follows immediately (e.g. single-line closure
+// docblocks `/** @template T @param T $x */`), otherwise skips to the next line.
+func advanceAfterTag(doc string, i, limit int) int {
+	k := i
+	for k < limit && (doc[k] == ' ' || doc[k] == '\t') {
+		k++
 	}
-	return i
+	if k < limit && doc[k] == '@' {
+		return k
+	}
+	return nextLineStart(doc, k, limit)
 }
 
 // isNextLineBlockTag reports whether the line starting after the newline at i begins with a block tag `@...`.
@@ -476,7 +578,14 @@ func isNextLineBlockTag(doc string, i, limit int) bool {
 
 // scanDocTypeRange scans one PHPDoc type expression starting at start (up to limit), keeping balanced brackets
 // (including multiline shapes/generics), `|`/`&` with spaces, and callable return types (`callable(Foo): Bar`) intact.
+// A type never begins with `$var` (other than `$this`), `&` or `...`: those are typeless parameter tags.
 func scanDocTypeRange(doc string, start, limit int) (int, int) {
+	if start >= limit ||
+		(doc[start] == '$' && !isThisPrefix(doc, start, limit)) ||
+		doc[start] == '&' ||
+		(start+3 <= limit && doc[start:start+3] == "...") {
+		return start, start
+	}
 	i, depth := start, 0
 	afterOp := false
 	afterCloseParen := false
@@ -614,8 +723,10 @@ func isThisPrefix(doc string, i, limit int) bool {
 	return i+5 == limit || !isIdentChar(doc[i+5])
 }
 
-// scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line.
-func scanDocVar(doc string, i, limit int) string {
+// scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line
+// and returns the name and the offset immediately after it (or the original offset when no variable follows).
+func scanDocVar(doc string, i, limit int) (string, int) {
+	orig := i
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
@@ -626,14 +737,14 @@ func scanDocVar(doc string, i, limit int) string {
 		i += 3
 	}
 	if i >= limit || doc[i] != '$' {
-		return ""
+		return "", orig
 	}
 	i++
 	start := i
 	for i < limit && isIdentChar(doc[i]) {
 		i++
 	}
-	return doc[start:i]
+	return doc[start:i], i
 }
 
 // scanMethodEnd finds the end offset of a `@method` signature, spanning lines while inside balanced brackets.
@@ -688,7 +799,7 @@ func scanTemplateEnd(doc string, start, limit int) int {
 		}
 		_, i = scanDocTypeRange(doc, i, limit)
 	}
-	return endOfLine(doc, i, limit)
+	return i
 }
 
 func parseDocTemplateBounds(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
@@ -722,6 +833,62 @@ func parseDocTemplateBounds(doc string, start, limit int, templates map[string]b
 	}
 }
 
+// scanTypeAliasEnd finds the end offset of `@phpstan-type Alias[<T>] [=] Type`, supporting multiline types.
+func scanTypeAliasEnd(doc string, start, limit int) int {
+	_, i := scanIdentAt(doc, start, limit)
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	if i < limit && doc[i] == '<' {
+		if closeIdx := findMatchingBracket(doc, i, limit, '<', '>'); closeIdx >= 0 {
+			i = closeIdx + 1
+		}
+	}
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	if i < limit && doc[i] == '=' {
+		i++
+		for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+			i++
+		}
+	}
+	_, end := scanDocTypeRange(doc, i, limit)
+	return endOfLine(doc, end, limit)
+}
+
+// parseDocTypeAlias parses `@phpstan-type Alias[<T of Bound>] [=] Type` and emits links from the template bounds
+// and the alias body type; the alias name itself is not a link.
+func parseDocTypeAlias(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+	alias, i := scanIdentAt(doc, start, limit)
+	if alias == "" {
+		return
+	}
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	scope := templates
+	if i < limit && doc[i] == '<' {
+		if closeIdx := findMatchingBracket(doc, i, limit, '<', '>'); closeIdx >= 0 {
+			scope = parseInlineTemplateList(doc, i+1, closeIdx, templates, emit)
+			i = closeIdx + 1
+		}
+	}
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	if i < limit && doc[i] == '=' {
+		i++
+		for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+			i++
+		}
+	}
+	tStart, tEnd := scanDocTypeRange(doc, i, limit)
+	if tStart < tEnd {
+		walkDocType(doc, tStart, tEnd, scope, emit)
+	}
+}
+
 func parseImportTypeAlias(doc string, start, limit int) string {
 	orig, i := scanIdentAt(doc, start, limit)
 	if orig == "" {
@@ -750,6 +917,34 @@ func parseImportTypeAlias(doc string, start, limit int) string {
 		}
 	}
 	return orig
+}
+
+// parseDocImportType parses `@phpstan-import-type Orig from Class [as Alias]` and emits the class link after `from`.
+func parseDocImportType(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+	orig, i := scanIdentAt(doc, start, limit)
+	if orig == "" {
+		return
+	}
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	kw, i := scanIdentAt(doc, i, limit)
+	if !strings.EqualFold(kw, "from") {
+		return
+	}
+	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
+		i++
+	}
+	cStart := i
+	for i < limit && (isIdentChar(doc[i]) || doc[i] == '\\') {
+		i++
+	}
+	if cStart < i {
+		raw := doc[cStart:i]
+		if isDocClassLink(raw, templates) {
+			emit(docRef{kind: classRef, name: raw, start: cStart, end: i})
+		}
+	}
 }
 
 // parseDocMethod parses `@method [static] [ReturnType] name[<Templates>](Params...)` and emits class links in the
@@ -840,12 +1035,6 @@ func parseDocMethodParams(doc string, start, end int, templates map[string]bool,
 		if p.pos >= p.end {
 			continue
 		}
-		// Skip untyped parameter (`$a`, `&$a`, `...$a`).
-		if doc[p.pos] == '$' ||
-			(doc[p.pos] == '&' && p.pos+1 < p.end && doc[p.pos+1] == '$') ||
-			(p.pos+3 <= p.end && doc[p.pos:p.pos+3] == "...") {
-			continue
-		}
 		tStart, tEnd := scanDocTypeRange(doc, p.pos, p.end)
 		if tStart < tEnd {
 			walkDocType(doc, tStart, tEnd, templates, emit)
@@ -888,7 +1077,7 @@ func scanInlineDocTags(doc string, templates map[string]bool, emit func(docRef))
 }
 
 // parseDocFQSEN parses the first token in doc[start:limit] as a PHPDoc FQSEN:
-// Class, Class::method(), Class::$prop, Class::CONST, or func(); URLs and non-FQSEN tokens are skipped.
+// Class or constant, Class::method(), Class::$prop, Class::CONST, or func(); URLs and non-FQSEN tokens are skipped.
 func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	for start < limit && (doc[start] == ' ' || doc[start] == '\t') {
 		start++
@@ -944,8 +1133,10 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 		}
 		return
 	}
+	// A bare FQSEN without `::` or `()` may name either a class-like or a constant (their keys are disjoint).
 	if isDocClassLink(tok, templates) {
 		emit(docRef{kind: classRef, name: tok, start: start, end: end})
+		emit(docRef{kind: constRef, name: tok, start: start, end: end})
 	}
 }
 
@@ -1102,7 +1293,7 @@ func (p *docTypeParser) parseUnary() {
 }
 
 func (p *docTypeParser) parsePostfix() {
-	p.parsePrimary()
+	isPlainVar := p.parsePrimary()
 	for {
 		p.skipWS()
 		if p.pos >= p.end || p.doc[p.pos] != '[' {
@@ -1115,6 +1306,9 @@ func (p *docTypeParser) parsePostfix() {
 		}
 		inner := p.pos + 1
 		p.pos = closeIdx + 1
+		if isPlainVar {
+			continue
+		}
 		sub := docTypeParser{doc: p.doc, pos: inner, end: closeIdx, templates: p.templates, emit: p.emit}
 		sub.skipWS()
 		if sub.pos < sub.end {
@@ -1123,10 +1317,11 @@ func (p *docTypeParser) parsePostfix() {
 	}
 }
 
-func (p *docTypeParser) parsePrimary() {
+// parsePrimary parses a primary type and reports whether it was a plain `$var` (not `$this`).
+func (p *docTypeParser) parsePrimary() bool {
 	p.skipWS()
 	if p.pos >= p.end {
-		return
+		return false
 	}
 	ch := p.doc[p.pos]
 	switch {
@@ -1134,7 +1329,7 @@ func (p *docTypeParser) parsePrimary() {
 		closeIdx := findMatchingBracket(p.doc, p.pos, p.end, '(', ')')
 		if closeIdx < 0 {
 			p.pos++
-			return
+			return false
 		}
 		inner := p.pos + 1
 		p.pos = closeIdx + 1
@@ -1142,10 +1337,12 @@ func (p *docTypeParser) parsePrimary() {
 	case ch == '\'' || ch == '"':
 		p.pos = skipQuoted(p.doc, p.pos, p.end)
 	case ch == '$':
+		isThis := isThisPrefix(p.doc, p.pos, p.end)
 		p.pos++
 		for p.pos < p.end && isIdentChar(p.doc[p.pos]) {
 			p.pos++
 		}
+		return !isThis
 	case ch == '*':
 		p.pos++
 	case ch >= '0' && ch <= '9' || (ch == '-' && p.pos+1 < p.end && p.doc[p.pos+1] >= '0' && p.doc[p.pos+1] <= '9'):
@@ -1179,7 +1376,7 @@ func (p *docTypeParser) parsePrimary() {
 				isPHPIdent(constName) && !strings.EqualFold(constName, "class") && p.emit != nil {
 				p.emit(docRef{kind: MemberConst, name: constName, class: raw, start: cStart, end: p.pos})
 			}
-			return
+			return false
 		}
 
 		if isDocClassLink(raw, p.templates) && p.emit != nil {
@@ -1209,7 +1406,7 @@ func (p *docTypeParser) parsePrimary() {
 				parseShapeItems(p.doc, p.pos+1, closeIdx, scope, p.emit)
 				p.pos = closeIdx + 1
 			}
-			return
+			return false
 		}
 		if p.pos < p.end && p.doc[p.pos] == '(' {
 			closeIdx := findMatchingBracket(p.doc, p.pos, p.end, '(', ')')
@@ -1228,6 +1425,7 @@ func (p *docTypeParser) parsePrimary() {
 	default:
 		p.pos++
 	}
+	return false
 }
 
 // parseTopUnion extracts top-level union/intersection class or special names for receiver type resolution.
@@ -1311,8 +1509,8 @@ func parseTopAtomic(doc string, start, end int) []string {
 	return nil
 }
 
-// parseInlineTemplateList parses `T of Foo, U` inside `method<...>` or `callable<...>`, returning a scope extended
-// with the declared template names and emitting links in their bounds.
+// parseInlineTemplateList parses `T of Foo, U` inside `method<...>`, `type<...>` or `callable<...>`, returning a
+// scope extended with the declared template names and emitting links in their bounds.
 func parseInlineTemplateList(doc string, start, end int, parent map[string]bool, emit func(docRef)) map[string]bool {
 	items := splitTopLevel(doc, start, end, ',')
 	scope := map[string]bool{}

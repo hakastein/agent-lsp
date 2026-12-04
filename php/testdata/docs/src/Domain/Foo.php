@@ -52,6 +52,16 @@ class Min
 {
 }
 
+class optional
+{
+}
+
+class required
+{
+}
+
+const SOME_CONST = 42;
+
 function helperFunc(): void
 {
 }

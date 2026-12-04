@@ -113,22 +113,49 @@ func (c *collector) signature(start, end, body int) string {
 // doc is the doc comment `/** … */` that ends right before start, with white space and at most one line break
 // between them; "" for none.
 func (c *collector) doc(start int) string {
-	d, _ := c.docAt(start)
-	return d
+	open, end := c.docBounds(start)
+	if open < 0 {
+		return ""
+	}
+	if pd, ok := c.docs[open]; ok {
+		return pd.text
+	}
+	return string(c.lines.src[open:end])
 }
 
-// docAt is doc(start) together with the byte offset where `/**` begins in the file; ("", -1) for none.
-func (c *collector) docAt(start int) (string, int) {
+// docBounds is the byte range [open, end) of the doc comment `/** … */` that ends right before start, with white
+// space and at most one line break between them; (-1, -1) for none.
+func (c *collector) docBounds(start int) (int, int) {
 	src := c.lines.src
-	before := bytes.TrimRight(src[:start], " \t\r\n")
-	if !bytes.HasSuffix(before, []byte("*/")) || bytes.Count(src[len(before):start], []byte("\n")) > 1 {
-		return "", -1
+	end := start
+	nl := 0
+	for end > 0 {
+		switch src[end-1] {
+		case ' ', '\t', '\r':
+			end--
+		case '\n':
+			nl++
+			if nl > 1 {
+				return -1, -1
+			}
+			end--
+		default:
+			goto check
+		}
 	}
-	open := bytes.LastIndex(before, []byte("/**"))
-	if open < 0 || len(before)-open < 5 || bytes.Contains(before[open+3:len(before)-2], []byte("*/")) {
-		return "", -1
+check:
+	if end < 5 || src[end-1] != '/' || src[end-2] != '*' {
+		return -1, -1
 	}
-	return string(before[open:]), open
+	for i := end - 4; i >= 0; i-- {
+		if src[i] == '*' && src[i+1] == '/' {
+			return -1, -1
+		}
+		if src[i] == '/' && src[i+1] == '*' && i+2 < end-2 && src[i+2] == '*' {
+			return i, end
+		}
+	}
+	return -1, -1
 }
 
 func (c *collector) StmtConstList(n *ast.StmtConstList) {
@@ -146,8 +173,8 @@ func (c *collector) StmtConstList(n *ast.StmtConstList) {
 func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 	var docRels []Relation
 	if p := n.GetPosition(); p != nil {
-		c.collectDoc(p, false)
-		docRels = c.types(nil, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
+		pd := c.collectDoc(p, false)
+		docRels = c.types(nil, pd.docType("var", ""), p.StartPos)
 	}
 	priv := hasModifier(n.Modifiers, "private")
 	for _, k := range n.Consts {
