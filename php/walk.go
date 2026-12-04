@@ -347,6 +347,11 @@ func composerVendorDir(root string) (string, error) {
 	}
 	var cfg map[string]json.RawMessage
 	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+		// PHP encodes an empty associative array as [], which Composer treats as an empty config object.
+		var empty []json.RawMessage
+		if json.Unmarshal(rawCfg, &empty) == nil && empty != nil && len(empty) == 0 {
+			return "vendor", nil
+		}
 		return "", fmt.Errorf("php: %s: config: %w", p, err)
 	}
 	if cfg == nil {
