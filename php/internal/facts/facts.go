@@ -1,12 +1,9 @@
 // Package facts reads one PHP file into the facts the index stores: its declarations (classes, interfaces, traits,
-// enums, functions, constants, methods and class constants) and its links (names of classes, functions and
-// constants resolved by the namespace and the use statements, and method calls whose receiver class is known). The
-// facts depend on the content of the file only. The rules are those of docs/adr/0001-workspace-index-on-disk.md; for
-// method calls, in short:
-// `(new X)->m()` anywhere; `$x->m()` only in a function, method or closure body where every write to `$x` is
-// `new X` of one class, the first of them before the call, and nothing else can bind `$x`; a variable an arrow
-// function or a `use` capture takes is known when the chain of captures, followed outward, comes from such a body.
-// A top-level variable and a superglobal are never known.
+// enums, functions, constants, methods, properties and class constants) with the relations of class-likes, types of
+// functions and members, and callable parameters; its links (names of classes, functions and constants resolved by
+// the namespace and the use statements); its member accesses (with what the file says of the receiver); and its
+// callback candidates (string or two-element array arguments of calls). The facts depend on the content of the file
+// only. The rules are those of docs/adr/0001-workspace-index-on-disk.md.
 package facts
 
 import (
@@ -17,6 +14,7 @@ import (
 	"github.com/VKCOM/php-parser/pkg/conf"
 	phperrors "github.com/VKCOM/php-parser/pkg/errors"
 	"github.com/VKCOM/php-parser/pkg/parser"
+	"github.com/VKCOM/php-parser/pkg/position"
 	"github.com/VKCOM/php-parser/pkg/version"
 	"github.com/VKCOM/php-parser/pkg/visitor"
 	"github.com/VKCOM/php-parser/pkg/visitor/nsresolver"
@@ -25,10 +23,9 @@ import (
 	agentlsp "github.com/hakastein/agent-lsp"
 )
 
-// Decl is a declaration of the file. Container is the class of a method or a class constant without its namespace,
-// "" for the others. Signature is the text up to the body of a class-like or a function, the whole text of a method
-// without a body, the first line of the others. Doc is the doc comment that ends on the line before Range or on its
-// line, "" for none.
+// Decl is a declaration of the file. Container is the class of a member without its namespace, "" for the others.
+// Signature is the text up to the body of a class-like or a function, the whole text of a method without a body,
+// the first line of the others. Doc is the doc comment that ends right before Range, "" for none.
 type Decl struct {
 	Key       string // the key of the declared name
 	Kind      agentlsp.Kind
@@ -38,12 +35,13 @@ type Decl struct {
 	Range     Range
 	Signature string
 	Doc       string
+	Relations []Relation
+	Callables []CallableParam
 }
 
-// Link is a place that names a declaration by its key: a name of a class, a function or a constant, or a method call
-// whose receiver class is known. An unqualified name of a function or a constant in a namespace has a Fallback: the
-// global name PHP takes when the namespace does not declare Key. A link whose Key and Fallback are declared
-// nowhere names nothing.
+// Link is a place that names a declaration by its key: a name of a class, a function or a constant. An unqualified
+// name of a function or a constant in a namespace has a Fallback: the global name PHP takes when the namespace does
+// not declare Key. A link whose Key and Fallback are declared nowhere names nothing.
 type Link struct {
 	Key      string
 	Fallback string
@@ -52,8 +50,10 @@ type Link struct {
 
 // Facts is what one file contributes to the index.
 type Facts struct {
-	Decls []Decl
-	Links []Link
+	Decls      []Decl
+	Links      []Link
+	Members    []Member
+	Candidates []Candidate
 }
 
 // Parse reads src. A file with syntax errors yields the facts of the tree the parser recovered; the errors are
@@ -71,21 +71,29 @@ func Parse(src []byte) (Facts, []string) {
 		return Facts{}, syntax
 	}
 
-	c := &collector{lines: newLines(src), ns: nsresolver.NewNamespace(""), skip: map[ast.Vertex]bool{},
-		kinds: map[ast.Vertex]string{}}
+	c := &collector{
+		lines:    newLines(src),
+		ns:       nsresolver.NewNamespace(""),
+		skip:     map[ast.Vertex]bool{},
+		kinds:    map[ast.Vertex]string{},
+		paramDoc: map[ast.Vertex]string{},
+		skipPass: map[ast.Vertex]bool{},
+	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
 }
 
-// collector gathers what the traversal meets, each thing with its byte offset in the file. The order of the visits
-// does not matter: afterwards every event goes to the innermost scope whose byte range contains it and every method
-// to the innermost class-like, so nesting is the nesting of the source.
+// collector gathers what the traversal meets, each thing with its byte offset in the file. Afterwards every event
+// goes to the innermost scope whose byte range contains it and every member to the innermost class-like, so nesting
+// is the nesting of the source.
 type collector struct {
 	visitor.Null
-	lines lines
-	ns    *nsresolver.Namespace // the namespace and the use statements in effect where the traversal is
-	skip  map[ast.Vertex]bool   // names that name no declaration: namespace names, names of use statements
-	kinds map[ast.Vertex]string // names of functions and constants; any other name is of a class
+	lines    lines
+	ns       *nsresolver.Namespace // the namespace and the use statements in effect where the traversal is
+	skip     map[ast.Vertex]bool   // names that name no declaration: namespace names, names of use statements
+	kinds    map[ast.Vertex]string // names of functions and constants; any other name is of a class
+	paramDoc map[ast.Vertex]string // doc comment of the enclosing function/method for each Parameter node
+	skipPass map[ast.Vertex]bool   // Argument nodes of built-ins known not to take the argument by reference
 
 	classes    []classDecl
 	decls      []Decl
@@ -93,64 +101,95 @@ type collector struct {
 	links      []Link
 	scopes     []*scope
 	events     []event
-	direct     []Link // calls on `new X`: known without a scope
-	noPosition bool   // a scope or an event has no position: no variable is known
+	sites      []site
+	cands      []rawCandidate
+	noPosition bool // a scope or an event has no position: no variable is known
 }
 
 type classDecl struct {
 	start, end int
 	name       string // "" for an anonymous class
+	parent     string // the key of the class it extends
+	decl       int    // its index in decls, -1 for none
 }
 
-// member is a method or a class constant at a byte offset: its class is the innermost class-like there.
+// member is a method, a property or a class constant at a byte offset: its class is the innermost class-like there.
 type member struct {
 	at   int
 	decl Decl
 }
 
-// event is something at a byte offset that changes or reads what the enclosing scope knows of its variables.
+// event is something at a byte offset that changes what the enclosing scope knows of its variables.
 type event struct {
 	kind  eventKind
 	at    int
 	end   int    // write: the end of the write
 	name  string // the variable
-	class string // write: the class of `new class`; call: the method name
-	call  Range  // call: the method name at the call site
+	r     recv   // write: what the variable gets
+	param bool   // write: the declared type of a parameter
 }
 
 type eventKind int
 
 const (
-	write   eventKind = iota // the variable gets `new class`
+	write   eventKind = iota // the variable gets a known receiver
 	spoil                    // the variable gets something else or may be rebound
+	pass                     // the variable is passed as an argument: by reference, it may be rebound
 	dynamic                  // any variable of the scope may be rebound
-	call                     // a method call on the variable
 )
 
 func (c *collector) facts() Facts {
-	f := Facts{Decls: c.decls, Links: append(c.links, c.direct...)}
+	f := Facts{Decls: c.decls, Links: c.links}
 	for _, m := range c.members {
-		class := c.classAt(m.at)
-		if class == "" {
+		k := c.classDeclAt(m.at)
+		if k == nil || k.name == "" {
 			continue
 		}
 		d := m.decl
-		d.Container = class[strings.LastIndex(class, `\`)+1:]
-		if d.Kind == agentlsp.KindMethod {
-			d.Key = methodKey(class, d.Name)
-		} else {
-			d.Key = classConstKey(class, d.Name)
-		}
+		d.Container = k.name[strings.LastIndex(k.name, `\`)+1:]
+		d.Key = MemberKey(memberKinds[d.Kind], classKey(k.name), d.Name)
 		f.Decls = append(f.Decls, d)
 	}
-	if !c.noPosition {
-		f.Links = append(f.Links, c.variableCalls()...)
+	fl := c.flow()
+	for _, s := range c.sites {
+		rec := fl.final(s.r)
+		if rec.Empty() {
+			continue
+		}
+		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
+	}
+	for _, rc := range c.cands {
+		callee, ok := fl.callee(rc.callee)
+		if !ok {
+			continue
+		}
+		var rec Receiver
+		if rc.kind != CandFunc {
+			rec = fl.final(rc.r)
+			if rec.Empty() {
+				continue
+			}
+		}
+		f.Candidates = append(f.Candidates, Candidate{
+			Callee: callee, ArgPos: rc.argPos, ArgName: rc.argName,
+			Kind: rc.kind, Target: rc.target, Name: rc.name,
+			Receiver: rec, Range: rc.at, ClassRange: rc.classRange,
+		})
 	}
 	return f
 }
 
-// variableCalls places the events in their scopes and returns the calls on variables whose class is known.
-func (c *collector) variableCalls() []Link {
+var memberKinds = map[agentlsp.Kind]string{
+	agentlsp.KindMethod:     MemberMethod,
+	agentlsp.KindProperty:   MemberProperty,
+	agentlsp.KindClassConst: MemberConst,
+}
+
+// flow places the events in their scopes.
+func (c *collector) flow() *flow {
+	if c.noPosition {
+		return &flow{}
+	}
 	top := &scope{start: 0, end: len(c.lines.src) + 1, opaque: true, vars: map[string]*binding{}}
 	scopes := append([]*scope{top}, c.scopes...)
 	slices.SortStableFunc(scopes, func(a, b *scope) int {
@@ -170,28 +209,66 @@ func (c *collector) variableCalls() []Link {
 			}
 		}
 	}
-	var calls []event
 	for _, e := range c.events {
 		s := innermost(scopes, e.at)
 		switch e.kind {
 		case write:
-			s.assign(e.name, e.class, e.at, e.end)
+			s.assign(e.name, assignment{r: e.r, param: e.param}, e.at, e.end)
 		case spoil:
 			s.spoil(e.name)
+		case pass:
+			s.pass(e.name)
 		case dynamic:
 			s.dynamic = true
-		case call:
-			calls = append(calls, e)
 		}
 	}
-	slices.SortFunc(calls, func(a, b event) int { return a.at - b.at })
-	var out []Link
-	for _, e := range calls {
-		if class := innermost(scopes, e.at).classOf(e.name, e.at); class != "" {
-			out = append(out, Link{Key: methodKey(class, e.class), Name: e.call})
+	return &flow{scopes: scopes, busy: map[*binding]bool{}}
+}
+
+// flow resolves receivers whose base is a variable by the scopes; with no scopes, no variable is known.
+type flow struct {
+	scopes []*scope
+	busy   map[*binding]bool // bindings being resolved: a write that reads its own variable gives nothing
+}
+
+// final is the receiver r with its variable resolved; empty when it is not known.
+func (f *flow) final(r recv) Receiver {
+	if r.v == "" {
+		if len(r.classes) == 0 && r.fn == "" {
+			return Receiver{}
 		}
+		return Receiver{Classes: r.classes, Func: r.fn, Fallback: r.fallback, Steps: r.steps}
 	}
-	return out
+	if f.scopes == nil {
+		return Receiver{}
+	}
+	b := innermost(f.scopes, r.at).typeOf(f, r.v, r.at)
+	if b.Empty() {
+		return Receiver{}
+	}
+	if len(r.steps) == 0 {
+		return b
+	}
+	return Receiver{
+		Classes:  b.Classes,
+		Func:     b.Func,
+		Fallback: b.Fallback,
+		Steps:    append(slices.Clone(b.Steps), r.steps...),
+	}
+}
+
+func (f *flow) callee(rc rawCallee) (Callee, bool) {
+	if rc.method == "" {
+		if rc.fn == "" {
+			return Callee{}, false
+		}
+		return Callee{Func: rc.fn, Fallback: rc.fallback}, true
+	}
+	rec := f.final(rc.r)
+	if rec.Empty() {
+		return Callee{}, false
+	}
+	return Callee{Receiver: rec, Method: rc.method}, true
 }
 
 // innermost is the scope of scopes, sorted by start, that most closely contains offset at; scopes[0] contains
@@ -205,8 +282,8 @@ func innermost(scopes []*scope, at int) *scope {
 	return scopes[0]
 }
 
-// classAt is the name of the innermost class-like that contains offset at; "" outside one or in an anonymous class.
-func (c *collector) classAt(at int) string {
+// classDeclAt is the innermost class-like that contains offset at, nil outside one.
+func (c *collector) classDeclAt(at int) *classDecl {
 	best := -1
 	for i, k := range c.classes {
 		if k.start <= at && at < k.end && (best < 0 || k.start >= c.classes[best].start) {
@@ -214,9 +291,9 @@ func (c *collector) classAt(at int) string {
 		}
 	}
 	if best < 0 {
-		return ""
+		return nil
 	}
-	return c.classes[best].name
+	return &c.classes[best]
 }
 
 // event records e at the start of n; a write ends where n ends.
@@ -241,37 +318,70 @@ func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 }
 
 func (c *collector) StmtClass(n *ast.StmtClass) {
-	c.class(n, n.Name, agentlsp.KindClass, startOf(n.OpenCurlyBracketTkn))
+	var extends []ast.Vertex
+	if n.Extends != nil {
+		extends = []ast.Vertex{n.Extends}
+	}
+	c.class(n, n.Name, agentlsp.KindClass, startOf(n.OpenCurlyBracketTkn),
+		append(c.relations(RelExtends, extends, n.Position), c.relations(RelImplements, n.Implements, n.Position)...))
 }
 
 func (c *collector) StmtInterface(n *ast.StmtInterface) {
-	c.class(n, n.Name, agentlsp.KindInterface, startOf(n.OpenCurlyBracketTkn))
+	c.class(n, n.Name, agentlsp.KindInterface, startOf(n.OpenCurlyBracketTkn),
+		c.relations(RelExtends, n.Extends, n.Position))
 }
 
 func (c *collector) StmtTrait(n *ast.StmtTrait) {
-	c.class(n, n.Name, agentlsp.KindTrait, startOf(n.OpenCurlyBracketTkn))
+	c.class(n, n.Name, agentlsp.KindTrait, startOf(n.OpenCurlyBracketTkn), nil)
 }
 
 func (c *collector) StmtEnum(n *ast.StmtEnum) {
-	c.class(n, n.Name, agentlsp.KindEnum, startOf(n.OpenCurlyBracketTkn))
+	c.class(n, n.Name, agentlsp.KindEnum, startOf(n.OpenCurlyBracketTkn),
+		c.relations(RelImplements, n.Implements, n.Position))
 }
 
-func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, body int) {
+// class records a class-like with the classes and interfaces it extends and implements; the traits it uses come
+// with its use statements.
+func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, body int, rels []Relation) {
 	p := n.GetPosition()
 	if p == nil {
 		c.noPosition = true
 		return
 	}
-	decl := classDecl{start: p.StartPos, end: p.EndPos}
+	decl := classDecl{start: p.StartPos, end: p.EndPos, decl: -1}
+	if kind == agentlsp.KindClass && len(rels) > 0 && rels[0].Kind == RelExtends {
+		decl.parent = rels[0].Target
+	}
 	if d, ok := c.declaration(kind, name, n, body); ok {
 		decl.name = c.qualify(d.Name)
 		d.Key = classKey(decl.name)
+		d.Relations = rels
+		decl.decl = len(c.decls)
 		c.decls = append(c.decls, d)
 	}
 	c.classes = append(c.classes, decl)
 	if body >= 0 {
 		// Isolate the class body from an enclosing function or method; `new class($x)` arguments precede `{`.
 		c.scopes = append(c.scopes, &scope{start: body, end: p.EndPos, opaque: true, vars: map[string]*binding{}})
+	}
+}
+
+func (c *collector) relations(kind string, names []ast.Vertex, p *position.Position) []Relation {
+	var out []Relation
+	for _, n := range names {
+		if k := c.classKeyOf(n, p); k != "" {
+			out = append(out, Relation{Kind: kind, Target: k})
+		}
+	}
+	return out
+}
+
+func (c *collector) setParamDoc(params []ast.Vertex, doc string) {
+	if doc == "" {
+		return
+	}
+	for _, p := range params {
+		c.paramDoc[p] = doc
 	}
 }
 
@@ -283,14 +393,21 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 	if list, ok := n.Stmt.(*ast.StmtStmtList); ok {
 		body = startOf(list.OpenCurlyBracketTkn)
 	}
-	c.member(agentlsp.KindMethod, n.Name, n, body)
+	if d := c.member(agentlsp.KindMethod, n.Name, n, body); d != nil {
+		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
+		d.Callables = callableParams(n.Params, d.Doc)
+		c.setParamDoc(n.Params, d.Doc)
+	}
 	c.scope(n, &scope{})
 }
 
 func (c *collector) StmtFunction(n *ast.StmtFunction) {
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))
+		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
+		d.Callables = callableParams(n.Params, d.Doc)
 		c.decls = append(c.decls, d)
+		c.setParamDoc(n.Params, d.Doc)
 	}
 	c.scope(n, &scope{})
 }
@@ -318,13 +435,19 @@ func (c *collector) scope(n ast.Vertex, s *scope) {
 }
 
 func (c *collector) ExprAssign(n *ast.ExprAssign) {
-	name, class := variable(n.Var), c.newClass(n.Expr)
-	switch {
-	case name == "":
+	name := variable(n.Var)
+	if name == "" || n.Position == nil {
 		c.spoilTarget(n.Var)
-	case class != "":
-		c.event(n, event{kind: write, name: name, class: class})
-	default:
+		return
+	}
+	r := c.recv(n.Expr)
+	// `/** @var T $x */` right before the assignment states what it gives.
+	if cs := classesOf(c.types(nil, docType(c.doc(n.Position.StartPos), "var", name), n.Position.StartPos)); len(cs) > 0 {
+		r = recv{classes: cs}
+	}
+	if r.known() {
+		c.event(n, event{kind: write, name: name, r: r})
+	} else {
 		c.event(n, event{kind: spoil, name: name})
 	}
 }
@@ -335,43 +458,61 @@ func (c *collector) ExprAssignReference(n *ast.ExprAssignReference) {
 	c.spoilTarget(n.Expr)
 }
 
-func (c *collector) ExprAssignBitwiseAnd(n *ast.ExprAssignBitwiseAnd)     { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignBitwiseOr(n *ast.ExprAssignBitwiseOr)       { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignBitwiseXor(n *ast.ExprAssignBitwiseXor)     { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignCoalesce(n *ast.ExprAssignCoalesce)         { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignConcat(n *ast.ExprAssignConcat)             { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignDiv(n *ast.ExprAssignDiv)                   { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignMinus(n *ast.ExprAssignMinus)               { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignMod(n *ast.ExprAssignMod)                   { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignMul(n *ast.ExprAssignMul)                   { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignPlus(n *ast.ExprAssignPlus)                 { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignPow(n *ast.ExprAssignPow)                   { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignShiftLeft(n *ast.ExprAssignShiftLeft)       { c.spoilTarget(n.Var) }
-func (c *collector) ExprAssignShiftRight(n *ast.ExprAssignShiftRight)     { c.spoilTarget(n.Var) }
-func (c *collector) ExprPreInc(n *ast.ExprPreInc)                         { c.spoilTarget(n.Var) }
-func (c *collector) ExprPreDec(n *ast.ExprPreDec)                         { c.spoilTarget(n.Var) }
-func (c *collector) ExprPostInc(n *ast.ExprPostInc)                       { c.spoilTarget(n.Var) }
-func (c *collector) ExprPostDec(n *ast.ExprPostDec)                       { c.spoilTarget(n.Var) }
-func (c *collector) StmtCatch(n *ast.StmtCatch)                           { c.spoilTarget(n.Var) }
-func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)                   { c.spoilTarget(n.Var) }
-func (c *collector) ExprMethodCall(n *ast.ExprMethodCall)                 { c.call(n.Var, n.Method) }
-func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) { c.call(n.Var, n.Method) }
+func (c *collector) ExprAssignBitwiseAnd(n *ast.ExprAssignBitwiseAnd) { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignBitwiseOr(n *ast.ExprAssignBitwiseOr)   { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignBitwiseXor(n *ast.ExprAssignBitwiseXor) { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignCoalesce(n *ast.ExprAssignCoalesce)     { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignConcat(n *ast.ExprAssignConcat)         { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignDiv(n *ast.ExprAssignDiv)               { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignMinus(n *ast.ExprAssignMinus)           { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignMod(n *ast.ExprAssignMod)               { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignMul(n *ast.ExprAssignMul)               { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignPlus(n *ast.ExprAssignPlus)             { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignPow(n *ast.ExprAssignPow)               { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignShiftLeft(n *ast.ExprAssignShiftLeft)   { c.spoilTarget(n.Var) }
+func (c *collector) ExprAssignShiftRight(n *ast.ExprAssignShiftRight) { c.spoilTarget(n.Var) }
+func (c *collector) ExprPreInc(n *ast.ExprPreInc)                     { c.spoilTarget(n.Var) }
+func (c *collector) ExprPreDec(n *ast.ExprPreDec)                     { c.spoilTarget(n.Var) }
+func (c *collector) ExprPostInc(n *ast.ExprPostInc)                   { c.spoilTarget(n.Var) }
+func (c *collector) ExprPostDec(n *ast.ExprPostDec)                   { c.spoilTarget(n.Var) }
+func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)               { c.spoilTarget(n.Var) }
 
-// A variable passed as an argument may be passed by reference: without the callee's signature it may be rebound.
-func (c *collector) Argument(n *ast.Argument) { c.spoilTarget(unbracket(n.Expr)) }
-
-func (c *collector) Parameter(n *ast.Parameter) {
-	c.spoilTarget(n.Var)
-	tail := n.Var
-	if n.DefaultValue != nil {
-		tail = n.DefaultValue
-	}
-	if tail == nil {
+func (c *collector) StmtCatch(n *ast.StmtCatch) {
+	if n.Var == nil {
 		return
 	}
-	// Bytes after the variable or default value hold promoted property hooks; isolate them from the constructor.
-	if p, tp := n.GetPosition(), tail.GetPosition(); p != nil && tp != nil && p.EndPos > tp.EndPos {
-		c.scopes = append(c.scopes, &scope{start: tp.EndPos, end: p.EndPos, opaque: true, vars: map[string]*binding{}})
+	name := variable(n.Var)
+	if name == "" || n.Position == nil {
+		c.spoilTarget(n.Var)
+		return
+	}
+	var classes []string
+	for _, t := range n.Types {
+		if k := c.classKeyOf(t, n.Position); k != "" {
+			classes = append(classes, k)
+		}
+	}
+	if len(classes) == 0 {
+		c.spoilTarget(n.Var)
+		return
+	}
+	// Record the write on n.Var so its end offset precedes the catch body `{ ... }`.
+	c.event(n.Var, event{kind: write, name: name, r: recv{classes: classes}})
+}
+
+// A variable passed directly as an argument may be passed by reference: without the callee's signature it may be
+// rebound. Array literals pass elements by value unless prefixed with `&`, which ExprArrayItem handles.
+func (c *collector) Argument(n *ast.Argument) {
+	if c.skipPass[n] {
+		return
+	}
+	e := unbracket(n.Expr)
+	if n.AmpersandTkn != nil {
+		c.spoilTarget(e)
+		return
+	}
+	if v := variable(e); v != "" {
+		c.event(e, event{kind: pass, name: v})
 	}
 }
 
@@ -413,15 +554,18 @@ func (c *collector) ExprRequire(n *ast.ExprRequire)         { c.event(n, event{k
 func (c *collector) ExprRequireOnce(n *ast.ExprRequireOnce) { c.event(n, event{kind: dynamic}) }
 
 // extract, and parse_str or mb_parse_str with one argument, write variables of the current scope by names taken
-// from data. define declares a constant.
+// from data. define declares a constant. method_exists and property_exists name a member of their first argument.
 func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	c.kinds[n.Function] = functionRef
 	var parts []ast.Vertex
+	var unqualOrGlobal bool
 	switch f := n.Function.(type) {
 	case *ast.Name:
 		parts = f.Parts
+		unqualOrGlobal = len(parts) == 1
 	case *ast.NameFullyQualified:
 		parts = f.Parts
+		unqualOrGlobal = len(parts) == 1
 	case *ast.NameRelative:
 		parts = f.Parts
 	default:
@@ -430,70 +574,55 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	if len(parts) == 0 {
 		return
 	}
-	part, ok := parts[len(parts)-1].(*ast.NamePart)
-	if !ok {
+	if part, ok := parts[len(parts)-1].(*ast.NamePart); ok {
+		switch strings.ToLower(string(part.Value)) {
+		case "extract":
+			c.event(n, event{kind: dynamic})
+		case "parse_str", "mb_parse_str":
+			if len(n.Args) < 2 || spreads(n.Args) {
+				c.event(n, event{kind: dynamic})
+			}
+		case "define":
+			if len(parts) == 1 {
+				c.define(n)
+				return
+			}
+		case "method_exists":
+			if unqualOrGlobal {
+				c.memberExists(MemberMethod, n.Args)
+				return
+			}
+		case "property_exists":
+			if unqualOrGlobal {
+				c.memberExists(MemberProperty, n.Args)
+				return
+			}
+		}
+	}
+	if len(n.Args) == 0 {
 		return
 	}
-	switch strings.ToLower(string(part.Value)) {
-	case "extract":
-		c.event(n, event{kind: dynamic})
-	case "parse_str", "mb_parse_str":
-		if len(n.Args) < 2 || spreads(n.Args) {
-			c.event(n, event{kind: dynamic})
-		}
-	case "define":
-		if len(parts) == 1 {
-			c.define(n)
-		}
+	if key, fallback := c.functionRef(n.Function); key != "" {
+		c.callCandidates(rawCallee{fn: key, fallback: fallback}, n.Args)
+	}
+}
+
+func (c *collector) ExprNew(n *ast.ExprNew) {
+	if len(n.Args) == 0 {
+		return
+	}
+	if cls := c.classKeyOf(n.Class, n.Position); cls != "" {
+		c.callCandidates(rawCallee{r: recv{classes: []string{cls}}, method: "__construct"}, n.Args)
 	}
 }
 
 func (c *collector) ExprConstFetch(n *ast.ExprConstFetch) { c.kinds[n.Const] = constRef }
-
-// call records a method call whose receiver is `new X` or a variable.
-func (c *collector) call(receiver, method ast.Vertex) {
-	id, ok := method.(*ast.Identifier)
-	if !ok {
-		return
-	}
-	name := c.lines.span(id.Position)
-	if class := c.newClass(receiver); class != "" {
-		c.direct = append(c.direct, Link{Key: methodKey(class, string(id.Value)), Name: name})
-		return
-	}
-	if v := variable(receiver); v != "" && !superglobals[v] {
-		c.event(id, event{kind: call, name: v, class: string(id.Value), call: name})
-	}
-}
 
 // superglobals are visible in every scope of the program without `global`: any function may write them, so their
 // class is never known. PHP spells variable names case-sensitively; `$_session` is an ordinary variable.
 var superglobals = map[string]bool{
 	"GLOBALS": true, "_SERVER": true, "_GET": true, "_POST": true, "_FILES": true, "_COOKIE": true,
 	"_SESSION": true, "_REQUEST": true, "_ENV": true,
-}
-
-// newClass is the class X of `new X(...)`, also in parentheses; "" for any other expression and for
-// `new self`, `new static`, `new parent`, an anonymous or a dynamic class.
-func (c *collector) newClass(e ast.Vertex) string {
-	n, ok := unbracket(e).(*ast.ExprNew)
-	if !ok {
-		return ""
-	}
-	switch n.Class.(type) {
-	case *ast.Name, *ast.NameFullyQualified, *ast.NameRelative:
-	default:
-		return ""
-	}
-	class, err := c.ns.ResolveName(n.Class, classRef)
-	if err != nil {
-		return ""
-	}
-	switch strings.ToLower(class) {
-	case "", "self", "static", "parent":
-		return ""
-	}
-	return class
 }
 
 // spoilTarget makes every variable written by target unknown: a variable, every variable of the scope for a
@@ -587,21 +716,26 @@ type closureUse struct {
 
 // binding is what the scope's writes say about a variable.
 type binding struct {
-	class string
-	first int  // the start of the first write
-	after int  // the variable holds `new class` only after this byte offset: the end of the first write
-	bad   bool // some write is not `new class` of that one class
+	writes []assignment
+	first  int  // the start of the first write
+	after  int  // the variable holds what its writes give only after this byte offset: the end of the first write
+	bad    bool // some write gives an unknown receiver, or the variable may be rebound
+	passed bool // the variable is passed as an argument
 }
 
-func (s *scope) assign(name, class string, at, end int) {
+// assignment is what a write gives a variable; a parameter's declared type is not unbound by passing the variable.
+type assignment struct {
+	r     recv
+	param bool
+}
+
+func (s *scope) assign(name string, w assignment, at, end int) {
 	b, ok := s.vars[name]
 	if !ok {
-		s.vars[name] = &binding{class: class, first: at, after: end}
-		return
+		b = &binding{first: at, after: end}
+		s.vars[name] = b
 	}
-	if !strings.EqualFold(b.class, class) {
-		b.bad = true
-	}
+	b.writes = append(b.writes, w)
 	if at < b.first {
 		b.first, b.after = at, end
 	}
@@ -611,29 +745,48 @@ func (s *scope) spoil(name string) {
 	if name == "" {
 		return
 	}
+	s.binding(name).bad = true
+}
+
+func (s *scope) pass(name string) { s.binding(name).passed = true }
+
+func (s *scope) binding(name string) *binding {
 	b, ok := s.vars[name]
 	if !ok {
 		b = &binding{}
 		s.vars[name] = b
 	}
-	b.bad = true
+	return b
 }
 
-// classOf is the class of variable name at byte offset at; "" when the class is not known. An opaque scope
-// (the file's top level, a class-like body or promoted property hooks) never knows a variable.
-func (s *scope) classOf(name string, at int) string {
+// typeOf is the receiver of variable name at byte offset at, resolved by f; empty when it is not known. An opaque
+// scope (the file's top level, a class-like body or promoted property hooks) never knows a variable.
+func (s *scope) typeOf(f *flow, name string, at int) Receiver {
 	if s.opaque || s.dynamic {
-		return ""
+		return Receiver{}
 	}
 	b, ok := s.vars[name]
 	if !ok {
 		if s.parent != nil && (s.arrow || s.imports[name]) {
-			return s.parent.classOf(name, at)
+			return s.parent.typeOf(f, name, at)
 		}
-		return ""
+		return Receiver{}
 	}
-	if b.bad || at < b.after {
-		return ""
+	declared := len(b.writes) == 1 && b.writes[0].param
+	if b.bad || at < b.after || b.passed && !declared || f.busy[b] {
+		return Receiver{}
 	}
-	return b.class
+	f.busy[b] = true
+	defer delete(f.busy, b)
+	var out Receiver
+	var encoded string
+	for i, w := range b.writes {
+		r := f.final(w.r)
+		enc := r.String()
+		if enc == "" || i > 0 && enc != encoded {
+			return Receiver{}
+		}
+		out, encoded = r, enc
+	}
+	return out
 }

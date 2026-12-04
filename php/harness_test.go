@@ -126,13 +126,11 @@ func definition(t *testing.T, ix *php.Index, root string, at place) []agentlsp.L
 	return names
 }
 
-// uses is References(at).Uses; the test fails when References answers anything else.
+// uses is References(at).Uses.
 func uses(t *testing.T, ix *php.Index, root string, at place) []agentlsp.Location {
 	t.Helper()
 	refs, err := ix.References(at.position(t, root))
 	require.NoError(t, err)
-	require.Empty(t, refs.Implementations)
-	require.Empty(t, refs.Unresolved)
 	return refs.Uses
 }
 

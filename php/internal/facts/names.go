@@ -29,7 +29,7 @@ var reserved = map[string]map[string]bool{
 
 // The keys of declared names. PHP compares names of classes, functions and methods case-insensitively; a constant
 // by its namespace case-insensitively and by its name case-sensitively. Each key starts with a letter of its kind
-// and a colon; Qualified drops them.
+// and a colon; Qualified drops them. The keys of members are those of MemberKey.
 
 func classKey(fqn string) string    { return "c:" + strings.ToLower(fqn) }
 func functionKey(fqn string) string { return "f:" + strings.ToLower(fqn) }
@@ -39,15 +39,15 @@ func constKey(fqn string) string {
 	return "k:" + strings.ToLower(fqn[:i+1]) + fqn[i+1:]
 }
 
-func methodKey(class, method string) string {
-	return "m:" + strings.ToLower(class) + "::" + strings.ToLower(method)
-}
-
-func classConstKey(class, name string) string { return "q:" + strings.ToLower(class) + "::" + name }
-
 // Qualified is the qualified name of a key: `Ns\Class`, `Ns\Class::method`, `Ns\func`, `Ns\CONST` or
-// `Ns\Class::CONST`, in lower case but for the names of constants.
+// `Ns\Class::CONST`, in lower case but for the names of constants and properties.
 func Qualified(key string) string { return key[2:] }
+
+// IsClassKey reports whether key is the key of a class-like.
+func IsClassKey(key string) bool { return strings.HasPrefix(key, "c:") }
+
+// IsFunctionKey reports whether key is the key of a function.
+func IsFunctionKey(key string) bool { return strings.HasPrefix(key, "f:") }
 
 func keyOf(kind, fqn string) string {
 	switch kind {
@@ -87,11 +87,15 @@ func startOf(t *token.Token) int {
 	return t.Position.StartPos
 }
 
-// member records a method or a class constant; its key and container come from its class after the traversal.
-func (c *collector) member(kind agentlsp.Kind, name, node ast.Vertex, body int) {
-	if d, ok := c.declaration(kind, name, node, body); ok {
-		c.members = append(c.members, member{at: node.GetPosition().StartPos, decl: d})
+// member records a method, a property or a class constant and returns its Decl to complete, nil for none; its key
+// and container come from its class after the traversal.
+func (c *collector) member(kind agentlsp.Kind, name, node ast.Vertex, body int) *Decl {
+	d, ok := c.declaration(kind, name, node, body)
+	if !ok {
+		return nil
 	}
+	c.members = append(c.members, member{at: node.GetPosition().StartPos, decl: d})
+	return &c.members[len(c.members)-1].decl
 }
 
 // signature is the text of [start, body) without trailing white space, or of the first line of [start, end) when
