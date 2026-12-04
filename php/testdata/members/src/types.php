@@ -216,3 +216,113 @@ function testB6Val(RefBox $valParam): void
 {
     $valParam->ping(); // b6-val
 }
+
+// B4: native iterable/callable compatibility and intersection A&B vs union A|B.
+class InvokableHelper
+{
+    public function __invoke(): void
+    {
+    }
+
+    public function invokeOnly(): void
+    {
+    }
+}
+
+/** @return \ArrayIterator */
+function docIterGood(): iterable
+{
+    return new \ArrayIterator();
+}
+
+/** @return DocOther */
+function docIterBad(): iterable
+{
+    return [];
+}
+
+/** @return \Closure */
+function docCallClosure(): callable
+{
+    return static function (): void {};
+}
+
+/** @return InvokableHelper */
+function docCallInvokable(): callable
+{
+    return new InvokableHelper();
+}
+
+/** @return DocOther */
+function docCallBad(): callable
+{
+    return static function (): void {};
+}
+
+interface InterA
+{
+    public function aPart(): void;
+}
+
+interface InterB
+{
+    public function bPart(): void;
+}
+
+class OnlyAImpl implements InterA
+{
+    public function aPart(): void
+    {
+    }
+
+    public function onlyAExtra(): void
+    {
+    }
+}
+
+class BothABImpl implements InterA, InterB
+{
+    public function aPart(): void
+    {
+    }
+
+    public function bPart(): void
+    {
+    }
+
+    public function bothExtra(): void
+    {
+    }
+}
+
+/** @return OnlyAImpl */
+function interBad(): InterA&InterB
+{
+    return new BothABImpl();
+}
+
+/** @return BothABImpl */
+function interGood(): InterA&InterB
+{
+    return new BothABImpl();
+}
+
+/** @return OnlyAImpl */
+function unionGood(): InterA|InterB
+{
+    return new OnlyAImpl();
+}
+
+function testB4Extra(): void
+{
+    docIterGood()->count(); // b4-iter-good
+    docIterBad()->otherOnly(); // b4-iter-bad
+    docCallClosure()->bindTo(null); // b4-call-closure
+    docCallInvokable()->invokeOnly(); // b4-call-invokable
+    docCallBad()->otherOnly(); // b4-call-bad
+    interBad()->onlyAExtra(); // b4-inter-bad-extra
+    interBad()->aPart(); // b4-inter-bad-a
+    interBad()->bPart(); // b4-inter-bad-b
+    interGood()->bothExtra(); // b4-inter-good
+    unionGood()->onlyAExtra(); // b4-union-good
+}

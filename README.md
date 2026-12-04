@@ -223,8 +223,9 @@ through its receiver:
 - `new Cart()` and a class name before `::`; `self` and `static` name the class-like around the access, `parent` its
   parent (with late static binding of `static` return types to the enclosing class-like); `$this` in a method or
   property hook names the class-like around it, while in a non-static closure or arrow function passed as an argument
-  to a resolved callee it takes `@param-closure-this` when present or the surrounding `$this` otherwise (`static`
-  closures, closures stored in variables and unresolved callees leave `$this` unknown); `clone $c` takes the receiver
+  to a resolved callee (other than `Closure::bind`/`fromCallable`) it takes `@param-closure-this` when present or the
+  surrounding `$this` otherwise (`static` closures, closures stored in variables, closures rebound via
+  `Closure::bind`/`bindTo`/`call`/`fromCallable`, and unresolved callees leave `$this` unknown); `clone $c` takes the receiver
   of `$c`; an anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
 - A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
 - A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
@@ -259,15 +260,18 @@ through its receiver:
 - Every variable of the body is unknown when the body has `$$name` or `${...}` (also in `global $$name`), `extract`,
   `eval`, `include`, `include_once`, `require`, `require_once`, or `parse_str` or `mb_parse_str` with one argument.
 - A type is the classes of the native type (`?Cart`, unions, intersections, DNF) and of PHPDoc (`@return`, `@var`,
-  `@param`): PHPDoc classes are used when every one of them is compatible with the native type (untyped, `mixed` or
-  `object` accepts any class; a native class `X` accepts `X` and its subtypes; `static`/`$this`/`self` require a
-  compatible native type), and the native type otherwise; hierarchy compatibility is checked at query time. A generic
+  `@param`): PHPDoc classes are used when every union branch of PHPDoc is compatible with at least one branch of the
+  native type (untyped, `mixed` or `object` accepts any class; a native class `X` accepts `X` and its subtypes; an
+  intersection `A&B` requires a subtype of every member; `iterable` accepts `Traversable` subtypes; `callable` accepts
+  `\Closure` and classes with `__invoke`; `static`/`$this`/`self` require a compatible native type), and the native
+  type otherwise; hierarchy compatibility is checked at query time. A generic
   class in PHPDoc counts without its parameters; arrays and scalars are no classes. `static` and `$this` are the class
   of the receiver (or the enclosing class for `parent::`); `self` in a trait is the class-like that uses the trait.
 - The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
-  parents and its interfaces. A private member reached while climbing `extends` is visible only inside its declaring
-  class-like (private trait members are visible in the class that uses the trait); otherwise lookup skips it and
-  continues. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
+  parents and its interfaces. Inside an ancestor class that declares a private method or property with that name, PHP
+  binds accesses on subclass instances to that ancestor's private member; a private member reached while climbing
+  `extends` is visible only inside its declaring class-like (private trait members are visible in the class that uses
+  the trait), otherwise lookup skips it and continues. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
   inherited concrete method, and a class's own abstract method is not hidden by an interface method). When a key has
   several declarations across the root, `vendor/` and stubs whose return/member types or hierarchies differ, the
   receiver is unknown; identical declarations resolve as one. The lookup runs at the question over the declarations of
@@ -282,7 +286,8 @@ through its receiver:
   - unqualified or global `method_exists(X, 'm')` and `property_exists(X, 'p')`, where `X` is an expression,
     `Foo::class` or a class-name string.
 - Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
-  `instanceof`, `Closure::bind`, `new Cart()` as a use of `Cart::__construct`, and strings outside callbacks.
+  `instanceof`, `$this` rebinding via `Closure::bind`/`bindTo`/`call`/`fromCallable`, `new Cart()` as a use of
+  `Cart::__construct`, and strings outside callbacks.
 
 These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md) (in Russian).
 

@@ -76,6 +76,18 @@ class ClosureHost
             $this->targetOnly();
         });
         call_user_func(static fn () => $this->hostOnly());
+        \Closure::bind(function () {
+            $this->hostOnly(); // closure-bind
+        }, new ClosureTarget(), ClosureTarget::class);
+        (function () {
+            $this->hostOnly(); // closure-bindto
+        })->bindTo(new ClosureTarget(), ClosureTarget::class);
+        (function () {
+            $this->hostOnly(); // closure-call
+        })->call(new ClosureTarget());
+        \Closure::fromCallable(function () {
+            $this->hostOnly(); // closure-fromcallable
+        });
     }
 }
 

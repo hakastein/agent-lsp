@@ -262,9 +262,36 @@ func TestMemberDefinition(t *testing.T) {
 		{"B1 closure saved in variable has unknown $this", place{"src/closures.php", "hostOnly();\n        };\n        call_user_func(static"}, nil},
 		{"B1 static closure has unknown $this", place{"src/closures.php", "hostOnly();\n        });\n        withTarget(static"}, nil},
 		{"B1 static closure ignores @param-closure-this", place{"src/closures.php", "targetOnly();\n        });\n        call_user_func(static fn"}, nil},
-		{"B1 static arrow fn has unknown $this", place{"src/closures.php", "hostOnly());\n    }\n}"}, nil},
+		{"B1 static arrow fn has unknown $this", place{"src/closures.php", "hostOnly());\n        \\Closure::bind"}, nil},
+		{"B1 Closure::bind leaves $this unknown", place{"src/closures.php", "hostOnly(); // closure-bind\n"}, nil},
+		{"B1 closure->bindTo leaves $this unknown", place{"src/closures.php", "hostOnly(); // closure-bindto"}, nil},
+		{"B1 closure->call leaves $this unknown", place{"src/closures.php", "hostOnly(); // closure-call"}, nil},
+		{"B1 Closure::fromCallable leaves $this unknown", place{"src/closures.php", "hostOnly(); // closure-fromcallable"}, nil},
 		{"B1 top-level closure with @param-closure-this static resolves", place{"src/closures.php", "colOnly();\n    });\n}"},
 			[]string{"root src/closures.php:32:21 colOnly"}},
+		// B2: private member of enclosing parent class beats child's private member
+		{"B2 parent private method beats child private method inside parent scope", place{"src/visibility.php", "mine(); // parent-scope"},
+			[]string{"root src/visibility.php:163:22 mine"}},
+		{"B2 child private method resolves inside child scope", place{"src/visibility.php", "mine(); // child-scope"},
+			[]string{"root src/visibility.php:175:22 mine"}},
+		// B4: native iterable / callable and intersection A&B vs union A|B
+		{"B4 @return ArrayIterator compatible with native iterable", place{"src/types.php", "count(); // b4-iter-good"},
+			[]string{"std SPL/SPL.php:1961:21 count"}},
+		{"B4 @return non-Traversable incompatible with native iterable", place{"src/types.php", "otherOnly(); // b4-iter-bad"}, nil},
+		{"B4 @return Closure compatible with native callable", place{"src/types.php", "bindTo(null); // b4-call-closure"},
+			[]string{"std Core/Core_c.php:692:21 bindTo"}},
+		{"B4 @return invokable class compatible with native callable", place{"src/types.php", "invokeOnly(); // b4-call-invokable"},
+			[]string{"root src/types.php:227:21 invokeOnly"}},
+		{"B4 @return non-invokable incompatible with native callable", place{"src/types.php", "otherOnly(); // b4-call-bad"}, nil},
+		{"B4 @return implementing only one side of A&B rejected", place{"src/types.php", "onlyAExtra(); // b4-inter-bad-extra"}, nil},
+		{"B4 @return rejected on A&B falls back to InterA", place{"src/types.php", "aPart(); // b4-inter-bad-a"},
+			[]string{"root src/types.php:264:21 aPart"}},
+		{"B4 @return rejected on A&B falls back to InterB", place{"src/types.php", "bPart(); // b4-inter-bad-b"},
+			[]string{"root src/types.php:269:21 bPart"}},
+		{"B4 @return implementing both sides of A&B accepted", place{"src/types.php", "bothExtra(); // b4-inter-good"},
+			[]string{"root src/types.php:293:21 bothExtra"}},
+		{"B4 @return implementing one side of A|B accepted", place{"src/types.php", "onlyAExtra(); // b4-union-good"},
+			[]string{"root src/types.php:278:21 onlyAExtra"}},
 		// B7: ambiguous declarations
 		{"B7 function with differing return types gives unknown receiver (A)", place{"src/dup_b.php", "aOnly();\n    dupDiff()->bOnly"}, nil},
 		{"B7 function with differing return types gives unknown receiver (B)", place{"src/dup_b.php", "bOnly();\n    dupSame"}, nil},
@@ -380,6 +407,12 @@ func TestMemberReferences(t *testing.T) {
 		{"B2 private parent method references exclude child access and private redeclaration",
 			place{"src/visibility.php", "hidden(): void\n    {\n    }\n\n    public function probe"}, shownRefs{
 				uses: []string{"root src/visibility.php:65:13 hidden"}}},
+		{"B2 parent private method includes $sub->mine() from parent scope",
+			place{"src/visibility.php", "mine(): void\n    {\n    }\n\n    public function callBoth"}, shownRefs{
+				uses: []string{"root src/visibility.php:169:15 mine"}}},
+		{"B2 child private method excludes $sub->mine() from parent scope",
+			place{"src/visibility.php", "mine(): void\n    {\n    }\n\n    public function callOwn"}, shownRefs{
+				uses: []string{"root src/visibility.php:181:16 mine"}}},
 		// B3: References on b3Func and B3Target::run only include allowed callback forms
 		{"B3 function callback uses exclude callable|string and array|string|callable",
 			place{"src/types.php", "b3Func(): void"}, shownRefs{

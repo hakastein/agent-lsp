@@ -166,12 +166,11 @@ func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool)
 				doc = append(doc, rel.Target)
 			}
 		}
-		eff := native
+		chosen := native
 		if len(doc) > 0 && r.docCompatible(doc, native, declClass, owner) {
-			eff = doc
+			chosen = doc
 		}
-		slices.Sort(eff)
-		eff = slices.Compact(eff)
+		eff := expandTypes(chosen)
 		if i == 0 {
 			first = eff
 		} else if !slices.Equal(first, eff) {
@@ -181,15 +180,30 @@ func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool)
 	return first, true
 }
 
-// docCompatible reports whether every class in doc is compatible with native under the current hierarchy.
+func expandTypes(in []string) []string {
+	var out []string
+	for _, branch := range in {
+		for _, part := range strings.Split(branch, "&") {
+			if part == "" || part == facts.Iterable || part == facts.Callable {
+				continue
+			}
+			out = append(out, part)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// docCompatible reports whether every union branch in doc is compatible with at least one union branch in native
+// under the current hierarchy; an intersection branch `A&B` in native requires compatibility with every member of it.
 func (r *resolver) docCompatible(doc, native []string, declClass, owner string) bool {
 	if len(doc) == 0 || len(native) == 0 {
 		return false
 	}
-	for _, d := range doc {
+	for _, dBranch := range doc {
 		ok := false
-		for _, n := range native {
-			if r.typeCompatible(d, n, declClass, owner) {
+		for _, nBranch := range native {
+			if r.docBranchCompatible(dBranch, nBranch, declClass, owner) {
 				ok = true
 				break
 			}
@@ -201,30 +215,64 @@ func (r *resolver) docCompatible(doc, native []string, declClass, owner string) 
 	return true
 }
 
-func (r *resolver) typeCompatible(d, n, declClass, owner string) bool {
-	switch d {
-	case facts.Static:
-		if n == facts.Static || n == facts.Self {
-			return true
+func (r *resolver) docBranchCompatible(dBranch, nBranch, declClass, owner string) bool {
+	dParts := strings.Split(dBranch, "&")
+	for _, n := range strings.Split(nBranch, "&") {
+		matched := false
+		for _, d := range dParts {
+			if r.typeCompatible(d, n, declClass, owner) {
+				matched = true
+				break
+			}
 		}
-		if declClass != "" && r.isSubtypeOf(declClass, n) {
-			return true
-		}
-		return owner != "" && owner != declClass && r.isSubtypeOf(owner, n)
-	case facts.Self:
-		if n == facts.Self {
-			return true
-		}
-		return owner != "" && n != facts.Static && r.isSubtypeOf(owner, n)
-	default:
-		if n == facts.Static {
+		if !matched {
 			return false
 		}
-		if n == facts.Self {
-			return owner != "" && r.isSubtypeOf(d, owner)
-		}
-		return r.isSubtypeOf(d, n)
 	}
+	return true
+}
+
+func (r *resolver) typeCompatible(d, n, declClass, owner string) bool {
+	switch n {
+	case facts.Iterable:
+		return r.docClassMatches(d, declClass, owner, func(cls string) bool {
+			return r.isSubtypeOf(cls, "c:traversable")
+		})
+	case facts.Callable:
+		return r.docClassMatches(d, declClass, owner, r.isCallableClass)
+	case facts.Static:
+		return d == facts.Static
+	case facts.Self:
+		if d == facts.Static || d == facts.Self {
+			return true
+		}
+		return owner != "" && r.isSubtypeOf(d, owner)
+	default:
+		return r.docClassMatches(d, declClass, owner, func(cls string) bool {
+			return r.isSubtypeOf(cls, n)
+		})
+	}
+}
+
+func (r *resolver) docClassMatches(d, declClass, owner string, check func(string) bool) bool {
+	switch d {
+	case facts.Static:
+		if declClass != "" && check(declClass) {
+			return true
+		}
+		return owner != "" && owner != declClass && check(owner)
+	case facts.Self:
+		return owner != "" && check(owner)
+	default:
+		return check(d)
+	}
+}
+
+func (r *resolver) isCallableClass(cls string) bool {
+	if cls == "c:closure" {
+		return true
+	}
+	return r.member(cls, facts.MemberMethod, "__invoke", "", false, map[string]bool{}) != ""
 }
 
 // isSubtypeOf reports whether class-like sub is sup or extends/implements sup (transitively).
@@ -293,8 +341,9 @@ func (r *resolver) member(class, kind, name, caller string, viaExtends bool, see
 
 // memberOwner finds the member of kind with name that class has and the class-like that supplies it (class itself
 // when declared directly or brought in by its traits, or the ancestor class that declared or used the trait).
-// A private member reached while climbing `extends` is visible only when caller is its declaring class-like; otherwise
-// lookup skips it and continues.
+// When caller is an ancestor class of class and declares a private method or property with that name, PHP binds the
+// access directly to caller's private member. A private member reached while climbing `extends` is visible only when
+// caller is its declaring class-like; otherwise lookup skips it and continues.
 func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool, seen map[string]bool) (key, owner string) {
 	visit := class + "\x00" + strings.ToLower(name)
 	if seen[visit] {
@@ -304,6 +353,11 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool
 	info := r.loadKey(class)
 	if info.ambigHier {
 		return "", ""
+	}
+	if !viaExtends && caller != "" && caller != class && kind != facts.MemberConst && r.isSubtypeOf(class, caller) {
+		if k := r.ownOrTraitPrivate(caller, kind, name); k != "" {
+			return k, caller
+		}
 	}
 	fallback, fallbackOwner := "", ""
 	take := func(k, o string, inherited bool) bool {
@@ -345,6 +399,19 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool
 		}
 	}
 	return fallback, fallbackOwner
+}
+
+func (r *resolver) ownOrTraitPrivate(class, kind, name string) string {
+	if r.loadKey(class).ambigHier {
+		return ""
+	}
+	if k := facts.MemberKey(kind, class, name); r.isDeclared(k) && r.isPrivate(k) {
+		return k
+	}
+	if k := r.traitMember(class, kind, name, map[string]bool{}); k != "" && r.isPrivate(k) {
+		return k
+	}
+	return ""
 }
 
 // traitMember finds a member of kind with name supplied to class by its traits (honoring insteadof and as).
@@ -453,18 +520,18 @@ func (r *resolver) classes(raw string) []string {
 	case len(rec.This) > 0:
 		cs = r.closureThisAt(rec.This, 0, rec.Classes)
 	default:
+		chosen := rec.Classes
 		if len(rec.DocClasses) > 0 && r.docCompatible(rec.DocClasses, rec.Classes, rec.Caller, rec.Caller) {
-			for _, t := range rec.DocClasses {
-				if t == facts.Static || t == facts.Self {
-					if rec.Caller != "" {
-						cs = append(cs, rec.Caller)
-					}
-				} else {
-					cs = append(cs, t)
+			chosen = rec.DocClasses
+		}
+		for _, t := range expandTypes(chosen) {
+			if t == facts.Static || t == facts.Self {
+				if rec.Caller != "" {
+					cs = append(cs, rec.Caller)
 				}
+			} else {
+				cs = append(cs, t)
 			}
-		} else {
-			cs = slices.Clone(rec.Classes)
 		}
 	}
 	slices.Sort(cs)
@@ -551,6 +618,9 @@ func (r *resolver) closureThisAt(guards []facts.Guard, idx int, fallback []strin
 				}
 				return nil
 			}
+			if isClosureRebind(m) {
+				return nil
+			}
 			ct := r.paramClosureThis(m, g.ArgPos, g.ArgName)
 			if len(ct) == 0 {
 				hasUnbound = true
@@ -578,6 +648,14 @@ func (r *resolver) closureThisAt(guards []facts.Guard, idx int, fallback []strin
 	return bound
 }
 
+func isClosureRebind(methodKey string) bool {
+	switch methodKey {
+	case "m:closure::bind", "m:closure::bindto", "m:closure::call", "m:closure::fromcallable":
+		return true
+	}
+	return false
+}
+
 func (r *resolver) paramClosureThis(key string, argPos int, argName string) []string {
 	var out []string
 	for _, p := range r.declParams(key) {
@@ -591,9 +669,11 @@ func (r *resolver) paramClosureThis(key string, argPos int, argName string) []st
 		} else if p.Pos != argPos && (!p.Variadic || argPos < p.Pos) {
 			continue
 		}
-		for _, t := range strings.Split(p.ClosureThis, "|") {
-			if t != "" && !slices.Contains(out, t) {
-				out = append(out, t)
+		for _, branch := range strings.Split(p.ClosureThis, "|") {
+			for _, t := range strings.Split(branch, "&") {
+				if t != "" && !slices.Contains(out, t) {
+					out = append(out, t)
+				}
 			}
 		}
 	}

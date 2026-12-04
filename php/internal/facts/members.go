@@ -37,11 +37,15 @@ const (
 	RelTraitAlias   = "a"
 )
 
-// Static is the target of a type that is the class of the receiver: `static`, and `$this` in PHPDoc.
-// Self is the target of `self` in a trait: the class-like that uses the trait.
+// Special type targets alongside class-like keys (`c:...`):
+//   - Static: `static` or `$this` in PHPDoc (the class of the receiver, or enclosing class for `parent::`)
+//   - Self: `self` in a trait (the class-like that uses the trait)
+//   - Iterable / Callable: native compatibility constraints (accept Traversable / Closure or __invoke in PHPDoc)
 const (
-	Static = "static"
-	Self   = "self"
+	Static   = "static"
+	Self     = "self"
+	Iterable = "iterable"
+	Callable = "callable"
 )
 
 // TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original
@@ -682,25 +686,40 @@ func (c *collector) inTrait(at int) bool {
 }
 
 // types is the type a declaration states for a value at the byte offset at. When native is absent, `mixed` or
-// `object`, PHPDoc class-likes go directly into RelType. When native names class-likes and PHPDoc also names
-// different ones, native goes into RelType and PHPDoc into RelDocType so hierarchy compatibility is checked at query
-// time. When native is a concrete non-class type (e.g. `int`, `string`), PHPDoc class-likes are incompatible.
+// `object`, PHPDoc class-likes go directly into RelType. When native names class-likes (or `iterable`/`callable`) and
+// PHPDoc also names class-likes, native goes into RelType and PHPDoc into RelDocType so hierarchy compatibility is
+// checked at query time. When native is any other non-class type (e.g. `int`, `string`), PHPDoc class-likes are
+// incompatible.
 func (c *collector) types(native ast.Vertex, doc string, at int) []Relation {
 	docKeys := compactStrings(c.docTypes(doc, at))
 	if nativeAllowsAnyClass(native) {
 		keys := docKeys
 		if len(keys) == 0 {
-			keys = compactStrings(c.nativeTypes(native, at))
+			keys = concreteTypes(c.nativeTypes(native, at))
 		}
 		return typeRels(RelType, keys)
 	}
 	nativeKeys := compactStrings(c.nativeTypes(native, at))
+	if len(docKeys) == 0 {
+		return typeRels(RelType, concreteTypes(nativeKeys))
+	}
 	if len(nativeKeys) == 0 {
 		return nil
 	}
 	out := typeRels(RelType, nativeKeys)
-	if len(docKeys) > 0 && !slices.Equal(docKeys, nativeKeys) {
+	if !slices.Equal(docKeys, nativeKeys) {
 		out = append(out, typeRels(RelDocType, docKeys)...)
+	}
+	return out
+}
+
+func concreteTypes(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if s == "" || s == Iterable || s == Callable || slices.Contains(out, s) {
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -784,12 +803,17 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 		}
 		return out
 	case *ast.Intersection:
-		var out []string
+		var parts []string
 		for _, t := range n.Types {
-			out = append(out, c.nativeTypes(t, at)...)
+			parts = append(parts, c.nativeTypes(t, at)...)
 		}
-		return out
-	case *ast.Identifier: // `static` or `self`
+		parts = compactStrings(parts)
+		if len(parts) == 0 {
+			return nil
+		}
+		slices.Sort(parts)
+		return []string{strings.Join(parts, "&")}
+	case *ast.Identifier: // `static`, `self`, `iterable`, `callable`
 		switch strings.ToLower(string(n.Value)) {
 		case "static":
 			return []string{Static}
@@ -797,6 +821,10 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 			if c.inTrait(at) {
 				return []string{Self}
 			}
+		case "iterable":
+			return []string{Iterable}
+		case "callable":
+			return []string{Callable}
 		}
 	case *ast.Name:
 		if len(n.Parts) == 1 {
@@ -808,6 +836,10 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 					if c.inTrait(at) {
 						return []string{Self}
 					}
+				case "iterable":
+					return []string{Iterable}
+				case "callable":
+					return []string{Callable}
 				}
 			}
 		}
@@ -951,7 +983,10 @@ func isIdentChar(b byte) bool {
 }
 
 // splitDocUnion splits a PHPDoc type expression on top-level `|` and `&` and unwraps balanced outer parentheses.
-func splitDocUnion(text string) []string {
+func splitDocUnion(text string) []string { return splitDoc(text, "|&") }
+
+// splitDoc splits text on any top-level separator in seps and unwraps balanced outer parentheses.
+func splitDoc(text, seps string) []string {
 	var out []string
 	depth, start := 0, 0
 	flush := func(part string) {
@@ -960,7 +995,7 @@ func splitDocUnion(text string) []string {
 			return
 		}
 		if len(part) >= 2 && part[0] == '(' && part[len(part)-1] == ')' && balancedWrap(part) {
-			out = append(out, splitDocUnion(part[1:len(part)-1])...)
+			out = append(out, splitDoc(part[1:len(part)-1], seps)...)
 			return
 		}
 		out = append(out, part)
@@ -973,8 +1008,8 @@ func splitDocUnion(text string) []string {
 			if depth > 0 {
 				depth--
 			}
-		case '|', '&':
-			if depth == 0 {
+		default:
+			if depth == 0 && strings.IndexByte(seps, text[i]) >= 0 {
 				flush(text[start:i])
 				start = i + 1
 			}
@@ -1007,45 +1042,57 @@ var docClass = regexp.MustCompile(`^\\?[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z
 var docScalars = map[string]bool{"resource": true, "scalar": true, "numeric": true, "integer": true, "boolean": true,
 	"double": true, "list": true, "number": true}
 
-// docTypes is the class-likes of a PHPDoc type at the byte offset at: each class of a union or an intersection, a
-// generic class without its parameters, Static for `static` and `$this`, Self for `self` in a trait. Arrays, scalars
-// and names that are not names of classes are none.
+// docTypes is the class-likes of a PHPDoc type at the byte offset at: each union branch as a class key or an
+// `&`-joined intersection, a generic class without its parameters, Static for `static` and `$this`, Self for `self`
+// in a trait. Arrays, scalars and names that are not names of classes are none.
 func (c *collector) docTypes(text string, at int) []string {
 	if text == "" {
 		return nil
 	}
 	var out []string
-	for _, t := range splitDocUnion(text) {
-		t = strings.TrimPrefix(t, "?")
-		if i := strings.IndexAny(t, "<{"); i >= 0 {
-			t = t[:i]
+	for _, branch := range splitDoc(text, "|") {
+		var parts []string
+		for _, t := range splitDoc(branch, "&") {
+			if k := c.docSingleType(t, at); k != "" {
+				parts = append(parts, k)
+			}
 		}
-		lower := strings.ToLower(t)
-		if lower == "$this" || lower == "static" {
-			out = append(out, Static)
+		parts = compactStrings(parts)
+		if len(parts) == 0 {
 			continue
 		}
-		if lower == "self" && c.inTrait(at) {
-			out = append(out, Self)
-			continue
+		if len(parts) > 1 {
+			slices.Sort(parts)
 		}
-		if !docClass.MatchString(t) || docScalars[lower] {
-			continue
-		}
-		var name ast.Vertex
-		parts := []ast.Vertex{}
-		for _, p := range strings.Split(strings.TrimPrefix(t, `\`), `\`) {
-			parts = append(parts, &ast.NamePart{Value: []byte(p)})
-		}
-		name = &ast.Name{Parts: parts}
-		if strings.HasPrefix(t, `\`) {
-			name = &ast.NameFullyQualified{Parts: parts}
-		}
-		if k := c.classKeyOf(name, &position.Position{StartPos: at}); k != "" {
-			out = append(out, k)
-		}
+		out = append(out, strings.Join(parts, "&"))
 	}
 	return out
+}
+
+func (c *collector) docSingleType(t string, at int) string {
+	t = strings.TrimPrefix(t, "?")
+	if i := strings.IndexAny(t, "<{"); i >= 0 {
+		t = t[:i]
+	}
+	lower := strings.ToLower(t)
+	if lower == "$this" || lower == "static" {
+		return Static
+	}
+	if lower == "self" && c.inTrait(at) {
+		return Self
+	}
+	if !docClass.MatchString(t) || docScalars[lower] {
+		return ""
+	}
+	parts := []ast.Vertex{}
+	for _, p := range strings.Split(strings.TrimPrefix(t, `\`), `\`) {
+		parts = append(parts, &ast.NamePart{Value: []byte(p)})
+	}
+	var name ast.Vertex = &ast.Name{Parts: parts}
+	if strings.HasPrefix(t, `\`) {
+		name = &ast.NameFullyQualified{Parts: parts}
+	}
+	return c.classKeyOf(name, &position.Position{StartPos: at})
 }
 
 func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {

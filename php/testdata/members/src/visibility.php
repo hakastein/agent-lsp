@@ -156,3 +156,28 @@ class ArrayLock extends BaseLock
     {
     }
 }
+
+// B2: private member of enclosing parent class wins over child's private member of the same name.
+class PrivScopeParent
+{
+    private function mine(): void
+    {
+    }
+
+    public function callBoth(PrivScopeChild $sub): void
+    {
+        $sub->mine(); // parent-scope
+    }
+}
+
+class PrivScopeChild extends PrivScopeParent
+{
+    private function mine(): void
+    {
+    }
+
+    public function callOwn(): void
+    {
+        $this->mine(); // child-scope
+    }
+}
