@@ -76,8 +76,9 @@ func Parse(src []byte) (Facts, []string) {
 		ns:          nsresolver.NewNamespace(""),
 		skip:        map[ast.Vertex]bool{},
 		kinds:       map[ast.Vertex]string{},
-		paramDoc:    map[ast.Vertex]string{},
+		paramDoc:    map[ast.Vertex]*parsedDoc{},
 		closureCall: map[ast.Vertex]rawGuard{},
+		docs:        map[int]*parsedDoc{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
@@ -89,21 +90,23 @@ func Parse(src []byte) (Facts, []string) {
 type collector struct {
 	visitor.Null
 	lines       lines
-	ns          *nsresolver.Namespace   // the namespace and the use statements in effect where the traversal is
-	skip        map[ast.Vertex]bool     // names that name no declaration: namespace names, names of use statements
-	kinds       map[ast.Vertex]string   // names of functions and constants; any other name is of a class
-	paramDoc    map[ast.Vertex]string   // doc comment of the enclosing function/method for each Parameter node
-	closureCall map[ast.Vertex]rawGuard // call and argument position receiving a closure or arrow function
+	ns          *nsresolver.Namespace     // the namespace and the use statements in effect where the traversal is
+	skip        map[ast.Vertex]bool       // names that name no declaration: namespace names, names of use statements
+	kinds       map[ast.Vertex]string     // names of functions and constants; any other name is of a class
+	paramDoc    map[ast.Vertex]*parsedDoc // parsed doc comment of the enclosing function/method for each Parameter node
+	closureCall map[ast.Vertex]rawGuard   // call and argument position receiving a closure or arrow function
+	docs        map[int]*parsedDoc        // parsed docblocks keyed by the byte offset of `/**`
 
-	classes    []classDecl
-	decls      []Decl
-	members    []member
-	links      []Link
-	scopes     []*scope
-	events     []event
-	sites      []site
-	cands      []rawCandidate
-	noPosition bool // a scope or an event has no position: no variable is known
+	classes        []classDecl
+	templateScopes []templateScope
+	decls          []Decl
+	members        []member
+	links          []Link
+	scopes         []*scope
+	events         []event
+	sites          []site
+	cands          []rawCandidate
+	noPosition     bool // a scope or an event has no position: no variable is known
 }
 
 type classDecl struct {
@@ -410,12 +413,12 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 	if p == nil {
 		return
 	}
-	doc := c.doc(p.StartPos)
-	if doc == "" {
+	pd := c.collectDoc(st, false)
+	if pd == nil {
 		return
 	}
 	selfClass := c.classKeyAt(p.StartPos)
-	for _, tag := range docVarTags(doc) {
+	for _, tag := range pd.varTags() {
 		cs := classesOf(c.types(nil, tag.typ, p.StartPos), selfClass)
 		if len(cs) == 0 {
 			continue
@@ -432,37 +435,64 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 }
 
 func (c *collector) StmtStmtList(n *ast.StmtStmtList) { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtTry(n *ast.StmtTry)           { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtFinally(n *ast.StmtFinally)   { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtCase(n *ast.StmtCase)         { c.blockHints(n.Stmts, n.Position) }
-func (c *collector) StmtDefault(n *ast.StmtDefault)   { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtTry(n *ast.StmtTry) {
+	c.collectDoc(n, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtFinally(n *ast.StmtFinally) {
+	c.collectDoc(n, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtCase(n *ast.StmtCase) {
+	c.collectDoc(n, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtDefault(n *ast.StmtDefault) {
+	c.collectDoc(n, false)
+	c.blockHints(n.Stmts, n.Position)
+}
+func (c *collector) StmtExpression(n *ast.StmtExpression) { c.collectDoc(n, false) }
+func (c *collector) StmtReturn(n *ast.StmtReturn)         { c.collectDoc(n, false) }
+func (c *collector) StmtEcho(n *ast.StmtEcho)             { c.collectDoc(n, false) }
+func (c *collector) StmtThrow(n *ast.StmtThrow)           { c.collectDoc(n, false) }
+func (c *collector) StmtSwitch(n *ast.StmtSwitch)         { c.collectDoc(n, false) }
+func (c *collector) StmtStatic(n *ast.StmtStatic)         { c.collectDoc(n, false) }
+func (c *collector) StmtBreak(n *ast.StmtBreak)           { c.collectDoc(n, false) }
+func (c *collector) StmtContinue(n *ast.StmtContinue)     { c.collectDoc(n, false) }
+func (c *collector) StmtGoto(n *ast.StmtGoto)             { c.collectDoc(n, false) }
 
 func (c *collector) StmtIf(n *ast.StmtIf) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtElse(n *ast.StmtElse) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtElseIf(n *ast.StmtElseIf) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtFor(n *ast.StmtFor) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtWhile(n *ast.StmtWhile) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
 }
 func (c *collector) StmtDo(n *ast.StmtDo) {
+	c.collectDoc(n, false)
 	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
 		c.stmtHint(n.Stmt, n.Position.EndPos)
 	}
@@ -529,6 +559,7 @@ func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, bod
 		c.decls = append(c.decls, d)
 	}
 	c.classes = append(c.classes, decl)
+	c.collectDoc(n, true)
 	if body >= 0 {
 		// Isolate the class body from an enclosing function or method; `new class($x)` arguments precede `{`.
 		c.scopes = append(c.scopes, &scope{start: body, end: p.EndPos, opaque: true, vars: map[string]*binding{}})
@@ -545,12 +576,12 @@ func (c *collector) relations(kind string, names []ast.Vertex, p *position.Posit
 	return out
 }
 
-func (c *collector) setParamDoc(params []ast.Vertex, doc string) {
-	if doc == "" {
+func (c *collector) setParamDoc(params []ast.Vertex, pd *parsedDoc) {
+	if pd == nil || len(pd.tags) == 0 {
 		return
 	}
 	for _, p := range params {
-		c.paramDoc[p] = doc
+		c.paramDoc[p] = pd
 	}
 }
 
@@ -564,6 +595,7 @@ func hasModifier(mods []ast.Vertex, want string) bool {
 }
 
 func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
+	pd := c.collectDoc(n, true)
 	body := -1 // a method without a body: its signature is its whole text
 	if n.Position != nil {
 		body = n.Position.EndPos
@@ -573,32 +605,34 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 		body = startOf(list.OpenCurlyBracketTkn)
 	}
 	if d := c.member(agentlsp.KindMethod, n.Name, n, body); d != nil {
-		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
+		d.Relations = c.types(n.ReturnType, pd.docType("return", ""), n.Position.StartPos)
 		if hasModifier(n.Modifiers, "abstract") || !hasBody {
 			d.Relations = append(d.Relations, Relation{Kind: RelAbstract})
 		}
 		if hasModifier(n.Modifiers, "private") {
 			d.Relations = append(d.Relations, Relation{Kind: RelPrivate})
 		}
-		d.Params = c.declParams(n.Params, d.Doc, n.Position.StartPos)
-		c.setParamDoc(n.Params, d.Doc)
+		d.Params = c.declParams(n.Params, pd, n.Position.StartPos)
+		c.setParamDoc(n.Params, pd)
 	}
 	c.scope(n, &scope{})
 }
 
 func (c *collector) StmtFunction(n *ast.StmtFunction) {
+	pd := c.collectDoc(n, true)
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))
-		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
-		d.Params = c.declParams(n.Params, d.Doc, n.Position.StartPos)
+		d.Relations = c.types(n.ReturnType, pd.docType("return", ""), n.Position.StartPos)
+		d.Params = c.declParams(n.Params, pd, n.Position.StartPos)
 		c.decls = append(c.decls, d)
-		c.setParamDoc(n.Params, d.Doc)
+		c.setParamDoc(n.Params, pd)
 	}
 	c.scope(n, &scope{})
 	c.blockHints(n.Stmts, n.Position)
 }
 
 func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
+	c.collectDoc(n, true)
 	s := &scope{arrow: true, closure: true, staticClosure: n.StaticTkn != nil}
 	if !s.staticClosure {
 		if g, ok := c.closureCall[n]; ok {
@@ -609,6 +643,7 @@ func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 }
 
 func (c *collector) ExprClosure(n *ast.ExprClosure) {
+	c.collectDoc(n, true)
 	s := &scope{imports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
 	if !s.staticClosure {
 		if g, ok := c.closureCall[n]; ok {
@@ -635,6 +670,7 @@ func (c *collector) scope(n ast.Vertex, s *scope) {
 }
 
 func (c *collector) ExprAssign(n *ast.ExprAssign) {
+	pd := c.collectDoc(n, false)
 	name := variable(n.Var)
 	if name == "" || n.Position == nil {
 		c.spoilTarget(n.Var)
@@ -643,7 +679,7 @@ func (c *collector) ExprAssign(n *ast.ExprAssign) {
 	r := c.recv(n.Expr)
 	// `/** @var T $x */` or `/** @var T */` right before the assignment states what it gives.
 	selfClass := c.classKeyAt(n.Position.StartPos)
-	if cs := classesOf(c.types(nil, docType(c.doc(n.Position.StartPos), "var", name), n.Position.StartPos),
+	if cs := classesOf(c.types(nil, pd.docType("var", name), n.Position.StartPos),
 		selfClass); len(cs) > 0 {
 		r = recv{classes: cs, caller: selfClass}
 	}
@@ -680,6 +716,7 @@ func (c *collector) ExprPostDec(n *ast.ExprPostDec)                   { c.spoilT
 func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)               { c.refTarget(n.Var) }
 
 func (c *collector) StmtCatch(n *ast.StmtCatch) {
+	c.collectDoc(n, false)
 	c.blockHints(n.Stmts, n.Position)
 	if n.Var == nil {
 		return
@@ -719,6 +756,7 @@ func (c *collector) ExprArrayItem(n *ast.ExprArrayItem) {
 }
 
 func (c *collector) StmtForeach(n *ast.StmtForeach) {
+	c.collectDoc(n, false)
 	c.spoilTarget(n.Key)
 	if n.AmpersandTkn != nil {
 		c.refTarget(n.Var)
@@ -731,12 +769,14 @@ func (c *collector) StmtForeach(n *ast.StmtForeach) {
 }
 
 func (c *collector) StmtGlobal(n *ast.StmtGlobal) {
+	c.collectDoc(n, false)
 	for _, v := range n.Vars {
 		c.refTarget(v)
 	}
 }
 
 func (c *collector) StmtUnset(n *ast.StmtUnset) {
+	c.collectDoc(n, false)
 	for _, v := range n.Vars {
 		c.spoilTarget(v)
 	}

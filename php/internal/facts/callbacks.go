@@ -117,7 +117,7 @@ var (
 	qualifiedIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
 
-func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param {
+func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Param {
 	var out []Param
 	for i, p := range params {
 		param, ok := p.(*ast.Parameter)
@@ -127,10 +127,10 @@ func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param 
 		name := variable(param.Var)
 		var paramDoc string
 		if name != "" {
-			paramDoc = docType(doc, "param", name)
+			paramDoc = pd.docType("param", name)
 		}
 		callable := paramCallableMask(param.Type, paramDoc)
-		closureThis := strings.Join(compactStrings(c.docTypes(docClosureThis(doc, name), at)), "|")
+		closureThis := strings.Join(compactStrings(c.docTypes(pd.docClosureThis(name), at)), "|")
 		byRef := param.AmpersandTkn != nil
 		if callable != 0 || byRef || closureThis != "" {
 			out = append(out, Param{
@@ -144,26 +144,6 @@ func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param 
 		}
 	}
 	return out
-}
-
-func docClosureThis(doc, name string) string {
-	if doc == "" || name == "" {
-		return ""
-	}
-	for _, tag := range []string{"phpstan-param-closure-this", "psalm-param-closure-this", "param-closure-this"} {
-		found := ""
-		forEachDocTag(doc, tag, func(typ, v string) bool {
-			if v == name {
-				found = typ
-				return false
-			}
-			return true
-		})
-		if found != "" {
-			return found
-		}
-	}
-	return ""
 }
 
 // paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
@@ -253,7 +233,7 @@ func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainA
 	if text == "" {
 		return false, false, false, false
 	}
-	for _, t := range splitDocUnion(text) {
+	for _, t := range splitDocTopTerms(text) {
 		t = strings.TrimPrefix(t, "?")
 		if strings.HasSuffix(t, "[]") {
 			plainArr = true
