@@ -181,3 +181,30 @@ class PrivScopeChild extends PrivScopeParent
         $this->mine(); // child-scope
     }
 }
+
+// B2 static vs object syntax: inside P, Sub::s() / Sub::$sx / $o::s() go to Sub, while $o->s() goes to P.
+class PrivStaticParent
+{
+    private static int $sx = 1;
+
+    private static function s(): void
+    {
+    }
+
+    public function callStatic(PrivStaticChild $o): void
+    {
+        PrivStaticChild::s(); // static-class-call
+        PrivStaticChild::$sx; // static-class-prop
+        $o::s(); // static-obj-call
+        $o->s(); // object-call
+    }
+}
+
+class PrivStaticChild extends PrivStaticParent
+{
+    public static int $sx = 2;
+
+    public static function s(): void
+    {
+    }
+}

@@ -171,6 +171,7 @@ func (c *collector) facts() Facts {
 		if rec.Caller == "" {
 			rec.Caller = s.caller
 		}
+		rec.StaticAccess = s.staticAccess
 		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
 	}
 	for _, rc := range c.cands {
@@ -190,6 +191,7 @@ func (c *collector) facts() Facts {
 			if rec.Caller == "" {
 				rec.Caller = rc.caller
 			}
+			rec.StaticAccess = rc.staticAccess
 		}
 		f.Candidates = append(f.Candidates, Candidate{
 			Callee: callee, ArgPos: rc.argPos, ArgName: rc.argName, Form: rc.form,
@@ -350,7 +352,7 @@ func (f *flow) callee(rc rawCallee) (Callee, bool) {
 	if rec.Empty() {
 		return Callee{}, false
 	}
-	return Callee{Receiver: rec, Method: rc.method}, true
+	return Callee{Receiver: rec, Method: rc.method, Static: rc.static}, true
 }
 
 // innermost is the scope of scopes, sorted by start, that most closely contains offset at; scopes[0] contains
@@ -884,7 +886,7 @@ func (c *collector) ExprNew(n *ast.ExprNew) {
 		if n.Position != nil {
 			caller = c.classKeyAt(n.Position.StartPos)
 		}
-		callee := rawCallee{r: recv{classes: []string{cls}, caller: caller}, method: "__construct"}
+		callee := rawCallee{r: recv{classes: []string{cls}, caller: caller}, method: "__construct", static: true}
 		c.callGuards(callee, true, n.Args)
 		c.callCandidates(callee, n.Args)
 		return

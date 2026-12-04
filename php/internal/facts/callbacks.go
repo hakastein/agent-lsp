@@ -28,12 +28,13 @@ type Param struct {
 }
 
 // Callee is the function or method a call invokes: either Func (with optional Fallback for an unqualified call in a
-// namespace), or Method on Receiver.
+// namespace), or Method on Receiver (Static is true for `::` calls and constructors, false for `->`/`?->`).
 type Callee struct {
 	Func     string
 	Fallback string
 	Receiver Receiver
 	Method   string // lower case
+	Static   bool
 }
 
 // String encodes c for storage in the index; ParseCallee decodes it.
@@ -48,7 +49,7 @@ func (c Callee) String() string {
 		return ""
 	}
 	r := c.Receiver
-	r.Steps = append(slices.Clone(r.Steps), Step{Kind: MemberMethod, Name: c.Method})
+	r.Steps = append(slices.Clone(r.Steps), Step{Kind: MemberMethod, Name: c.Method, Static: c.Static})
 	return r.String()
 }
 
@@ -63,7 +64,7 @@ func ParseCallee(s string) Callee {
 	}
 	last := r.Steps[len(r.Steps)-1]
 	r.Steps = r.Steps[:len(r.Steps)-1]
-	return Callee{Receiver: r, Method: last.Name}
+	return Callee{Receiver: r, Method: last.Name, Static: last.Static}
 }
 
 // The forms of a callback candidate.
@@ -93,20 +94,22 @@ type rawCallee struct {
 	fallback string
 	r        recv
 	method   string
+	static   bool
 }
 
 type rawCandidate struct {
-	callee     rawCallee
-	argPos     int
-	argName    string
-	form       int
-	kind       string
-	target     string
-	name       string
-	r          recv
-	caller     string
-	at         Range
-	classRange Range
+	callee       rawCallee
+	argPos       int
+	argName      string
+	form         int
+	kind         string
+	target       string
+	name         string
+	r            recv
+	caller       string
+	staticAccess bool
+	at           Range
+	classRange   Range
 }
 
 var (
@@ -299,11 +302,12 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		return
 	}
 	c.sites = append(c.sites, site{
-		kind:   kind,
-		name:   raw,
-		r:      c.classOrRecv(arg0.Expr),
-		caller: c.classKeyAt(from),
-		at:     Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		kind:         kind,
+		name:         raw,
+		r:            c.classOrRecv(arg0.Expr),
+		caller:       c.classKeyAt(from),
+		staticAccess: true,
+		at:           Range{Start: c.lines.at(from), End: c.lines.at(end)},
 	})
 }
 
@@ -381,14 +385,14 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableString,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, classRange: classRange,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableString,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange,
 			})
 			return
 		}
@@ -431,14 +435,14 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, classRange: classRange,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange,
 			})
 			return
 		}
@@ -446,10 +450,14 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		if !r.known() {
 			return
 		}
+		isClassConst := false
+		if cc, ok := first.(*ast.ExprClassConstFetch); ok && strings.EqualFold(identName(cc.Const), "class") {
+			isClassConst = true
+		}
 		c.cands = append(c.cands, rawCandidate{
 			callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 			kind: CandRecvMethod, name: methodRaw,
-			r: r, caller: caller, at: methodRange,
+			r: r, caller: caller, staticAccess: isClassConst, at: methodRange,
 		})
 	}
 }

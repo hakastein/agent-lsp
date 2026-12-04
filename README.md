@@ -268,8 +268,9 @@ through its receiver:
   class in PHPDoc counts without its parameters; arrays and scalars are no classes. `static` and `$this` are the class
   of the receiver (or the enclosing class for `parent::`); `self` in a trait is the class-like that uses the trait.
 - The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
-  parents and its interfaces. Inside an ancestor class that declares a private method or property with that name, PHP
-  binds accesses on subclass instances to that ancestor's private member; a private member reached while climbing
+  parents and its interfaces. For `->`/`?->` accesses inside an ancestor class that declares a private method or
+  property with that name, PHP binds directly to that ancestor's private member (`::` accesses look up on the receiver
+  class first); a private member reached while climbing
   `extends` is visible only inside its declaring class-like (private trait members are visible in the class that uses
   the trait), otherwise lookup skips it and continues. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
   inherited concrete method, and a class's own abstract method is not hidden by an interface method). When a key has

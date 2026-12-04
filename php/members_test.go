@@ -274,6 +274,14 @@ func TestMemberDefinition(t *testing.T) {
 			[]string{"root src/visibility.php:163:22 mine"}},
 		{"B2 child private method resolves inside child scope", place{"src/visibility.php", "mine(); // child-scope"},
 			[]string{"root src/visibility.php:175:22 mine"}},
+		{"B2 Sub::s() inside parent resolves to Sub not parent private", place{"src/visibility.php", "s(); // static-class-call"},
+			[]string{"root src/visibility.php:207:28 s"}},
+		{"B2 Sub::$sx inside parent resolves to Sub not parent private", place{"src/visibility.php", "sx; // static-class-prop"},
+			[]string{"root src/visibility.php:205:24 sx"}},
+		{"B2 $o::s() inside parent resolves to Sub not parent private", place{"src/visibility.php", "s(); // static-obj-call"},
+			[]string{"root src/visibility.php:207:28 s"}},
+		{"B2 $o->s() inside parent binds to parent private method", place{"src/visibility.php", "s(); // object-call"},
+			[]string{"root src/visibility.php:190:29 s"}},
 		// B4: native iterable / callable and intersection A&B vs union A|B
 		{"B4 @return ArrayIterator compatible with native iterable", place{"src/types.php", "count(); // b4-iter-good"},
 			[]string{"std SPL/SPL.php:1961:21 count"}},
@@ -413,6 +421,20 @@ func TestMemberReferences(t *testing.T) {
 		{"B2 child private method excludes $sub->mine() from parent scope",
 			place{"src/visibility.php", "mine(): void\n    {\n    }\n\n    public function callOwn"}, shownRefs{
 				uses: []string{"root src/visibility.php:181:16 mine"}}},
+		{"B2 parent private static method includes only $o->s() not Sub::s() or $o::s()",
+			place{"src/visibility.php", "s(): void\n    {\n    }\n\n    public function callStatic"}, shownRefs{
+				uses: []string{"root src/visibility.php:199:13 s"}}},
+		{"B2 child public static method includes Sub::s() and $o::s() not $o->s()",
+			place{"src/visibility.php", "s(): void\n    {\n    }\n}"}, shownRefs{
+				uses: []string{
+					"root src/visibility.php:196:26 s",
+					"root src/visibility.php:198:13 s",
+				}}},
+		{"B2 parent private static property excludes Sub::$sx",
+			place{"src/visibility.php", "sx = 1;"}, shownRefs{}},
+		{"B2 child public static property includes Sub::$sx from parent scope",
+			place{"src/visibility.php", "sx = 2;"}, shownRefs{
+				uses: []string{"root src/visibility.php:197:27 sx"}}},
 		// B3: References on b3Func and B3Target::run only include allowed callback forms
 		{"B3 function callback uses exclude callable|string and array|string|callable",
 			place{"src/types.php", "b3Func(): void"}, shownRefs{

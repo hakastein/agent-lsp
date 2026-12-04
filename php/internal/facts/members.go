@@ -72,10 +72,11 @@ func ParseTraitAlias(target string) (alias, trait, orig string) {
 }
 
 // Step is one member access in a receiver chain: a method call (its return type), a property fetch (its type), or a
-// class constant / enum case fetch (its type).
+// class constant / enum case fetch (its type). Static is true for `::` accesses and false for `->`/`?->`.
 type Step struct {
-	Kind string // MemberMethod, MemberProperty or MemberConst
-	Name string // lower case for MemberMethod
+	Kind   string // MemberMethod, MemberProperty or MemberConst
+	Name   string // lower case for MemberMethod
+	Static bool
 }
 
 // Guard is a condition on a variable receiver: the variable was passed as argument ArgPos (or named ArgName) to
@@ -123,15 +124,16 @@ func parseGuard(s string) (Guard, bool) {
 // enclosing-class fallback in Classes), followed by member steps along a chain, visibility/LSB context (Caller and
 // Parent for `parent::`), and any pass-by-reference guards on variables along the way.
 type Receiver struct {
-	Classes    []string
-	DocClasses []string
-	Func       string
-	Fallback   string
-	This       []Guard
-	Caller     string
-	Parent     bool
-	Steps      []Step
-	Guards     []Guard
+	Classes      []string
+	DocClasses   []string
+	Func         string
+	Fallback     string
+	This         []Guard
+	Caller       string
+	Parent       bool
+	StaticAccess bool // true when the final access uses `::` syntax (not `->`/`?->`)
+	Steps        []Step
+	Guards       []Guard
 }
 
 // Empty reports whether r names no base class, function or closure `$this`.
@@ -172,14 +174,21 @@ func (r Receiver) String() string {
 	}
 	for _, s := range r.Steps {
 		b.WriteByte(' ')
-		b.WriteString(s.Kind)
+		if s.Static {
+			b.WriteString(strings.ToUpper(s.Kind))
+		} else {
+			b.WriteString(s.Kind)
+		}
 		b.WriteByte(':')
 		b.WriteString(s.Name)
 	}
-	if r.Caller != "" || r.Parent {
+	if r.Caller != "" || r.Parent || r.StaticAccess {
 		b.WriteByte('<')
 		if r.Parent {
 			b.WriteByte('^')
+		}
+		if r.StaticAccess {
+			b.WriteByte('!')
 		}
 		if r.Caller != "" {
 			if len(r.Classes) == 1 && r.Classes[0] == r.Caller && len(r.This) == 0 && r.Func == "" {
@@ -223,6 +232,10 @@ func ParseReceiver(s string) Receiver {
 				r.Parent = true
 				meta = meta[1:]
 			}
+			if strings.HasPrefix(meta, "!") {
+				r.StaticAccess = true
+				meta = meta[1:]
+			}
 			r.Caller = meta
 		}
 	}
@@ -256,7 +269,11 @@ func ParseReceiver(s string) Receiver {
 	if stepsStr != "" {
 		for _, st := range strings.Split(stepsStr, " ") {
 			if kind, name, ok := strings.Cut(st, ":"); ok {
-				r.Steps = append(r.Steps, Step{Kind: kind, Name: name})
+				static := kind == "M" || kind == "P" || kind == "Q"
+				if static {
+					kind = strings.ToLower(kind)
+				}
+				r.Steps = append(r.Steps, Step{Kind: kind, Name: name, Static: static})
 			}
 		}
 	}
@@ -406,23 +423,24 @@ type recv struct {
 func (r recv) known() bool { return len(r.classes) > 0 || r.fn != "" || r.v != "" }
 
 // step is r followed by the member of the kind with name; unknown when name is "".
-func (r recv) step(kind, name string) recv {
+func (r recv) step(kind, name string, static bool) recv {
 	if !r.known() || name == "" {
 		return recv{}
 	}
 	if kind == MemberMethod {
 		name = strings.ToLower(name)
 	}
-	r.steps = append(slices.Clone(r.steps), Step{Kind: kind, Name: name})
+	r.steps = append(slices.Clone(r.steps), Step{Kind: kind, Name: name, Static: static})
 	return r
 }
 
 // site is a member access with its receiver before the variables of the scopes are known.
 type site struct {
-	kind, name string
-	r          recv
-	caller     string
-	at         Range
+	kind, name   string
+	r            recv
+	caller       string
+	staticAccess bool
+	at           Range
 }
 
 func identName(v ast.Vertex) string {
@@ -443,7 +461,7 @@ func staticPropName(v ast.Vertex) string {
 	return ""
 }
 
-func (c *collector) memberSite(kind string, id ast.Vertex, r recv) {
+func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess bool) {
 	name := identName(id)
 	if name == "" || kind == MemberConst && strings.EqualFold(name, "class") {
 		return
@@ -452,12 +470,12 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv) {
 	if p == nil {
 		return
 	}
-	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), at: c.lines.span(p)})
+	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, at: c.lines.span(p)})
 }
 
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r)
+	c.memberSite(MemberMethod, n.Method, r, false)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -472,7 +490,7 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 
 func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r)
+	c.memberSite(MemberMethod, n.Method, r, false)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -486,21 +504,21 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 }
 
 func (c *collector) ExprPropertyFetch(n *ast.ExprPropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var))
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false)
 }
 
 func (c *collector) ExprNullsafePropertyFetch(n *ast.ExprNullsafePropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var))
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false)
 }
 
 func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 	r := c.staticRecv(n.Class, n.Position)
-	c.memberSite(MemberMethod, n.Call, r)
+	c.memberSite(MemberMethod, n.Call, r, true)
 	if len(n.Args) == 0 {
 		return
 	}
 	if name := identName(n.Call); name != "" && r.known() {
-		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		callee := rawCallee{r: r, method: strings.ToLower(name), static: true}
 		c.callGuards(callee, true, n.Args)
 		c.callCandidates(callee, n.Args)
 		return
@@ -519,11 +537,11 @@ func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
 	}
 	at := c.lines.span(p)
 	at.Start = c.lines.at(p.StartPos + 1)
-	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), caller: c.classKeyAt(p.StartPos), at: at})
+	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), caller: c.classKeyAt(p.StartPos), staticAccess: true, at: at})
 }
 
 func (c *collector) ExprClassConstFetch(n *ast.ExprClassConstFetch) {
-	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position))
+	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position), true)
 }
 
 func classList(key string) []string {
@@ -563,21 +581,21 @@ func (c *collector) recv(e ast.Vertex) recv {
 			return recv{fn: key, fallback: fallback, caller: caller}
 		}
 	case *ast.ExprMethodCall:
-		return c.recv(n.Var).step(MemberMethod, identName(n.Method))
+		return c.recv(n.Var).step(MemberMethod, identName(n.Method), false)
 	case *ast.ExprNullsafeMethodCall:
-		return c.recv(n.Var).step(MemberMethod, identName(n.Method))
+		return c.recv(n.Var).step(MemberMethod, identName(n.Method), false)
 	case *ast.ExprPropertyFetch:
-		return c.recv(n.Var).step(MemberProperty, identName(n.Prop))
+		return c.recv(n.Var).step(MemberProperty, identName(n.Prop), false)
 	case *ast.ExprNullsafePropertyFetch:
-		return c.recv(n.Var).step(MemberProperty, identName(n.Prop))
+		return c.recv(n.Var).step(MemberProperty, identName(n.Prop), false)
 	case *ast.ExprStaticCall:
-		return c.staticRecv(n.Class, n.Position).step(MemberMethod, identName(n.Call))
+		return c.staticRecv(n.Class, n.Position).step(MemberMethod, identName(n.Call), true)
 	case *ast.ExprStaticPropertyFetch:
-		return c.staticRecv(n.Class, n.Position).step(MemberProperty, staticPropName(n.Prop))
+		return c.staticRecv(n.Class, n.Position).step(MemberProperty, staticPropName(n.Prop), true)
 	case *ast.ExprClassConstFetch:
 		name := identName(n.Const)
 		if name != "" && !strings.EqualFold(name, "class") {
-			return c.staticRecv(n.Class, n.Position).step(MemberConst, name)
+			return c.staticRecv(n.Class, n.Position).step(MemberConst, name, true)
 		}
 	}
 	return recv{}

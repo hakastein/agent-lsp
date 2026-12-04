@@ -272,7 +272,7 @@ func (r *resolver) isCallableClass(cls string) bool {
 	if cls == "c:closure" {
 		return true
 	}
-	return r.member(cls, facts.MemberMethod, "__invoke", "", false, map[string]bool{}) != ""
+	return r.member(cls, facts.MemberMethod, "__invoke", "", false, false, map[string]bool{}) != ""
 }
 
 // isSubtypeOf reports whether class-like sub is sup or extends/implements sup (transitively).
@@ -334,17 +334,18 @@ func (r *resolver) fail(err error) {
 }
 
 // member is the key of the member of the kind with the name that the class-like class has.
-func (r *resolver) member(class, kind, name, caller string, viaExtends bool, seen map[string]bool) string {
-	key, _ := r.memberOwner(class, kind, name, caller, viaExtends, seen)
+func (r *resolver) member(class, kind, name, caller string, viaExtends, objAccess bool, seen map[string]bool) string {
+	key, _ := r.memberOwner(class, kind, name, caller, viaExtends, objAccess, seen)
 	return key
 }
 
 // memberOwner finds the member of kind with name that class has and the class-like that supplies it (class itself
 // when declared directly or brought in by its traits, or the ancestor class that declared or used the trait).
-// When caller is an ancestor class of class and declares a private method or property with that name, PHP binds the
-// access directly to caller's private member. A private member reached while climbing `extends` is visible only when
-// caller is its declaring class-like; otherwise lookup skips it and continues.
-func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool, seen map[string]bool) (key, owner string) {
+// For object accesses (`->`/`?->`), when caller is an ancestor class of class and declares a private method or
+// property with that name, PHP binds directly to caller's private member; static accesses (`::`) look up on class
+// first. A private member reached while climbing `extends` is visible only when caller is its declaring class-like;
+// otherwise lookup skips it and continues.
+func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, objAccess bool, seen map[string]bool) (key, owner string) {
 	visit := class + "\x00" + strings.ToLower(name)
 	if seen[visit] {
 		return "", ""
@@ -354,7 +355,7 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool
 	if info.ambigHier {
 		return "", ""
 	}
-	if !viaExtends && caller != "" && caller != class && kind != facts.MemberConst && r.isSubtypeOf(class, caller) {
+	if objAccess && !viaExtends && caller != "" && caller != class && kind != facts.MemberConst && r.isSubtypeOf(class, caller) {
 		if k := r.ownOrTraitPrivate(caller, kind, name); k != "" {
 			return k, caller
 		}
@@ -393,7 +394,7 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool
 			if rel.Kind != via {
 				continue
 			}
-			if k, o := r.memberOwner(rel.Target, kind, name, caller, nextExt, seen); take(k, o, false) {
+			if k, o := r.memberOwner(rel.Target, kind, name, caller, nextExt, false, seen); take(k, o, false) {
 				return k, o
 			}
 		}
@@ -446,7 +447,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 				continue
 			}
 			if trait != "" {
-				if key := r.member(trait, kind, orig, "", false, seen); take(key) {
+				if key := r.member(trait, kind, orig, "", false, false, seen); take(key) {
 					return key
 				}
 			} else if orig != lname {
@@ -474,7 +475,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
 			continue
 		}
-		if key := r.member(rel.Target, kind, name, "", false, seen); take(key) {
+		if key := r.member(rel.Target, kind, name, "", false, false, seen); take(key) {
 			return key
 		}
 	}
@@ -538,9 +539,10 @@ func (r *resolver) classes(raw string) []string {
 	cs = slices.Compact(cs)
 	for i, step := range rec.Steps {
 		viaExtends := i == 0 && rec.Parent
+		objAccess := !step.Static
 		var next []string
 		for _, c := range cs {
-			m, owner := r.memberOwner(c, step.Kind, step.Name, rec.Caller, viaExtends, map[string]bool{})
+			m, owner := r.memberOwner(c, step.Kind, step.Name, rec.Caller, viaExtends, objAccess, map[string]bool{})
 			if m == "" {
 				continue
 			}
@@ -610,7 +612,7 @@ func (r *resolver) closureThisAt(guards []facts.Guard, idx int, fallback []strin
 			return nil
 		}
 		for _, c := range cs {
-			m, owner := r.memberOwner(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, map[string]bool{})
+			m, owner := r.memberOwner(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, !g.Callee.Static, map[string]bool{})
 			if m == "" {
 				if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
 					hasUnbound = true
@@ -703,7 +705,7 @@ func (r *resolver) guardOK(g facts.Guard) bool {
 		return false
 	}
 	for _, c := range cs {
-		key := r.member(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, map[string]bool{})
+		key := r.member(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, !g.Callee.Static, map[string]bool{})
 		if key == "" {
 			if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
 				continue
@@ -725,9 +727,10 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 	}
 	rec := facts.ParseReceiver(receiver)
 	viaExtends := rec.Parent && len(rec.Steps) == 0
+	objAccess := !rec.StaticAccess
 	var keys []string
 	for _, c := range r.classes(receiver) {
-		if key := r.member(c, kind, name, rec.Caller, viaExtends, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
+		if key := r.member(c, kind, name, rec.Caller, viaExtends, objAccess, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
 			keys = append(keys, key)
 		}
 	}
@@ -749,7 +752,9 @@ func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string, f
 		}
 		return r.paramMatches(fn, argPos, argName, accepts)
 	}
-	for _, key := range r.targets(facts.MemberMethod, callee.Method, callee.Receiver.String()) {
+	rec := callee.Receiver
+	rec.StaticAccess = callee.Static
+	for _, key := range r.targets(facts.MemberMethod, callee.Method, rec.String()) {
 		if r.paramMatches(key, argPos, argName, accepts) {
 			return true
 		}
@@ -836,7 +841,7 @@ func (r *resolver) implementations(key string) []agentlsp.Location {
 	for _, sub := range subs {
 		implKey := sub
 		if kind != "" {
-			implKey = r.member(sub, kind, name, "", false, map[string]bool{})
+			implKey = r.member(sub, kind, name, "", false, false, map[string]bool{})
 			if implKey == "" || implKey == key || kind == facts.MemberMethod && r.isAbstract(implKey) {
 				continue
 			}
