@@ -162,6 +162,119 @@ func TestMemberDefinition(t *testing.T) {
 		{"self-guarded $x->ping($x) by-value resolves without loop", place{"src/flow.php", "ok();\n\n    $spr"},
 			[]string{"root src/flow.php:59:21 ok"}},
 		{"self-guarded $x->pingRef($x) by-ref drops type without loop", place{"src/flow.php", "ok();\n}"}, nil},
+		// C6: parent:: and self:: with static return type
+		{"C6 parent::create() static return binds to calling class", place{"src/visibility.php", "childOwn();\n        self::"},
+			[]string{"root src/visibility.php:14:21 childOwn"}},
+		{"C6 self::create() static return binds to calling class", place{"src/visibility.php", "childOwn();\n    }"},
+			[]string{"root src/visibility.php:14:21 childOwn"}},
+		// B2: private member visibility across extends and traits
+		{"B2 private parent property inaccessible in child", place{"src/visibility.php", "secret;\n        $this->hidden"}, nil},
+		{"B2 private parent method inaccessible in child", place{"src/visibility.php", "hidden();\n        self::KEY"}, nil},
+		{"B2 private parent const inaccessible in child", place{"src/visibility.php", "KEY;\n        parent::hidden"}, nil},
+		{"B2 parent:: private method inaccessible in child", place{"src/visibility.php", "hidden();\n    }\n}\n\nclass PrivOtherChild"}, nil},
+		{"B2 private parent property visible inside declaring class", place{"src/visibility.php", "secret;\n        $c->hidden"},
+			[]string{"root src/visibility.php:55:21 secret"}},
+		{"B2 private parent method visible inside declaring class", place{"src/visibility.php", "hidden();\n    }\n}\n\nclass PrivChild"},
+			[]string{"root src/visibility.php:58:22 hidden"}},
+		{"B2 private grandparent method skips mid private when inside grandparent", place{"src/visibility.php", "hop();\n    }\n}\n\nclass PrivMid"},
+			[]string{"root src/visibility.php:28:22 hop"}},
+		{"B2 private ancestor methods inaccessible in leaf", place{"src/visibility.php", "hop();\n    }\n}\n\nclass PrivParent"}, nil},
+		{"B2 private trait method visible in using class", place{"src/visibility.php", "inside();\n        $sub->inside"},
+			[]string{"root src/visibility.php:89:22 inside"}},
+		{"B2 private trait method on child visible inside using class", place{"src/visibility.php", "inside();\n    }\n}\n\nclass PrivTraitSub"},
+			[]string{"root src/visibility.php:89:22 inside"}},
+		{"B2 private trait method of parent inaccessible in subclass", place{"src/visibility.php", "inside();\n    }\n}\n\n// QA 1"}, nil},
+		// QA 3: own abstract method beats interface method
+		{"QA3 own abstract method beats interface method", place{"src/visibility.php", "release();\n    }\n}\n\nclass ArrayLock"},
+			[]string{"root src/visibility.php:145:30 release"}},
+		// B3: callable union with string / array
+		{"B3 callable|string rejects string callback", place{"src/types.php", "b3Func');\n    acceptStrOrCall(["}, nil},
+		{"B3 callable|string accepts array callback", place{"src/types.php", "run']);\n    acceptArrOrCall('"},
+			[]string{"root src/types.php:10:28 run"}},
+		{"B3 callable|array accepts string callback", place{"src/types.php", "b3Func');\n    acceptArrOrCall(["},
+			[]string{"root src/types.php:4:10 b3Func"}},
+		{"B3 callable|array rejects array callback", place{"src/types.php", "run']);\n    acceptRoute('"}, nil},
+		{"B3 array|string|callable|null rejects string callback", place{"src/types.php", "b3Func');\n    acceptRoute(["}, nil},
+		{"B3 array|string|callable|null rejects array callback", place{"src/types.php", "run']);\n    acceptCallStr('"}, nil},
+		{"B3 callable-string on string accepts string callback", place{"src/types.php", "b3Func');\n    acceptCallStr(["},
+			[]string{"root src/types.php:4:10 b3Func"}},
+		{"B3 callable-string on string rejects array callback", place{"src/types.php", "run']);\n    acceptCallSig('"}, nil},
+		{"B3 callable() accepts string callback", place{"src/types.php", "b3Func');\n    acceptCallSig(["},
+			[]string{"root src/types.php:4:10 b3Func"}},
+		{"B3 callable() accepts array callback", place{"src/types.php", "run']);\n}\n\n// B4"},
+			[]string{"root src/types.php:10:28 run"}},
+		// B4: PHPDoc compatibility with native type
+		{"B4 compatible @return subtype wins over native base", place{"src/types.php", "subOnly();\n    docBadReturn"},
+			[]string{"root src/types.php:73:21 subOnly"}},
+		{"B4 incompatible @return class ignored for doc method", place{"src/types.php", "otherOnly();\n    docBadReturn()->baseOnly"}, nil},
+		{"B4 incompatible @return falls back to native base", place{"src/types.php", "baseOnly();\n    docScalarReturn"},
+			[]string{"root src/types.php:54:21 baseOnly"}},
+		{"B4 @return class incompatible with native string", place{"src/types.php", "otherOnly();\n    docMixedReturn"}, nil},
+		{"B4 @return class compatible with native mixed", place{"src/types.php", "subOnly();\n    docPartialBadReturn()->subOnly"},
+			[]string{"root src/types.php:73:21 subOnly"}},
+		{"B4 partially incompatible @return union falls back to native", place{"src/types.php", "subOnly();\n    docPartialBadReturn()->baseOnly"}, nil},
+		{"B4 partially incompatible @return union keeps native base", place{"src/types.php", "baseOnly();\n    $sub->docStaticOnSelf"},
+			[]string{"root src/types.php:54:21 baseOnly"}},
+		{"B4 @return static compatible with native self", place{"src/types.php", "subOnly();\n    $sub2->docConcreteOnStatic()->subOnly"},
+			[]string{"root src/types.php:73:21 subOnly"}},
+		{"B4 @return concrete class incompatible with native static", place{"src/types.php", "subOnly();\n    $sub2->docConcreteOnStatic()->sub2Only"}, nil},
+		{"B4 @return concrete class on static falls back to static", place{"src/types.php", "sub2Only();\n    $h->goodProp"},
+			[]string{"root src/types.php:80:21 sub2Only"}},
+		{"B4 compatible @var subtype on property", place{"src/types.php", "subOnly();\n    $h->badProp"},
+			[]string{"root src/types.php:73:21 subOnly"}},
+		{"B4 incompatible @var on property rejected", place{"src/types.php", "otherOnly();\n    $h->badProp->baseOnly"}, nil},
+		{"B4 incompatible @var on property falls back to native", place{"src/types.php", "baseOnly();\n    $h->badScalarProp"},
+			[]string{"root src/types.php:54:21 baseOnly"}},
+		{"B4 @var class incompatible with native string property", place{"src/types.php", "otherOnly();\n    $good->subOnly"}, nil},
+		{"B4 compatible @param subtype", place{"src/types.php", "subOnly();\n    $bad->otherOnly"},
+			[]string{"root src/types.php:73:21 subOnly"}},
+		{"B4 incompatible @param rejected", place{"src/types.php", "otherOnly();\n    $bad->baseOnly"}, nil},
+		{"B4 incompatible @param falls back to native", place{"src/types.php", "baseOnly();\n    $str->otherOnly"},
+			[]string{"root src/types.php:54:21 baseOnly"}},
+		{"B4 @param class incompatible with native string", place{"src/types.php", "otherOnly();\n}\n\n// B5"}, nil},
+		// B5: catch and inline @var disabled by reference bindings
+		{"B5 catch disabled when variable bound by &", place{"src/types.php", "refCode();\n    }\n\n    global"}, nil},
+		{"B5 catch disabled when variable is global", place{"src/types.php", "refCode();\n    }\n\n    static"}, nil},
+		{"B5 inline @var disabled when variable is static", place{"src/types.php", "ping();\n\n    $uBox"}, nil},
+		{"B5 inline @var disabled when variable captured by use (&)", place{"src/types.php", "ping();\n\n    foreach"}, nil},
+		{"B5 inline @var disabled when foreach binds by &", place{"src/types.php", "ping();\n    }\n\n    /** @var RefBox $okVar"}, nil},
+		{"B5 inline @var works without reference", place{"src/types.php", "ping();\n}\n\n// B6"},
+			[]string{"root src/types.php:172:21 ping"}},
+		// B6: parameter declared by reference is unknown inside its own function
+		{"B6 by-ref parameter unknown inside function", place{"src/types.php", "ping();\n}\n\nfunction testB6Val"}, nil},
+		{"B6 by-value parameter known inside function", place{"src/types.php", "ping(); // b6-val"},
+			[]string{"root src/types.php:172:21 ping"}},
+		// B1: $this in closures and arrow functions
+		{"B1 closure with @param-closure-this resolves target method", place{"src/closures.php", "targetOnly();\n            $this->hostOnly"},
+			[]string{"root src/closures.php:6:21 targetOnly"}},
+		{"B1 closure with @param-closure-this does not see host method", place{"src/closures.php", "hostOnly();\n        });\n        withTarget(fn"}, nil},
+		{"B1 arrow fn with @param-closure-this resolves target method", place{"src/closures.php", "targetOnly());\n        MacroCollection"},
+			[]string{"root src/closures.php:6:21 targetOnly"}},
+		{"B1 closure with @param-closure-this static resolves callee class", place{"src/closures.php", "colOnly();\n            $this->shared"},
+			[]string{"root src/closures.php:32:21 colOnly"}},
+		{"B1 closure with @param-closure-this static picks callee shared over host", place{"src/closures.php", "shared();\n        });\n        call_user_func"},
+			[]string{"root src/closures.php:36:21 shared"}},
+		{"B1 closure passed to resolved callee without tag keeps host $this", place{"src/closures.php", "hostOnly();\n        });\n        call_user_func(fn"},
+			[]string{"root src/closures.php:43:21 hostOnly"}},
+		{"B1 arrow fn passed to resolved callee without tag keeps host $this", place{"src/closures.php", "hostOnly());\n        unknownRunner"},
+			[]string{"root src/closures.php:43:21 hostOnly"}},
+		{"B1 closure passed to unresolved callee has unknown $this", place{"src/closures.php", "hostOnly();\n        });\n        $saved"}, nil},
+		{"B1 closure saved in variable has unknown $this", place{"src/closures.php", "hostOnly();\n        };\n        call_user_func(static"}, nil},
+		{"B1 static closure has unknown $this", place{"src/closures.php", "hostOnly();\n        });\n        withTarget(static"}, nil},
+		{"B1 static closure ignores @param-closure-this", place{"src/closures.php", "targetOnly();\n        });\n        call_user_func(static fn"}, nil},
+		{"B1 static arrow fn has unknown $this", place{"src/closures.php", "hostOnly());\n    }\n}"}, nil},
+		{"B1 top-level closure with @param-closure-this static resolves", place{"src/closures.php", "colOnly();\n    });\n}"},
+			[]string{"root src/closures.php:32:21 colOnly"}},
+		// B7: ambiguous declarations
+		{"B7 function with differing return types gives unknown receiver (A)", place{"src/dup_b.php", "aOnly();\n    dupDiff()->bOnly"}, nil},
+		{"B7 function with differing return types gives unknown receiver (B)", place{"src/dup_b.php", "bOnly();\n    dupSame"}, nil},
+		{"B7 function with identical return types resolves", place{"src/dup_b.php", "aOnly();\n    dupUntyped"},
+			[]string{"root src/dup_a.php:6:21 aOnly"}},
+		{"B7 function typed in one file and untyped in another gives unknown", place{"src/dup_b.php", "aOnly();\n    $dh->aOnly"}, nil},
+		{"B7 class with differing hierarchy gives unknown receiver (A)", place{"src/dup_b.php", "aOnly();\n    $dh->bOnly"}, nil},
+		{"B7 class with differing hierarchy gives unknown receiver (B)", place{"src/dup_b.php", "bOnly();\n    $sh->aOnly"}, nil},
+		{"B7 class with identical hierarchy resolves", place{"src/dup_b.php", "aOnly();\n}"},
+			[]string{"root src/dup_a.php:6:21 aOnly"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,6 +376,49 @@ func TestMemberReferences(t *testing.T) {
 			uses: []string{"root src/flow.php:107:15 fn2"}}},
 		{"variadic callable references fn3", place{"src/global.php", "fn3(): void"}, shownRefs{
 			uses: []string{"root src/flow.php:107:22 fn3"}}},
+		// B2: private parent method not overridden by child private method and only used inside declaring class
+		{"B2 private parent method references exclude child access and private redeclaration",
+			place{"src/visibility.php", "hidden(): void\n    {\n    }\n\n    public function probe"}, shownRefs{
+				uses: []string{"root src/visibility.php:65:13 hidden"}}},
+		// B3: References on b3Func and B3Target::run only include allowed callback forms
+		{"B3 function callback uses exclude callable|string and array|string|callable",
+			place{"src/types.php", "b3Func(): void"}, shownRefs{
+				uses: []string{
+					"root src/types.php:41:22 b3Func",
+					"root src/types.php:45:20 b3Func",
+					"root src/types.php:47:20 b3Func",
+				}}},
+		{"B3 method callback uses exclude callable|array, route union and callable-string",
+			place{"src/types.php", "run(): void"}, shownRefs{
+				uses: []string{
+					"root src/types.php:40:40 run",
+					"root src/types.php:48:38 run",
+				}}},
+		// B1: closure $this uses land on @param-closure-this target and exclude static/saved/unresolved closures
+		{"B1 @param-closure-this static routes shared() to MacroCollection not ClosureHost",
+			place{"src/closures.php", "shared(): void\n    {\n    }\n}\n\nclass ClosureHost"}, shownRefs{
+				uses: []string{"root src/closures.php:60:20 shared"}}},
+		{"B1 ClosureHost::shared has no false uses from MacroCollection::macro",
+			place{"src/closures.php", "shared(): void\n    {\n    }\n\n    public function run"}, shownRefs{}},
+		{"B1 ClosureHost::hostOnly includes only resolved unbound closures",
+			place{"src/closures.php", "hostOnly(): void"}, shownRefs{
+				uses: []string{
+					"root src/closures.php:63:20 hostOnly",
+					"root src/closures.php:65:40 hostOnly",
+				}}},
+		// QA 1: interface method implemented by inherited concrete method of parent class
+		{"QA1 interface method implemented via inherited base method",
+			place{"src/visibility.php", "isDeleted(): bool;"}, shownRefs{
+				impls: []string{"root src/visibility.php:121:21 isDeleted"}}},
+		// QA 2: interface implementations exclude abstract class method and sub-interface redeclaration
+		{"QA2 interface implementations exclude abstract method and child interface",
+			place{"src/visibility.php", "release(): void;\n}\n\ninterface SubLockContract"}, shownRefs{
+				impls: []string{"root src/visibility.php:155:21 release"}}},
+		// QA 3: abstract class method references include $this->release() use and concrete override
+		{"QA3 abstract class method includes own $this call and concrete implementation",
+			place{"src/visibility.php", "release(): void;\n\n    public function block"}, shownRefs{
+				uses:  []string{"root src/visibility.php:149:16 release"},
+				impls: []string{"root src/visibility.php:155:21 release"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

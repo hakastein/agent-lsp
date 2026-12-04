@@ -9,13 +9,22 @@ import (
 	"github.com/VKCOM/php-parser/pkg/position"
 )
 
+// Callable form flags for Param.Callable and Candidate.Form.
+const (
+	CallableNone   = 0
+	CallableString = 1
+	CallableArray  = 2
+	CallableBoth   = CallableString | CallableArray
+)
+
 // Param is a parameter of a function or method with flags that matter at query time.
 type Param struct {
-	Pos      int
-	Name     string
-	Callable bool
-	ByRef    bool
-	Variadic bool
+	Pos         int
+	Name        string
+	Callable    int // bitmask of CallableString / CallableArray
+	ByRef       bool
+	Variadic    bool
+	ClosureThis string // "|"-joined class keys, Static or Self from @param-closure-this
 }
 
 // Callee is the function or method a call invokes: either Func (with optional Fallback for an unqualified call in a
@@ -65,11 +74,12 @@ const (
 )
 
 // Candidate is a call argument that becomes a use of a function, a class or a method when the callee resolves to a
-// declaration whose matching parameter is callable.
+// declaration whose matching parameter accepts a callable of its Form.
 type Candidate struct {
 	Callee     Callee
 	ArgPos     int      // 0-based for positional arguments, -1 for named arguments
 	ArgName    string   // non-empty for named arguments
+	Form       int      // CallableString or CallableArray
 	Kind       string   // CandFunc, CandClassMethod or CandRecvMethod
 	Target     string   // CandFunc: function key; CandClassMethod: class key; CandRecvMethod: ""
 	Name       string   // bare function name (CandFunc) or method name (CandClassMethod, CandRecvMethod)
@@ -89,10 +99,12 @@ type rawCandidate struct {
 	callee     rawCallee
 	argPos     int
 	argName    string
+	form       int
 	kind       string
 	target     string
 	name       string
 	r          recv
+	caller     string
 	at         Range
 	classRange Range
 }
@@ -102,7 +114,7 @@ var (
 	qualifiedIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
 
-func declParams(params []ast.Vertex, doc string) []Param {
+func (c *collector) declParams(params []ast.Vertex, doc string, at int) []Param {
 	var out []Param
 	for i, p := range params {
 		param, ok := p.(*ast.Parameter)
@@ -110,60 +122,165 @@ func declParams(params []ast.Vertex, doc string) []Param {
 			continue
 		}
 		name := variable(param.Var)
-		callable := nativeIsCallable(param.Type) || (name != "" && docIsCallable(docType(doc, "param", name)))
+		var paramDoc string
+		if name != "" {
+			paramDoc = docType(doc, "param", name)
+		}
+		callable := paramCallableMask(param.Type, paramDoc)
+		closureThis := strings.Join(compactStrings(c.docTypes(docClosureThis(doc, name), at)), "|")
 		byRef := param.AmpersandTkn != nil
-		if callable || byRef {
+		if callable != 0 || byRef || closureThis != "" {
 			out = append(out, Param{
-				Pos:      i,
-				Name:     name,
-				Callable: callable,
-				ByRef:    byRef,
-				Variadic: param.VariadicTkn != nil,
+				Pos:         i,
+				Name:        name,
+				Callable:    callable,
+				ByRef:       byRef,
+				Variadic:    param.VariadicTkn != nil,
+				ClosureThis: closureThis,
 			})
 		}
 	}
 	return out
 }
 
-func nativeIsCallable(v ast.Vertex) bool {
-	switch n := v.(type) {
-	case *ast.Nullable:
-		return nativeIsCallable(n.Expr)
-	case *ast.Union:
-		for _, t := range n.Types {
-			if nativeIsCallable(t) {
-				return true
+func docClosureThis(doc, name string) string {
+	if doc == "" || name == "" {
+		return ""
+	}
+	for _, tag := range []string{"phpstan-param-closure-this", "psalm-param-closure-this", "param-closure-this"} {
+		found := ""
+		forEachDocTag(doc, tag, func(typ, v string) bool {
+			if v == name {
+				found = typ
+				return false
 			}
-		}
-	case *ast.Intersection:
-		for _, t := range n.Types {
-			if nativeIsCallable(t) {
-				return true
-			}
-		}
-	case *ast.Identifier:
-		return strings.EqualFold(string(n.Value), "callable")
-	case *ast.Name:
-		if len(n.Parts) == 1 {
-			if part, ok := n.Parts[0].(*ast.NamePart); ok {
-				return strings.EqualFold(string(part.Value), "callable")
-			}
+			return true
+		})
+		if found != "" {
+			return found
 		}
 	}
-	return false
+	return ""
 }
 
-func docIsCallable(text string) bool {
-	if text == "" {
-		return false
-	}
-	for _, t := range splitDocUnion(text) {
-		lower := strings.ToLower(strings.TrimPrefix(t, "?"))
-		if lower == "callable" || lower == "callable-string" || strings.HasPrefix(lower, "callable(") {
-			return true
+// paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
+// as callable: a candidate form is accepted only when the type does not accept string (or array) outside callable.
+func paramCallableMask(native ast.Vertex, doc string) int {
+	hasCall, plainStr, plainArr, untyped := nativeCallableInfo(native)
+	nativeMask := CallableNone
+	if hasCall {
+		if !plainStr {
+			nativeMask |= CallableString
+		}
+		if !plainArr {
+			nativeMask |= CallableArray
 		}
 	}
-	return false
+	nativeAllowed := CallableNone
+	if untyped || hasCall || plainStr {
+		nativeAllowed |= CallableString
+	}
+	if untyped || hasCall || plainArr {
+		nativeAllowed |= CallableArray
+	}
+	docCall, docCallStr, docPlainStr, docPlainArr := docCallableInfo(doc)
+	if docCall || docCallStr {
+		docMask := CallableNone
+		if !docPlainStr {
+			docMask |= CallableString
+		}
+		if docCall && !docPlainArr {
+			docMask |= CallableArray
+		}
+		return docMask & nativeAllowed
+	}
+	return nativeMask
+}
+
+func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped bool) {
+	if v == nil {
+		return false, false, false, true
+	}
+	var walk func(ast.Vertex)
+	walk = func(node ast.Vertex) {
+		switch n := node.(type) {
+		case *ast.Nullable:
+			walk(n.Expr)
+		case *ast.Union:
+			for _, t := range n.Types {
+				walk(t)
+			}
+		case *ast.Intersection:
+			for _, t := range n.Types {
+				walk(t)
+			}
+		case *ast.Identifier:
+			switch strings.ToLower(string(n.Value)) {
+			case "callable":
+				hasCallable = true
+			case "string":
+				plainStr = true
+			case "array", "iterable":
+				plainArr = true
+			case "mixed":
+				plainStr, plainArr = true, true
+			}
+		case *ast.Name:
+			if len(n.Parts) == 1 {
+				if part, ok := n.Parts[0].(*ast.NamePart); ok {
+					switch strings.ToLower(string(part.Value)) {
+					case "callable":
+						hasCallable = true
+					case "string":
+						plainStr = true
+					case "array", "iterable":
+						plainArr = true
+					case "mixed":
+						plainStr, plainArr = true, true
+					}
+				}
+			}
+		}
+	}
+	walk(v)
+	return hasCallable, plainStr, plainArr, false
+}
+
+func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainArr bool) {
+	if text == "" {
+		return false, false, false, false
+	}
+	for _, t := range splitDocUnion(text) {
+		t = strings.TrimPrefix(t, "?")
+		if strings.HasSuffix(t, "[]") {
+			plainArr = true
+			continue
+		}
+		lower := strings.ToLower(t)
+		if lower == "callable" || strings.HasPrefix(lower, "callable(") {
+			hasCallable = true
+			continue
+		}
+		if lower == "callable-string" {
+			hasCallableStr = true
+			continue
+		}
+		base := lower
+		if i := strings.IndexAny(base, "<{"); i >= 0 {
+			base = base[:i]
+		}
+		switch {
+		case base == "mixed":
+			plainStr, plainArr = true, true
+		case base == "string" || base == "scalar" ||
+			(strings.HasSuffix(base, "-string") && base != "callable-string") ||
+			strings.HasPrefix(base, "'") || strings.HasPrefix(base, `"`):
+			plainStr = true
+		case base == "array" || base == "list" || base == "non-empty-array" || base == "non-empty-list" || base == "iterable":
+			plainArr = true
+		}
+	}
+	return hasCallable, hasCallableStr, plainStr, plainArr
 }
 
 // memberExists records a member access for method_exists(X, 'm') or property_exists(X, 'p').
@@ -182,10 +299,11 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		return
 	}
 	c.sites = append(c.sites, site{
-		kind: kind,
-		name: raw,
-		r:    c.classOrRecv(arg0.Expr),
-		at:   Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		kind:   kind,
+		name:   raw,
+		r:      c.classOrRecv(arg0.Expr),
+		caller: c.classKeyAt(from),
+		at:     Range{Start: c.lines.at(from), End: c.lines.at(end)},
 	})
 }
 
@@ -248,6 +366,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		if !ok {
 			return
 		}
+		caller := c.classKeyAt(from)
 		if classRaw, methodRaw, hasSep := strings.Cut(raw, "::"); hasSep {
 			if !identifier.MatchString(methodRaw) {
 				return
@@ -260,16 +379,16 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			if cls != "" {
 				classRange := Range{Start: c.lines.at(from), End: c.lines.at(from + len(classRaw))}
 				c.cands = append(c.cands, rawCandidate{
-					callee: callee, argPos: argPos, argName: argName,
+					callee: callee, argPos: argPos, argName: argName, form: CallableString,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}}, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, at: methodRange, classRange: classRange,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
-				callee: callee, argPos: argPos, argName: argName,
+				callee: callee, argPos: argPos, argName: argName, form: CallableString,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}}, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, at: methodRange,
 			})
 			return
 		}
@@ -278,9 +397,9 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			return
 		}
 		c.cands = append(c.cands, rawCandidate{
-			callee: callee, argPos: argPos, argName: argName,
+			callee: callee, argPos: argPos, argName: argName, form: CallableString,
 			kind: CandFunc, target: functionKey(clean), name: clean[strings.LastIndex(clean, `\`)+1:],
-			at: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+			caller: caller, at: Range{Start: c.lines.at(from), End: c.lines.at(end)},
 		})
 	case *ast.ExprArray:
 		if len(n.Items) != 2 {
@@ -295,6 +414,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		if !ok || !identifier.MatchString(methodRaw) {
 			return
 		}
+		caller := c.classKeyAt(mFrom)
 		methodRange := Range{Start: c.lines.at(mFrom), End: c.lines.at(mEnd)}
 		first := unbracket(it0.Val)
 		if s, ok := first.(*ast.ScalarString); ok {
@@ -309,16 +429,16 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			if cls != "" {
 				classRange := Range{Start: c.lines.at(cFrom), End: c.lines.at(cEnd)}
 				c.cands = append(c.cands, rawCandidate{
-					callee: callee, argPos: argPos, argName: argName,
+					callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}}, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, at: methodRange, classRange: classRange,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
-				callee: callee, argPos: argPos, argName: argName,
+				callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}}, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, at: methodRange,
 			})
 			return
 		}
@@ -327,9 +447,9 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			return
 		}
 		c.cands = append(c.cands, rawCandidate{
-			callee: callee, argPos: argPos, argName: argName,
+			callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 			kind: CandRecvMethod, name: methodRaw,
-			r: r, at: methodRange,
+			r: r, caller: caller, at: methodRange,
 		})
 	}
 }

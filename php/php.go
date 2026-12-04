@@ -127,8 +127,9 @@ CREATE INDEX IF NOT EXISTS php1_links_key ON php1_links (key);
 CREATE INDEX IF NOT EXISTS php1_links_fallback ON php1_links (fallback) WHERE fallback != '';
 CREATE TABLE IF NOT EXISTS php1_relations (
 	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL,
 	key TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_relations_facts ON php1_relations (facts);
+CREATE INDEX IF NOT EXISTS php1_relations_facts ON php1_relations (facts, sl, sc);
 CREATE INDEX IF NOT EXISTS php1_relations_key ON php1_relations (key);
 CREATE INDEX IF NOT EXISTS php1_relations_target ON php1_relations (target);
 CREATE TABLE IF NOT EXISTS php1_members (
@@ -140,12 +141,12 @@ CREATE INDEX IF NOT EXISTS php1_members_lname ON php1_members (lname);
 CREATE TABLE IF NOT EXISTS php1_params (
 	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
 	key TEXT NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL,
-	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL);
+	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL, closure_this TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS php1_params_facts ON php1_params (facts);
 CREATE INDEX IF NOT EXISTS php1_params_key ON php1_params (key);
 CREATE TABLE IF NOT EXISTS php1_candidates (
 	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
-	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL,
+	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL, form INTEGER NOT NULL,
 	kind TEXT NOT NULL, target TEXT NOT NULL, lname TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT NOT NULL,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
 	csl INTEGER NOT NULL, csc INTEGER NOT NULL, cel INTEGER NOT NULL, cec INTEGER NOT NULL);
@@ -482,13 +483,13 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		return err
 	}
 	defer decl.Close()
-	rel, err := tx.Prepare(`INSERT INTO php1_relations (facts, key, kind, target) VALUES (?, ?, ?, ?)`)
+	rel, err := tx.Prepare(`INSERT INTO php1_relations (facts, sl, sc, key, kind, target) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer rel.Close()
-	param, err := tx.Prepare(`INSERT INTO php1_params (facts, key, pos, name, callable, byref, variadic)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	param, err := tx.Prepare(`INSERT INTO php1_params (facts, key, pos, name, callable, byref, variadic, closure_this)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -501,12 +502,12 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 			return err
 		}
 		for _, t := range d.Relations {
-			if _, err := rel.Exec(id, d.Key, t.Kind, t.Target); err != nil {
+			if _, err := rel.Exec(id, n.Start.Line, n.Start.Column, d.Key, t.Kind, t.Target); err != nil {
 				return err
 			}
 		}
 		for _, p := range d.Params {
-			if _, err := param.Exec(id, d.Key, p.Pos, p.Name, p.Callable, p.ByRef, p.Variadic); err != nil {
+			if _, err := param.Exec(id, d.Key, p.Pos, p.Name, p.Callable, p.ByRef, p.Variadic, p.ClosureThis); err != nil {
 				return err
 			}
 		}
@@ -523,14 +524,14 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 			return err
 		}
 	}
-	cand, err := tx.Prepare(`INSERT INTO php1_candidates (facts, callee, arg_pos, arg_name, kind, target, lname, name,
-		receiver, sl, sc, el, ec, csl, csc, cel, cec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	cand, err := tx.Prepare(`INSERT INTO php1_candidates (facts, callee, arg_pos, arg_name, form, kind, target, lname, name,
+		receiver, sl, sc, el, ec, csl, csc, cel, cec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer cand.Close()
 	for _, c := range f.Candidates {
-		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Kind, c.Target, strings.ToLower(c.Name),
+		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Form, c.Kind, c.Target, strings.ToLower(c.Name),
 			c.Name, c.Receiver.String(), c.Range.Start.Line, c.Range.Start.Column, c.Range.End.Line, c.Range.End.Column,
 			c.ClassRange.Start.Line, c.ClassRange.Start.Column, c.ClassRange.End.Line, c.ClassRange.End.Column); err != nil {
 			return err

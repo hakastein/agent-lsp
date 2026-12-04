@@ -12,13 +12,15 @@ import (
 	agentlsp "github.com/hakastein/agent-lsp"
 )
 
-// Relation ties a declaration to a class-like or records trait adaptation / abstractness: a class-like to the traits
-// it uses, the classes or interfaces it extends, the interfaces it implements, and its trait insteadof/as rules; a
-// function or method to the classes it returns (and RelAbstract when abstract); a property or class constant to the
-// classes of its type. Target is the key of the class-like, Static (the class of the receiver), Self (the class-like
-// that uses the trait), a member key (RelTraitExclude), or a TraitAlias value (RelTraitAlias).
+// Relation ties a declaration to a class-like or records trait adaptation / modifiers: a class-like to the traits it
+// uses, the classes or interfaces it extends, the interfaces it implements, and its trait insteadof/as rules; a
+// function or method to the classes it returns (RelType for native or unconstrained PHPDoc, RelDocType for PHPDoc
+// narrowing a native type, RelAbstract when abstract or bodyless, RelPrivate when private); a property or class
+// constant to the classes of its type (and RelPrivate when private). Target is the key of the class-like, Static (the
+// class of the receiver), Self (the class-like that uses the trait), a member key (RelTraitExclude), or a TraitAlias
+// value (RelTraitAlias).
 type Relation struct {
-	Kind   string // RelTrait, RelExtends, RelImplements, RelType, RelAbstract, RelTraitExclude or RelTraitAlias
+	Kind   string // RelTrait, RelExtends, RelImplements, RelType, RelDocType, RelAbstract, RelPrivate, RelTraitExclude or RelTraitAlias
 	Target string
 }
 
@@ -28,7 +30,9 @@ const (
 	RelExtends      = "e"
 	RelImplements   = "i"
 	RelType         = "r"
+	RelDocType      = "d"
 	RelAbstract     = "b"
+	RelPrivate      = "v"
 	RelTraitExclude = "x"
 	RelTraitAlias   = "a"
 )
@@ -90,7 +94,7 @@ func (g Guard) String() string {
 }
 
 func parseGuard(s string) (Guard, bool) {
-	closeIdx := strings.LastIndexByte(s, ']')
+	closeIdx := strings.LastIndexAny(s, "]}>")
 	sep := strings.LastIndexAny(s, "#@")
 	if sep <= closeIdx || sep <= 0 || sep+1 >= len(s) {
 		return Guard{}, false
@@ -109,19 +113,25 @@ func parseGuard(s string) (Guard, bool) {
 	return Guard{Callee: callee, ArgPos: pos}, true
 }
 
-// Receiver is what a file knows of the value a member is accessed on: either the keys of class-likes (Classes) or a
-// function whose return type gives them (Func, with optional Fallback for an unqualified call in a namespace),
-// followed by member steps along a chain and any pass-by-reference guards on variables along the way.
+// Receiver is what a file knows of the value a member is accessed on: the keys of class-likes (Classes, with optional
+// DocClasses from PHPDoc checked against Classes at query time), a function whose return type gives them (Func, with
+// optional Fallback for an unqualified call in a namespace), or a closure `$this` call chain (This, with optional
+// enclosing-class fallback in Classes), followed by member steps along a chain, visibility/LSB context (Caller and
+// Parent for `parent::`), and any pass-by-reference guards on variables along the way.
 type Receiver struct {
-	Classes  []string
-	Func     string
-	Fallback string
-	Steps    []Step
-	Guards   []Guard
+	Classes    []string
+	DocClasses []string
+	Func       string
+	Fallback   string
+	This       []Guard
+	Caller     string
+	Parent     bool
+	Steps      []Step
+	Guards     []Guard
 }
 
-// Empty reports whether r names no base class or function.
-func (r Receiver) Empty() bool { return len(r.Classes) == 0 && r.Func == "" }
+// Empty reports whether r names no base class, function or closure `$this`.
+func (r Receiver) Empty() bool { return len(r.Classes) == 0 && r.Func == "" && len(r.This) == 0 }
 
 // String encodes r for storage in the index; ParseReceiver decodes it.
 func (r Receiver) String() string {
@@ -129,20 +139,52 @@ func (r Receiver) String() string {
 		return ""
 	}
 	var b strings.Builder
-	if r.Func != "" {
+	switch {
+	case r.Func != "":
 		b.WriteString(r.Func)
 		if r.Fallback != "" {
 			b.WriteByte('|')
 			b.WriteString(r.Fallback)
 		}
-	} else {
+	case len(r.This) > 0:
+		b.WriteByte('{')
+		for i, g := range r.This {
+			if i > 0 {
+				b.WriteByte(';')
+			}
+			b.WriteString(g.String())
+		}
+		b.WriteByte('}')
+		if len(r.Classes) > 0 {
+			b.WriteByte('|')
+			b.WriteString(strings.Join(r.Classes, "|"))
+		}
+	default:
 		b.WriteString(strings.Join(r.Classes, "|"))
+		if len(r.DocClasses) > 0 {
+			b.WriteByte('?')
+			b.WriteString(strings.Join(r.DocClasses, "|"))
+		}
 	}
 	for _, s := range r.Steps {
 		b.WriteByte(' ')
 		b.WriteString(s.Kind)
 		b.WriteByte(':')
 		b.WriteString(s.Name)
+	}
+	if r.Caller != "" || r.Parent {
+		b.WriteByte('<')
+		if r.Parent {
+			b.WriteByte('^')
+		}
+		if r.Caller != "" {
+			if len(r.Classes) == 1 && r.Classes[0] == r.Caller && len(r.This) == 0 && r.Func == "" {
+				b.WriteByte('=')
+			} else {
+				b.WriteString(r.Caller)
+			}
+		}
+		b.WriteByte('>')
 	}
 	if len(r.Guards) > 0 {
 		b.WriteByte('[')
@@ -162,24 +204,56 @@ func ParseReceiver(s string) Receiver {
 	if s == "" {
 		return Receiver{}
 	}
-	head, guardBody := s, ""
-	if open := strings.IndexByte(s, '['); open >= 0 && strings.HasSuffix(s, "]") {
-		head, guardBody = s[:open], s[open+1:len(s)-1]
-	}
-	parts := strings.Split(head, " ")
-	base := strings.Split(parts[0], "|")
 	var r Receiver
-	if strings.HasPrefix(base[0], "f:") {
-		r.Func = base[0]
-		if len(base) > 1 {
-			r.Fallback = base[1]
+	guardBody := ""
+	if strings.HasSuffix(s, "]") {
+		if open := matchBracketBack(s, '[', ']'); open >= 0 {
+			s, guardBody = s[:open], s[open+1:len(s)-1]
 		}
-	} else {
-		r.Classes = base
 	}
-	for _, st := range parts[1:] {
-		if kind, name, ok := strings.Cut(st, ":"); ok {
-			r.Steps = append(r.Steps, Step{Kind: kind, Name: name})
+	if strings.HasSuffix(s, ">") {
+		if open := matchBracketBack(s, '<', '>'); open >= 0 {
+			meta := s[open+1 : len(s)-1]
+			s = s[:open]
+			if strings.HasPrefix(meta, "^") {
+				r.Parent = true
+				meta = meta[1:]
+			}
+			r.Caller = meta
+		}
+	}
+	baseStr, stepsStr := splitBaseSteps(s)
+	switch {
+	case strings.HasPrefix(baseStr, "{"):
+		if close := matchBracketFwd(baseStr, '{', '}'); close > 0 {
+			for _, part := range splitGuards(baseStr[1:close]) {
+				if g, ok := parseGuard(part); ok {
+					r.This = append(r.This, g)
+				}
+			}
+			if rest := baseStr[close+1:]; strings.HasPrefix(rest, "|") && len(rest) > 1 {
+				r.Classes = strings.Split(rest[1:], "|")
+			}
+		}
+	case strings.HasPrefix(baseStr, "f:"):
+		r.Func, r.Fallback, _ = strings.Cut(baseStr, "|")
+	default:
+		clsStr, docStr, hasDoc := strings.Cut(baseStr, "?")
+		if clsStr != "" {
+			r.Classes = strings.Split(clsStr, "|")
+		}
+		if hasDoc && docStr != "" {
+			r.DocClasses = strings.Split(docStr, "|")
+		}
+	}
+	if r.Caller == "=" && len(r.Classes) > 0 {
+		r.Caller = r.Classes[0]
+	}
+	if stepsStr != "" {
+		for _, st := range strings.Split(stepsStr, " ") {
+			if kind, name, ok := strings.Cut(st, ":"); ok {
+				r.Steps = append(r.Steps, Step{Kind: kind, Name: name})
+			}
 		}
 	}
 	if guardBody != "" {
@@ -192,14 +266,65 @@ func ParseReceiver(s string) Receiver {
 	return r
 }
 
+func matchBracketBack(s string, open, close byte) int {
+	depth := 0
+	for i := len(s) - 1; i >= 0; i-- {
+		switch s[i] {
+		case ']', '}', '>':
+			depth++
+		case '[', '{', '<':
+			depth--
+			if depth == 0 && s[i] == open {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func matchBracketFwd(s string, open, close byte) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[', '{', '<':
+			depth++
+		case ']', '}', '>':
+			depth--
+			if depth == 0 && s[i] == close {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func splitBaseSteps(s string) (base, steps string) {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[', '{', '<':
+			depth++
+		case ']', '}', '>':
+			if depth > 0 {
+				depth--
+			}
+		case ' ':
+			if depth == 0 {
+				return s[:i], s[i+1:]
+			}
+		}
+	}
+	return s, ""
+}
+
 func splitGuards(s string) []string {
 	var out []string
 	depth, start := 0, 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '[':
+		case '[', '{', '<':
 			depth++
-		case ']':
+		case ']', '}', '>':
 			if depth > 0 {
 				depth--
 			}
@@ -260,15 +385,18 @@ func IsMemberKey(key string) bool {
 	return false
 }
 
-// recv is the receiver of a member access before the variables of the scopes are known: class-likes, a function
-// call result, or the variable v at byte offset at, followed by steps.
+// recv is the receiver of a member access before the variables of the scopes are known: class-likes (with optional
+// PHPDoc narrowing), a function call result, or a variable (or "$this") at byte offset at, followed by steps.
 type recv struct {
-	classes  []string
-	fn       string
-	fallback string
-	v        string
-	at       int
-	steps    []Step
+	classes    []string
+	docClasses []string
+	fn         string
+	fallback   string
+	v          string
+	at         int
+	caller     string
+	parent     bool
+	steps      []Step
 }
 
 func (r recv) known() bool { return len(r.classes) > 0 || r.fn != "" || r.v != "" }
@@ -289,6 +417,7 @@ func (r recv) step(kind, name string) recv {
 type site struct {
 	kind, name string
 	r          recv
+	caller     string
 	at         Range
 }
 
@@ -319,7 +448,7 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv) {
 	if p == nil {
 		return
 	}
-	c.sites = append(c.sites, site{kind: kind, name: name, r: r, at: c.lines.span(p)})
+	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), at: c.lines.span(p)})
 }
 
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
@@ -386,7 +515,7 @@ func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
 	}
 	at := c.lines.span(p)
 	at.Start = c.lines.at(p.StartPos + 1)
-	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), at: at})
+	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), caller: c.classKeyAt(p.StartPos), at: at})
 }
 
 func (c *collector) ExprClassConstFetch(n *ast.ExprClassConstFetch) {
@@ -404,7 +533,11 @@ func classList(key string) []string {
 func (c *collector) recv(e ast.Vertex) recv {
 	switch n := unbracket(e).(type) {
 	case *ast.ExprNew:
-		return recv{classes: classList(c.classKeyOf(n.Class, n.Position))}
+		caller := ""
+		if n.Position != nil {
+			caller = c.classKeyAt(n.Position.StartPos)
+		}
+		return recv{classes: classList(c.classKeyOf(n.Class, n.Position)), caller: caller}
 	case *ast.ExprClone:
 		return c.recv(n.Expr)
 	case *ast.ExprVariable:
@@ -412,14 +545,18 @@ func (c *collector) recv(e ast.Vertex) recv {
 			return recv{}
 		}
 		if id, ok := n.Name.(*ast.Identifier); ok && string(id.Value) == "$this" {
-			return recv{classes: classList(c.classKeyAt(n.Position.StartPos))}
+			return recv{v: "$this", at: n.Position.StartPos, caller: c.classKeyAt(n.Position.StartPos)}
 		}
 		if v := variable(n); v != "" && !superglobals[v] {
-			return recv{v: v, at: n.Position.StartPos}
+			return recv{v: v, at: n.Position.StartPos, caller: c.classKeyAt(n.Position.StartPos)}
 		}
 	case *ast.ExprFunctionCall:
 		if key, fallback := c.resolveName(n.Function, functionRef); key != "" {
-			return recv{fn: key, fallback: fallback}
+			caller := ""
+			if n.Position != nil {
+				caller = c.classKeyAt(n.Position.StartPos)
+			}
+			return recv{fn: key, fallback: fallback, caller: caller}
 		}
 	case *ast.ExprMethodCall:
 		return c.recv(n.Var).step(MemberMethod, identName(n.Method))
@@ -446,9 +583,22 @@ func (c *collector) recv(e ast.Vertex) recv {
 func (c *collector) staticRecv(class ast.Vertex, p *position.Position) recv {
 	switch class.(type) {
 	case *ast.Name, *ast.NameFullyQualified, *ast.NameRelative, *ast.Identifier:
-		return recv{classes: classList(c.classKeyOf(class, p))}
+		caller := ""
+		if p != nil {
+			caller = c.classKeyAt(p.StartPos)
+		}
+		return recv{classes: classList(c.classKeyOf(class, p)), caller: caller, parent: isParentName(class)}
 	}
 	return c.recv(class)
+}
+
+func isParentName(v ast.Vertex) bool {
+	nm, ok := v.(*ast.Name)
+	if !ok || len(nm.Parts) != 1 {
+		return false
+	}
+	part, ok := nm.Parts[0].(*ast.NamePart)
+	return ok && strings.EqualFold(string(part.Value), "parent")
 }
 
 // classOrRecv is the receiver of a class name string, `Foo::class`, or an object expression.
@@ -531,26 +681,89 @@ func (c *collector) inTrait(at int) bool {
 	return k != nil && k.kind == agentlsp.KindTrait
 }
 
-// types is the type a declaration states for a value at the byte offset at: the class-likes of its PHPDoc type doc
-// when that names any, otherwise those of its native type.
+// types is the type a declaration states for a value at the byte offset at. When native is absent, `mixed` or
+// `object`, PHPDoc class-likes go directly into RelType. When native names class-likes and PHPDoc also names
+// different ones, native goes into RelType and PHPDoc into RelDocType so hierarchy compatibility is checked at query
+// time. When native is a concrete non-class type (e.g. `int`, `string`), PHPDoc class-likes are incompatible.
 func (c *collector) types(native ast.Vertex, doc string, at int) []Relation {
-	keys := c.docTypes(doc, at)
-	if len(keys) == 0 {
-		keys = c.nativeTypes(native, at)
+	docKeys := compactStrings(c.docTypes(doc, at))
+	if nativeAllowsAnyClass(native) {
+		keys := docKeys
+		if len(keys) == 0 {
+			keys = compactStrings(c.nativeTypes(native, at))
+		}
+		return typeRels(RelType, keys)
 	}
-	var out []Relation
-	for _, k := range keys {
-		out = append(out, Relation{Kind: RelType, Target: k})
+	nativeKeys := compactStrings(c.nativeTypes(native, at))
+	if len(nativeKeys) == 0 {
+		return nil
+	}
+	out := typeRels(RelType, nativeKeys)
+	if len(docKeys) > 0 && !slices.Equal(docKeys, nativeKeys) {
+		out = append(out, typeRels(RelDocType, docKeys)...)
 	}
 	return out
 }
 
-// classesOf is the class-like keys of types, mapping Static and Self to selfClass when inside a class-like.
+func nativeAllowsAnyClass(v ast.Vertex) bool {
+	if v == nil {
+		return true
+	}
+	switch n := v.(type) {
+	case *ast.Nullable:
+		return nativeAllowsAnyClass(n.Expr)
+	case *ast.Union:
+		for _, t := range n.Types {
+			if nativeAllowsAnyClass(t) {
+				return true
+			}
+		}
+	case *ast.Identifier:
+		s := strings.ToLower(string(n.Value))
+		return s == "mixed" || s == "object"
+	case *ast.Name:
+		if len(n.Parts) == 1 {
+			if part, ok := n.Parts[0].(*ast.NamePart); ok {
+				s := strings.ToLower(string(part.Value))
+				return s == "mixed" || s == "object"
+			}
+		}
+	}
+	return false
+}
+
+func compactStrings(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func typeRels(kind string, keys []string) []Relation {
+	var out []Relation
+	for _, k := range keys {
+		out = append(out, Relation{Kind: kind, Target: k})
+	}
+	return out
+}
+
+// classesOf is the class-like keys of types of the given relation kind, mapping Static and Self to selfClass when
+// selfClass is non-empty.
 func classesOf(types []Relation, selfClass string) []string {
+	return classesOfKind(types, RelType, selfClass)
+}
+
+func classesOfKind(types []Relation, kind, selfClass string) []string {
 	var keys []string
 	for _, t := range types {
+		if t.Kind != kind {
+			continue
+		}
 		target := t.Target
-		if target == Static || target == Self {
+		if selfClass != "" && (target == Static || target == Self) {
 			target = selfClass
 		}
 		if target != "" && !slices.Contains(keys, target) {
@@ -841,6 +1054,9 @@ func (c *collector) StmtPropertyList(n *ast.StmtPropertyList) {
 		return
 	}
 	types := c.types(n.Type, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
+	if hasModifier(n.Modifiers, "private") {
+		types = append(types, Relation{Kind: RelPrivate})
+	}
 	for _, prop := range n.Props {
 		if prop, ok := prop.(*ast.StmtProperty); ok {
 			c.property(prop.Var, n, types)
@@ -887,10 +1103,21 @@ func (c *collector) Parameter(n *ast.Parameter) {
 	}
 	types := c.types(n.Type, docType(c.paramDoc[n], "param", name), p.StartPos)
 	if len(n.Modifiers) > 0 {
-		c.property(n.Var, n, types)
+		propTypes := types
+		if hasModifier(n.Modifiers, "private") {
+			propTypes = append(slices.Clone(types), Relation{Kind: RelPrivate})
+		}
+		c.property(n.Var, n, propTypes)
 	}
-	if cs := classesOf(types, c.classKeyAt(p.StartPos)); len(cs) > 0 {
-		c.event(n, event{kind: write, name: name, r: recv{classes: cs}})
+	if n.AmpersandTkn != nil {
+		c.refTarget(n.Var)
+		return
+	}
+	selfClass := c.classKeyAt(p.StartPos)
+	nativeCS := classesOfKind(types, RelType, selfClass)
+	docCS := classesOfKind(types, RelDocType, "")
+	if len(nativeCS) > 0 {
+		c.event(n, event{kind: write, name: name, r: recv{classes: nativeCS, docClasses: docCS, caller: selfClass}})
 	} else {
 		c.spoilTarget(n.Var)
 	}

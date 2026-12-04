@@ -141,17 +141,21 @@ func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
 	if p := n.GetPosition(); p != nil {
 		docRels = c.types(nil, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
 	}
+	priv := hasModifier(n.Modifiers, "private")
 	for _, k := range n.Consts {
 		if k, ok := k.(*ast.StmtConstant); ok {
 			if d := c.member(agentlsp.KindClassConst, k.Name, n, -1); d != nil {
 				if len(docRels) > 0 {
-					d.Relations = docRels
+					d.Relations = append([]Relation(nil), docRels...)
 				} else if k.Expr != nil {
 					if r := c.recv(k.Expr); len(r.classes) > 0 && len(r.steps) == 0 {
 						for _, cls := range r.classes {
 							d.Relations = append(d.Relations, Relation{Kind: RelType, Target: cls})
 						}
 					}
+				}
+				if priv {
+					d.Relations = append(d.Relations, Relation{Kind: RelPrivate})
 				}
 			}
 		}

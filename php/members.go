@@ -10,6 +10,15 @@ import (
 	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
+// keyInfo is what the declarations of one key in the root and the stubs say about its hierarchy, modifiers and types.
+type keyInfo struct {
+	decls     [][]facts.Relation // relations grouped by each declaration (facts, sl, sc)
+	rels      []facts.Relation   // hierarchy/relations of the first declaration, nil when ambigHier is true
+	ambigHier bool               // two or more declarations disagree on extends/implements/trait/adaptation
+	abstract  bool               // declared and every declaration has RelAbstract
+	private   bool               // any declaration has RelPrivate
+}
+
 // resolver answers which class-likes a receiver names, which member an access names, and which call arguments are
 // callbacks, by the relations and declarations in the root and the stubs. It remembers what it has read for one
 // question; the first error of the database stops it, and err holds it.
@@ -17,7 +26,7 @@ type resolver struct {
 	ix        *Index
 	err       error
 	declared  map[string]bool
-	relations map[string][]facts.Relation
+	keys      map[string]keyInfo
 	params    map[string][]facts.Param
 	receivers map[string][]string
 	resolving map[string]bool
@@ -27,7 +36,7 @@ func (ix *Index) resolver() *resolver {
 	return &resolver{
 		ix:        ix,
 		declared:  map[string]bool{},
-		relations: map[string][]facts.Relation{},
+		keys:      map[string]keyInfo{},
 		params:    map[string][]facts.Param{},
 		receivers: map[string][]string{},
 		resolving: map[string]bool{},
@@ -47,48 +56,220 @@ func (r *resolver) isDeclared(key string) bool {
 	return ok
 }
 
-// rels is the relations of the declarations with the key in the root and the stubs.
-func (r *resolver) rels(key string) []facts.Relation {
-	if rels, seen := r.relations[key]; seen || r.err != nil {
-		return rels
+// loadKey reads the declarations and relations of key in the root and the stubs, grouped per declaration so differing
+// hierarchies or return/member types across duplicate declarations are detected.
+func (r *resolver) loadKey(key string) keyInfo {
+	if info, seen := r.keys[key]; seen || r.err != nil {
+		return info
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT t.kind, t.target FROM php1_relations t
-		JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
-	var rels []facts.Relation
+	rows, err := r.ix.db.Query(`SELECT DISTINCT d.facts, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
+		FROM php1_decls d
+		JOIN php1_facts x ON x.id = d.facts JOIN php1_files f ON f.hash = x.hash
+		LEFT JOIN php1_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
+		WHERE d.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
+	type declID struct {
+		facts  int64
+		sl, sc int
+	}
+	var order []declID
+	byDecl := map[declID][]facts.Relation{}
 	r.fail(scanRows(rows, err, func() error {
-		var rel facts.Relation
-		if err := rows.Scan(&rel.Kind, &rel.Target); err != nil {
+		var id declID
+		var kind, target string
+		if err := rows.Scan(&id.facts, &id.sl, &id.sc, &kind, &target); err != nil {
 			return err
 		}
-		rels = append(rels, rel)
+		if _, exists := byDecl[id]; !exists {
+			order = append(order, id)
+			byDecl[id] = nil
+		}
+		if kind != "" {
+			byDecl[id] = append(byDecl[id], facts.Relation{Kind: kind, Target: target})
+		}
 		return nil
 	}))
-	r.relations[key] = rels
-	return rels
+	var info keyInfo
+	if len(order) > 0 {
+		info.decls = make([][]facts.Relation, len(order))
+		allAbstract := true
+		var firstHier []string
+		for i, id := range order {
+			rels := byDecl[id]
+			info.decls[i] = rels
+			hasAbs := false
+			for _, rel := range rels {
+				if rel.Kind == facts.RelAbstract {
+					hasAbs = true
+				}
+				if rel.Kind == facts.RelPrivate {
+					info.private = true
+				}
+			}
+			if !hasAbs {
+				allAbstract = false
+			}
+			if len(order) > 1 {
+				h := hierarchySig(rels)
+				if i == 0 {
+					firstHier = h
+				} else if !slices.Equal(firstHier, h) {
+					info.ambigHier = true
+				}
+			}
+		}
+		info.abstract = allAbstract
+		if !info.ambigHier {
+			info.rels = info.decls[0]
+		}
+	}
+	r.declared[key] = len(order) > 0
+	r.keys[key] = info
+	return info
 }
 
-func (r *resolver) isAbstract(key string) bool {
-	for _, rel := range r.rels(key) {
-		if rel.Kind == facts.RelAbstract {
+func hierarchySig(rels []facts.Relation) []string {
+	var out []string
+	for _, rel := range rels {
+		switch rel.Kind {
+		case facts.RelTrait, facts.RelExtends, facts.RelImplements, facts.RelTraitExclude, facts.RelTraitAlias:
+			out = append(out, rel.Kind+":"+rel.Target)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// rels is the relations of key when its hierarchy is unambiguous; nil otherwise.
+func (r *resolver) rels(key string) []facts.Relation {
+	return r.loadKey(key).rels
+}
+
+func (r *resolver) isAbstract(key string) bool { return r.loadKey(key).abstract }
+func (r *resolver) isPrivate(key string) bool  { return r.loadKey(key).private }
+
+// effectiveTypes is the resolved type targets (class keys, facts.Static or facts.Self) of the declaration(s) with key,
+// checking PHPDoc compatibility against the native type for each declaration and verifying that multiple declarations
+// agree. Returns ok=false when two declarations disagree on their effective type.
+func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool) {
+	info := r.loadKey(key)
+	if len(info.decls) == 0 {
+		return nil, true
+	}
+	var first []string
+	for i, rels := range info.decls {
+		var native, doc []string
+		for _, rel := range rels {
+			switch rel.Kind {
+			case facts.RelType:
+				native = append(native, rel.Target)
+			case facts.RelDocType:
+				doc = append(doc, rel.Target)
+			}
+		}
+		eff := native
+		if len(doc) > 0 && r.docCompatible(doc, native, declClass, owner) {
+			eff = doc
+		}
+		slices.Sort(eff)
+		eff = slices.Compact(eff)
+		if i == 0 {
+			first = eff
+		} else if !slices.Equal(first, eff) {
+			return nil, false
+		}
+	}
+	return first, true
+}
+
+// docCompatible reports whether every class in doc is compatible with native under the current hierarchy.
+func (r *resolver) docCompatible(doc, native []string, declClass, owner string) bool {
+	if len(doc) == 0 || len(native) == 0 {
+		return false
+	}
+	for _, d := range doc {
+		ok := false
+		for _, n := range native {
+			if r.typeCompatible(d, n, declClass, owner) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *resolver) typeCompatible(d, n, declClass, owner string) bool {
+	switch d {
+	case facts.Static:
+		if n == facts.Static || n == facts.Self {
 			return true
+		}
+		if declClass != "" && r.isSubtypeOf(declClass, n) {
+			return true
+		}
+		return owner != "" && owner != declClass && r.isSubtypeOf(owner, n)
+	case facts.Self:
+		if n == facts.Self {
+			return true
+		}
+		return owner != "" && n != facts.Static && r.isSubtypeOf(owner, n)
+	default:
+		if n == facts.Static {
+			return false
+		}
+		if n == facts.Self {
+			return owner != "" && r.isSubtypeOf(d, owner)
+		}
+		return r.isSubtypeOf(d, n)
+	}
+}
+
+// isSubtypeOf reports whether class-like sub is sup or extends/implements sup (transitively).
+func (r *resolver) isSubtypeOf(sub, sup string) bool {
+	if sub == sup {
+		return true
+	}
+	queue := []string{sub}
+	seen := map[string]bool{sub: true}
+	for len(queue) > 0 && r.err == nil {
+		cur := queue[0]
+		queue = queue[1:]
+		info := r.loadKey(cur)
+		if info.ambigHier {
+			continue
+		}
+		for _, rel := range info.rels {
+			if rel.Kind != facts.RelExtends && rel.Kind != facts.RelImplements {
+				continue
+			}
+			if rel.Target == sup {
+				return true
+			}
+			if !seen[rel.Target] {
+				seen[rel.Target] = true
+				queue = append(queue, rel.Target)
+			}
 		}
 	}
 	return false
 }
 
-// declParams is the flagged parameters (callable or by-ref) of the declarations with key in the root and the stubs.
+// declParams is the flagged parameters (callable, by-ref or @param-closure-this) of the declarations with key in the
+// root and the stubs.
 func (r *resolver) declParams(key string) []facts.Param {
 	if ps, seen := r.params[key]; seen || r.err != nil {
 		return ps
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic FROM php1_params t
+	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php1_params t
 		JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
 		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	var ps []facts.Param
 	r.fail(scanRows(rows, err, func() error {
 		var p facts.Param
-		if err := rows.Scan(&p.Pos, &p.Name, &p.Callable, &p.ByRef, &p.Variadic); err != nil {
+		if err := rows.Scan(&p.Pos, &p.Name, &p.Callable, &p.ByRef, &p.Variadic, &p.ClosureThis); err != nil {
 			return err
 		}
 		ps = append(ps, p)
@@ -105,23 +286,35 @@ func (r *resolver) fail(err error) {
 }
 
 // member is the key of the member of the kind with the name that the class-like class has.
-func (r *resolver) member(class, kind, name string, seen map[string]bool) string {
-	key, _ := r.memberOwner(class, kind, name, seen)
+func (r *resolver) member(class, kind, name, caller string, viaExtends bool, seen map[string]bool) string {
+	key, _ := r.memberOwner(class, kind, name, caller, viaExtends, seen)
 	return key
 }
 
 // memberOwner finds the member of kind with name that class has and the class-like that supplies it (class itself
 // when declared directly or brought in by its traits, or the ancestor class that declared or used the trait).
-func (r *resolver) memberOwner(class, kind, name string, seen map[string]bool) (key, owner string) {
+// A private member reached while climbing `extends` is visible only when caller is its declaring class-like; otherwise
+// lookup skips it and continues.
+func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends bool, seen map[string]bool) (key, owner string) {
 	visit := class + "\x00" + strings.ToLower(name)
 	if seen[visit] {
 		return "", ""
 	}
 	seen[visit] = true
+	info := r.loadKey(class)
+	if info.ambigHier {
+		return "", ""
+	}
 	fallback, fallbackOwner := "", ""
-	take := func(k, o string) bool {
+	take := func(k, o string, inherited bool) bool {
 		if k == "" {
 			return false
+		}
+		if inherited && r.isPrivate(k) {
+			_, declClass, _ := facts.SplitMemberKey(k)
+			if caller == "" || (caller != o && caller != declClass) {
+				return false
+			}
 		}
 		if kind == facts.MemberMethod && r.isAbstract(k) {
 			if fallback == "" {
@@ -132,20 +325,21 @@ func (r *resolver) memberOwner(class, kind, name string, seen map[string]bool) (
 		return true
 	}
 	if k := facts.MemberKey(kind, class, name); r.isDeclared(k) {
-		if take(k, class) {
+		if take(k, class, viaExtends) {
 			return k, class
 		}
 	}
-	if k := r.traitMember(class, kind, name, seen); take(k, class) {
+	if k := r.traitMember(class, kind, name, seen); take(k, class, viaExtends) {
 		return k, class
 	}
-	rels := r.rels(class)
+	rels := info.rels
 	for _, via := range []string{facts.RelExtends, facts.RelImplements} {
+		nextExt := viaExtends || via == facts.RelExtends
 		for _, rel := range rels {
 			if rel.Kind != via {
 				continue
 			}
-			if k, o := r.memberOwner(rel.Target, kind, name, seen); take(k, o) {
+			if k, o := r.memberOwner(rel.Target, kind, name, caller, nextExt, seen); take(k, o, false) {
 				return k, o
 			}
 		}
@@ -156,7 +350,11 @@ func (r *resolver) memberOwner(class, kind, name string, seen map[string]bool) (
 // traitMember finds a member of kind with name supplied to class by its traits (honoring insteadof and as).
 // Concrete methods take precedence over abstract ones; returns "" when no trait supplies the member.
 func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) string {
-	rels := r.rels(class)
+	info := r.loadKey(class)
+	if info.ambigHier {
+		return ""
+	}
+	rels := info.rels
 	lname := strings.ToLower(name)
 	fallback := ""
 	take := func(key string) bool {
@@ -181,7 +379,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 				continue
 			}
 			if trait != "" {
-				if key := r.member(trait, kind, orig, seen); take(key) {
+				if key := r.member(trait, kind, orig, "", false, seen); take(key) {
 					return key
 				}
 			} else if orig != lname {
@@ -209,16 +407,16 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
 			continue
 		}
-		if key := r.member(rel.Target, kind, name, seen); take(key) {
+		if key := r.member(rel.Target, kind, name, "", false, seen); take(key) {
 			return key
 		}
 	}
 	return fallback
 }
 
-// classes is the keys of the class-likes an encoded facts.Receiver names: its base class-likes or function return
-// type, followed through each step by the type of the member the step names. Every pass guard on the receiver must
-// hold; re-entry on the same receiver breaks recursion as unknown.
+// classes is the keys of the class-likes an encoded facts.Receiver names: its base class-likes (with PHPDoc narrowing),
+// function return type, or closure `$this` binding, followed through each step by the type of the member the step
+// names. Every pass guard on the receiver must hold; re-entry on the same receiver breaks recursion as unknown.
 func (r *resolver) classes(raw string) []string {
 	if cs, seen := r.receivers[raw]; seen {
 		return cs
@@ -236,37 +434,66 @@ func (r *resolver) classes(raw string) []string {
 		}
 	}
 	var cs []string
-	if rec.Func != "" {
+	switch {
+	case rec.Func != "":
 		fn := rec.Func
 		if !r.isDeclared(fn) && rec.Fallback != "" {
 			fn = rec.Fallback
 		}
-		for _, rel := range r.rels(fn) {
-			if rel.Kind == facts.RelType && rel.Target != facts.Static && rel.Target != facts.Self {
-				cs = append(cs, rel.Target)
+		types, ok := r.effectiveTypes(fn, "", "")
+		if !ok {
+			r.receivers[raw] = nil
+			return nil
+		}
+		for _, t := range types {
+			if t != facts.Static && t != facts.Self {
+				cs = append(cs, t)
 			}
 		}
-		slices.Sort(cs)
-		cs = slices.Compact(cs)
-	} else {
-		cs = rec.Classes
+	case len(rec.This) > 0:
+		cs = r.closureThisAt(rec.This, 0, rec.Classes)
+	default:
+		if len(rec.DocClasses) > 0 && r.docCompatible(rec.DocClasses, rec.Classes, rec.Caller, rec.Caller) {
+			for _, t := range rec.DocClasses {
+				if t == facts.Static || t == facts.Self {
+					if rec.Caller != "" {
+						cs = append(cs, rec.Caller)
+					}
+				} else {
+					cs = append(cs, t)
+				}
+			}
+		} else {
+			cs = slices.Clone(rec.Classes)
+		}
 	}
-	for _, step := range rec.Steps {
+	slices.Sort(cs)
+	cs = slices.Compact(cs)
+	for i, step := range rec.Steps {
+		viaExtends := i == 0 && rec.Parent
 		var next []string
 		for _, c := range cs {
-			m, owner := r.memberOwner(c, step.Kind, step.Name, map[string]bool{})
+			m, owner := r.memberOwner(c, step.Kind, step.Name, rec.Caller, viaExtends, map[string]bool{})
 			if m == "" {
 				continue
 			}
-			for _, rel := range r.rels(m) {
-				switch {
-				case rel.Kind != facts.RelType:
-				case rel.Target == facts.Static:
-					next = append(next, c)
-				case rel.Target == facts.Self:
+			_, declClass, _ := facts.SplitMemberKey(m)
+			types, ok := r.effectiveTypes(m, declClass, owner)
+			if !ok {
+				continue
+			}
+			for _, t := range types {
+				switch t {
+				case facts.Static:
+					if i == 0 && rec.Parent && rec.Caller != "" {
+						next = append(next, rec.Caller)
+					} else {
+						next = append(next, c)
+					}
+				case facts.Self:
 					next = append(next, owner)
 				default:
-					next = append(next, rel.Target)
+					next = append(next, t)
 				}
 			}
 		}
@@ -275,6 +502,102 @@ func (r *resolver) classes(raw string) []string {
 	}
 	r.receivers[raw] = cs
 	return cs
+}
+
+// closureThisAt resolves `$this` inside a closure (or nested closures) by walking its call chain from innermost to
+// outermost: a resolved callee parameter with `@param-closure-this` binds `$this` to its type; without the tag it
+// falls back to the surrounding scope; an unresolved callee leaves `$this` unknown.
+func (r *resolver) closureThisAt(guards []facts.Guard, idx int, fallback []string) []string {
+	if idx >= len(guards) {
+		return fallback
+	}
+	g := guards[idx]
+	var bound []string
+	hasUnbound := false
+	if g.Callee.Method == "" {
+		if g.Callee.Func == "" {
+			return nil
+		}
+		fn := g.Callee.Func
+		if !r.isDeclared(fn) {
+			if g.Callee.Fallback == "" || !r.isDeclared(g.Callee.Fallback) {
+				return nil
+			}
+			fn = g.Callee.Fallback
+		}
+		ct := r.paramClosureThis(fn, g.ArgPos, g.ArgName)
+		if len(ct) == 0 {
+			hasUnbound = true
+		} else {
+			for _, t := range ct {
+				if t != facts.Static && t != facts.Self {
+					bound = append(bound, t)
+				}
+			}
+		}
+	} else {
+		rec := g.Callee.Receiver
+		viaExtends := rec.Parent && len(rec.Steps) == 0
+		cs := r.classes(rec.String())
+		if len(cs) == 0 {
+			return nil
+		}
+		for _, c := range cs {
+			m, owner := r.memberOwner(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, map[string]bool{})
+			if m == "" {
+				if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
+					hasUnbound = true
+					continue
+				}
+				return nil
+			}
+			ct := r.paramClosureThis(m, g.ArgPos, g.ArgName)
+			if len(ct) == 0 {
+				hasUnbound = true
+				continue
+			}
+			for _, t := range ct {
+				switch t {
+				case facts.Static:
+					if rec.Parent && len(rec.Steps) == 0 && rec.Caller != "" {
+						bound = append(bound, rec.Caller)
+					} else {
+						bound = append(bound, c)
+					}
+				case facts.Self:
+					bound = append(bound, owner)
+				default:
+					bound = append(bound, t)
+				}
+			}
+		}
+	}
+	if hasUnbound {
+		bound = append(bound, r.closureThisAt(guards, idx+1, fallback)...)
+	}
+	return bound
+}
+
+func (r *resolver) paramClosureThis(key string, argPos int, argName string) []string {
+	var out []string
+	for _, p := range r.declParams(key) {
+		if p.ClosureThis == "" {
+			continue
+		}
+		if argName != "" {
+			if p.Name != argName {
+				continue
+			}
+		} else if p.Pos != argPos && (!p.Variadic || argPos < p.Pos) {
+			continue
+		}
+		for _, t := range strings.Split(p.ClosureThis, "|") {
+			if t != "" && !slices.Contains(out, t) {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
 }
 
 // guardOK reports whether g's callee resolves to declared target(s) and none of them takes argument (ArgPos/ArgName)
@@ -293,14 +616,16 @@ func (r *resolver) guardOK(g facts.Guard) bool {
 		}
 		return !r.paramMatches(fn, g.ArgPos, g.ArgName, func(p facts.Param) bool { return p.ByRef })
 	}
-	cs := r.classes(g.Callee.Receiver.String())
+	rec := g.Callee.Receiver
+	viaExtends := rec.Parent && len(rec.Steps) == 0
+	cs := r.classes(rec.String())
 	if len(cs) == 0 {
 		return false
 	}
 	for _, c := range cs {
-		key := r.member(c, facts.MemberMethod, g.Callee.Method, map[string]bool{})
+		key := r.member(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, map[string]bool{})
 		if key == "" {
-			if g.Callee.Method == "__construct" && r.isDeclared(c) {
+			if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
 				continue
 			}
 			return false
@@ -318,9 +643,11 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 	if receiver == "" {
 		return nil
 	}
+	rec := facts.ParseReceiver(receiver)
+	viaExtends := rec.Parent && len(rec.Steps) == 0
 	var keys []string
 	for _, c := range r.classes(receiver) {
-		if key := r.member(c, kind, name, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
+		if key := r.member(c, kind, name, rec.Caller, viaExtends, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
 			keys = append(keys, key)
 		}
 	}
@@ -328,10 +655,10 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 }
 
 // isCallableArg reports whether the encoded callee resolves to a declaration whose parameter at argPos (or named
-// argName) accepts a callable.
-func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string) bool {
+// argName) accepts a callable of the given form (CallableString or CallableArray).
+func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string, form int) bool {
 	callee := facts.ParseCallee(rawCallee)
-	isCallable := func(p facts.Param) bool { return p.Callable }
+	accepts := func(p facts.Param) bool { return p.Callable&form != 0 }
 	if callee.Method == "" {
 		if callee.Func == "" {
 			return false
@@ -340,10 +667,10 @@ func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string) b
 		if !r.isDeclared(fn) && callee.Fallback != "" {
 			fn = callee.Fallback
 		}
-		return r.paramMatches(fn, argPos, argName, isCallable)
+		return r.paramMatches(fn, argPos, argName, accepts)
 	}
 	for _, key := range r.targets(facts.MemberMethod, callee.Method, callee.Receiver.String()) {
-		if r.paramMatches(key, argPos, argName, isCallable) {
+		if r.paramMatches(key, argPos, argName, accepts) {
 			return true
 		}
 	}
@@ -367,15 +694,26 @@ func (r *resolver) paramMatches(key string, argPos int, argName string, flag fun
 }
 
 // subtypes is the keys of the class-likes that extend, implement or use the class-like class, also through others.
-func (r *resolver) subtypes(class string) []string {
+// When memberKey is non-empty, subtypes that exclude memberKey via `insteadof` stop the walk; when traitOnly is set,
+// only `use` trait edges are followed (private class members cannot be overridden via `extends`).
+func (r *resolver) subtypes(class, memberKey string, traitOnly bool) []string {
 	var out []string
 	queue := []string{class}
 	seen := map[string]bool{class: true}
 	for len(queue) > 0 && r.err == nil {
-		rows, err := r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
-			JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-			WHERE t.target = ?1 AND t.kind IN (?2, ?3, ?4) AND x.salt = ?5 AND f.root IN (?6, ?7)`,
-			queue[0], facts.RelTrait, facts.RelExtends, facts.RelImplements, r.ix.salt, r.ix.root, r.ix.stubs)
+		var rows *sql.Rows
+		var err error
+		if traitOnly {
+			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
+				JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+				WHERE t.target = ?1 AND t.kind = ?2 AND x.salt = ?3 AND f.root IN (?4, ?5)`,
+				queue[0], facts.RelTrait, r.ix.salt, r.ix.root, r.ix.stubs)
+		} else {
+			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
+				JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+				WHERE t.target = ?1 AND t.kind IN (?2, ?3, ?4) AND x.salt = ?5 AND f.root IN (?6, ?7)`,
+				queue[0], facts.RelTrait, facts.RelExtends, facts.RelImplements, r.ix.salt, r.ix.root, r.ix.stubs)
+		}
 		queue = queue[1:]
 		r.fail(scanRows(rows, err, func() error {
 			var key string
@@ -383,8 +721,13 @@ func (r *resolver) subtypes(class string) []string {
 				return err
 			}
 			seen[key] = true
+			if memberKey != "" && r.isTraitExcluded(key, memberKey) {
+				return nil
+			}
 			out = append(out, key)
-			queue = append(queue, key)
+			if !traitOnly {
+				queue = append(queue, key)
+			}
 			return nil
 		}))
 	}
@@ -401,28 +744,20 @@ func (r *resolver) isTraitExcluded(class, memberKey string) bool {
 }
 
 // implementations is the declarations under the root that implement or override the symbol with the key: for a
-// class-like, the class-likes that extend, implement or use it, also through others; for a member, the members with
-// its name those class-likes declare or bring in from traits.
+// class-like, the class-likes that extend, implement or use it, also through others; for a member, the concrete
+// members with its name that those class-likes declare, bring in from traits, or inherit from a parent class.
 func (r *resolver) implementations(key string) []agentlsp.Location {
 	kind, class, name := "", key, ""
 	if facts.IsMemberKey(key) {
 		kind, class, name = facts.SplitMemberKey(key)
 	}
+	subs := r.subtypes(class, key, kind != "" && r.isPrivate(key))
 	var implKeys []string
-	for _, sub := range r.subtypes(class) {
+	for _, sub := range subs {
 		implKey := sub
 		if kind != "" {
-			own := facts.MemberKey(kind, sub, name)
-			switch {
-			case r.isDeclared(own):
-				implKey = own
-			case !r.isTraitExcluded(sub, key):
-				tr := r.traitMember(sub, kind, name, map[string]bool{})
-				if tr == "" || kind == facts.MemberMethod && r.isAbstract(tr) {
-					continue
-				}
-				implKey = tr
-			default:
+			implKey = r.member(sub, kind, name, "", false, map[string]bool{})
+			if implKey == "" || implKey == key || kind == facts.MemberMethod && r.isAbstract(implKey) {
 				continue
 			}
 		}
@@ -449,7 +784,7 @@ func (r *resolver) methodNames(key string) []string {
 	_, class, name := facts.SplitMemberKey(key)
 	lname := strings.ToLower(name)
 	names := []string{lname}
-	for _, sub := range r.subtypes(class) {
+	for _, sub := range r.subtypes(class, "", false) {
 		for _, rel := range r.rels(sub) {
 			if rel.Kind != facts.RelTraitAlias {
 				continue
@@ -503,7 +838,7 @@ func (r *resolver) members(key string, refs *agentlsp.References) {
 
 // candidateAt resolves a callback candidate at pos in the root file rel to the declaration key(s) it names.
 func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, error) {
-	rows, err := r.ix.db.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.kind, t.target, t.name, t.receiver,
+	rows, err := r.ix.db.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.kind, t.target, t.name, t.receiver,
 		t.sl, t.sc, t.el, t.ec, t.csl, t.csc, t.cel, t.cec
 		FROM php1_files f JOIN php1_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php1_candidates t ON t.facts = x.id
@@ -513,13 +848,13 @@ func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, err
 		r.ix.salt, r.ix.root, rel, pos.Line, pos.Column)
 	type candRow struct {
 		callee, argName, kind, target, name, receiver string
-		argPos                                        int
+		argPos, form                                  int
 		sl, sc, el, ec, csl, csc, cel, cec            int
 	}
 	var found []candRow
 	if err := scanRows(rows, err, func() error {
 		var c candRow
-		if err := rows.Scan(&c.callee, &c.argPos, &c.argName, &c.kind, &c.target, &c.name, &c.receiver,
+		if err := rows.Scan(&c.callee, &c.argPos, &c.argName, &c.form, &c.kind, &c.target, &c.name, &c.receiver,
 			&c.sl, &c.sc, &c.el, &c.ec, &c.csl, &c.csc, &c.cel, &c.cec); err != nil {
 			return err
 		}
@@ -530,7 +865,7 @@ func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, err
 	}
 	var keys []string
 	for _, c := range found {
-		if !r.isCallableArg(c.callee, c.argPos, c.argName) {
+		if !r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
 			continue
 		}
 		if c.csl > 0 && inRange(pos.Line, pos.Column, c.csl, c.csc, c.cel, c.cec) {
@@ -576,19 +911,19 @@ func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
 	}
 	type candUse struct {
 		callee, argName, name, receiver string
-		argPos                          int
+		argPos, form                    int
 		at                              agentlsp.Location
 	}
 	var found []candUse
 	for _, filter := range filters {
-		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.name, t.receiver, `+cols+`
+		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver, `+cols+`
 			FROM php1_candidates t JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
 			WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, filter, kindArg, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var c candUse
 			var p string
 			l := &c.at
-			if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.name, &c.receiver,
+			if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver,
 				&l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 				return err
 			}
@@ -598,7 +933,7 @@ func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
 		}))
 	}
 	for _, c := range found {
-		if !r.isCallableArg(c.callee, c.argPos, c.argName) {
+		if !r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
 			continue
 		}
 		if !checkTargets || slices.Contains(r.targets(facts.MemberMethod, c.name, c.receiver), key) {
