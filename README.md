@@ -311,9 +311,10 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
 - The walk applies rules in order: git ignore rules, PHP's default rule for the Composer dependency directory, and
   extra `ignore` lines passed to `Open` (gitignore syntax relative to the root; `nil` adds none).
   - For a root inside a git repository — nearest `.git` upward from the resolved (canonical) path of `root`, matching
-    git's own check (a `.git` directory with `HEAD`, `objects/` and `refs/` or `reftable/`, or a `.git` file with
-    `gitdir:`) — git rules come from `core.excludesFile` (repository config, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`
-    or `~/.config/git/config`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`),
+    git's own check (a `.git` directory with `HEAD`, `objects/` and `refs/` or `reftable/`, or a `.git` file whose
+    `gitdir:` points to a valid git directory; a broken `.git` file encountered upward fails `Open` with its path) —
+    git rules come from `core.excludesFile` (repository config, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` or
+    `~/.config/git/config`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`),
     `<commondir>/info/exclude`, and `.gitignore` files from the repository top down to each walked directory (including
     levels above the root). A `.gitignore` that is itself a symlink is not read. If the root lies inside a directory
     ignored by the enclosing repository, git rules of that repository do not apply (and `Open` logs a diagnostic line);
@@ -321,14 +322,17 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
   - The Composer dependency directory of the root (`vendor/`, or a relative `config.vendor-dir` from `composer.json`)
     is walked by default even when excluded by git rules; git ignore rules and nested `.git` skipping do not apply
     inside it. Extra `ignore` rules passed to `Open` apply last and work inside the dependency directory too (for
-    example, `/vendor/` or `/vendor/acme/big/` excludes dependencies, and `!` re-includes a git-ignored directory).
+    example, `/vendor/` or `/vendor/acme/big/` excludes dependencies, including symlinked vendor directories and
+    Composer path repositories, and `!` re-includes a git-ignored directory).
   - `.git` entries are never read or walked. Any subdirectory under the root (outside the Composer dependency
-    directory) that is a git repository of its own (by the same `.git` check as above — an empty `.git` directory or a
-    `.git` file without `gitdir:` does not stop the walk) is skipped and reported in diagnostics.
+    directory) that is a git repository of its own (a valid `.git` directory or a `.git` file whose `gitdir:` points
+    to a valid git directory — an empty `.git` directory or a broken `.git` file does not stop the walk) is skipped and
+    reported in diagnostics.
 - Symbolic links to files and directories are followed, also outside the root; a file is named by its path through
-  the link, ignore rules apply to that path (a directory-only pattern such as `lnk/` does not exclude a symlink to a
-  directory, since git treats symlinks as files), a symlink target directory outside the root does not contribute its
-  own `.gitignore`, and a directory already on the path from the root is not walked again. Only regular files are read.
+  the link, and ignore rules apply to that path. For git rules a symlink to a directory is a file (`x/` does not
+  exclude it, `x` does); for PHP's Composer vendor-dir rule and caller `ignore` rules it is a directory (`x/` matches
+  it). A symlink target directory outside the root does not contribute its own `.gitignore`, and a directory already on
+  the path from the root is not walked again. Only regular files are read.
 - Skipped on purpose, and only these: ignored entries, `.git` entries, nested repositories, entries that are not
   regular files (named pipes, sockets, devices), directories already on the path from the root, and broken symlinks
   whose name does not end in `.php` (or that are ignored). A symlink is broken only when its target is missing or its

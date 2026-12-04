@@ -58,7 +58,14 @@ func TestOpenNeedsComposerJSONOrGit(t *testing.T) {
 		}, ""},
 		{".git file of a worktree", func(t *testing.T, root string) {
 			require.NoError(t, os.Remove(filepath.Join(root, "composer.json")))
-			require.NoError(t, os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: /elsewhere\n"), 0o600))
+			main := t.TempDir()
+			initGitDir(t, main)
+			writeTree(t, main, map[string]string{
+				".git/worktrees/wt/HEAD":      "ref: refs/heads/wt\n",
+				".git/worktrees/wt/commondir": "../..\n",
+			})
+			gitdir := filepath.ToSlash(filepath.Join(main, ".git", "worktrees", "wt"))
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o600))
 		}, ""},
 		{"neither", func(t *testing.T, root string) {
 			require.NoError(t, os.Remove(filepath.Join(root, "composer.json")))

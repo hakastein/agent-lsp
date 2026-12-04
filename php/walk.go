@@ -73,8 +73,16 @@ type walker struct {
 }
 
 func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, chain []string,
-	gitPatterns, reincludes []gitignore.Pattern, inVendor bool) error {
-	m := w.matcher(gitPatterns, reincludes, inVendor)
+	gitPatterns, gitReincludes []gitignore.Pattern, inVendor bool) error {
+	m := w.matcher(gitPatterns, gitReincludes, inVendor)
+	var gitM gitignore.Matcher
+	if !inVendor && len(gitPatterns) > 0 {
+		if len(gitReincludes) == 0 {
+			gitM = gitignore.NewMatcher(gitPatterns)
+		} else {
+			gitM = gitignore.NewMatcher(slices.Concat(gitPatterns, gitReincludes))
+		}
+	}
 	for _, e := range entries {
 		if e.Name() == ".git" {
 			continue
@@ -91,7 +99,7 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 			case broken(err):
 				check := m
 				if !inVendor && w.vendorDir != "" && r == w.vendorDir {
-					check = w.matcher(nil, reincludes, true)
+					check = w.callerM
 				}
 				if check != nil && check.Match(entrySegs, false) {
 					continue
@@ -107,38 +115,33 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 		}
 		switch {
 		case mode.IsDir():
-			// For git a symlink is a file, so dir-only patterns (ending in "/") do not exclude a symlink to a dir.
-			matchAsDir := !isSymlink
 			enteringVendor := !inVendor && w.vendorDir != "" && r == w.vendorDir
-			nextReincludes := reincludes
-			if enteringVendor {
-				vm := w.matcher(nil, reincludes, true)
-				if vm != nil {
-					if vm.Match(entrySegs, matchAsDir) {
-						continue
-					}
-					if isSymlink && vm.Match(entrySegs, true) {
-						nextReincludes = appendReincludeDir(reincludes, entrySegs)
-					}
+			nextGitReincludes := gitReincludes
+			if enteringVendor || inVendor {
+				// Language and caller rules treat a symlink to a directory as a directory.
+				if w.callerM != nil && w.callerM.Match(entrySegs, true) {
+					continue
 				}
-			} else if m != nil {
-				if m.Match(entrySegs, matchAsDir) {
-					if !inVendor && w.vendorDir != "" && strings.HasPrefix(w.vendorDir, r+"/") {
-						vm := w.matcher(nil, reincludes, true)
-						if vm == nil || !vm.Match(entrySegs, matchAsDir) {
-							vReincludes := reincludes
-							if isSymlink && vm != nil && vm.Match(entrySegs, true) {
-								vReincludes = appendReincludeDir(reincludes, entrySegs)
-							}
-							if err := w.walkToVendor(p, r, entrySegs, chain, vReincludes); err != nil {
-								return err
-							}
+			} else {
+				var excluded bool
+				if isSymlink {
+					// Git treats a symlink as a file (lnk/ does not exclude it); caller rules treat it as a directory.
+					excluded = w.symlinkDirExcluded(gitM, entrySegs)
+				} else if m != nil {
+					excluded = m.Match(entrySegs, true)
+				}
+				if excluded {
+					if w.vendorDir != "" && strings.HasPrefix(w.vendorDir, r+"/") &&
+						(w.callerM == nil || !w.callerM.Match(entrySegs, true)) {
+						if err := w.walkToVendor(p, r, entrySegs, chain); err != nil {
+							return err
 						}
 					}
 					continue
 				}
-				if isSymlink && m.Match(entrySegs, true) {
-					nextReincludes = appendReincludeDir(reincludes, entrySegs)
+				if isSymlink && gitM != nil && gitM.Match(entrySegs, true) {
+					nextGitReincludes = append(gitReincludes[:len(gitReincludes):len(gitReincludes)],
+						exactDirPattern("!", entrySegs))
 				}
 			}
 			canonical, err := filepath.EvalSymlinks(p)
@@ -155,7 +158,7 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 			}
 			nextInVendor := inVendor || enteringVendor
 			if !nextInVendor && hasEntry(sub, ".git") {
-				_, _, isRepo, err := gitDirOf(p)
+				_, isRepo, err := gitRepoAt(p, false)
 				if err != nil {
 					return err
 				}
@@ -167,6 +170,7 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 			nextGit := gitPatterns
 			if nextInVendor {
 				nextGit = nil
+				nextGitReincludes = nil
 			} else if w.inRepo && withinDir(w.rootCanon, canonical) && hasEntry(sub, ".gitignore") {
 				own, err := readGitignoreFile(filepath.Join(p, ".gitignore"), entrySegs)
 				if err != nil {
@@ -177,7 +181,7 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 				}
 			}
 			if err := w.walkDir(p, r, entrySegs, sub, append(chain[:len(chain):len(chain)], canonical),
-				nextGit, nextReincludes, nextInVendor); err != nil {
+				nextGit, nextGitReincludes, nextInVendor); err != nil {
 				return err
 			}
 		case mode.IsRegular() && strings.HasSuffix(e.Name(), ".php"):
@@ -190,9 +194,23 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 	return nil
 }
 
+// symlinkDirExcluded combines git rules (which treat a symlink as a file) with caller rules (which treat a symlink to
+// a directory as a directory and take precedence over git rules).
+func (w *walker) symlinkDirExcluded(gitM gitignore.Matcher, segs []string) bool {
+	gitExcl := gitM != nil && gitM.Match(segs, false)
+	if len(w.caller) == 0 {
+		return gitExcl
+	}
+	if gitExcl {
+		return gitignore.NewMatcher(slices.Concat([]gitignore.Pattern{exactDirPattern("", segs)}, w.caller)).
+			Match(segs, true)
+	}
+	return w.callerM.Match(segs, true)
+}
+
 // walkToVendor descends from a git-ignored ancestor directory along the exact path to w.vendorDir so sibling entries
 // stay ignored while the Composer vendor directory is still walked under caller rules.
-func (w *walker) walkToVendor(dir, rel string, segs, chain []string, reincludes []gitignore.Pattern) error {
+func (w *walker) walkToVendor(dir, rel string, segs, chain []string) error {
 	canonical, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		return err
@@ -201,7 +219,7 @@ func (w *walker) walkToVendor(dir, rel string, segs, chain []string, reincludes 
 		w.logf("php: skip %s: a symlink cycle", dir)
 		return nil
 	}
-	_, _, isRepo, err := gitDirOf(dir)
+	_, isRepo, err := gitRepoAt(dir, false)
 	if err != nil {
 		return err
 	}
@@ -216,39 +234,21 @@ func (w *walker) walkToVendor(dir, rel string, segs, chain []string, reincludes 
 	nextR := path.Join(rel, seg)
 	nextSegs := append(segs[:len(segs):len(segs)], seg)
 
-	linfo, err := os.Lstat(nextP)
+	info, err := os.Stat(nextP)
 	if err != nil {
 		if broken(err) {
 			return nil
 		}
 		return err
 	}
-	isSymlink := linfo.Mode()&fs.ModeSymlink != 0
-	info := linfo
-	if isSymlink {
-		info, err = os.Stat(nextP)
-		if err != nil {
-			if broken(err) {
-				return nil
-			}
-			return err
-		}
-	}
 	if !info.IsDir() {
 		return nil
 	}
-	vm := w.matcher(nil, reincludes, true)
-	nextReincludes := reincludes
-	if vm != nil {
-		if vm.Match(nextSegs, !isSymlink) {
-			return nil
-		}
-		if isSymlink && vm.Match(nextSegs, true) {
-			nextReincludes = appendReincludeDir(reincludes, nextSegs)
-		}
+	if w.callerM != nil && w.callerM.Match(nextSegs, true) {
+		return nil
 	}
 	if nextR != w.vendorDir {
-		return w.walkToVendor(nextP, nextR, nextSegs, nextChain, nextReincludes)
+		return w.walkToVendor(nextP, nextR, nextSegs, nextChain)
 	}
 	vendorCanon, err := filepath.EvalSymlinks(nextP)
 	if err != nil {
@@ -263,30 +263,30 @@ func (w *walker) walkToVendor(dir, rel string, segs, chain []string, reincludes 
 		return err
 	}
 	return w.walkDir(nextP, nextR, nextSegs, sub, append(nextChain[:len(nextChain):len(nextChain)], vendorCanon),
-		nil, nextReincludes, true)
+		nil, nil, true)
 }
 
-func (w *walker) matcher(gitPatterns, reincludes []gitignore.Pattern, inVendor bool) gitignore.Matcher {
-	if len(reincludes) == 0 {
-		if inVendor || len(gitPatterns) == 0 {
-			return w.callerM
-		}
+func (w *walker) matcher(gitPatterns, gitReincludes []gitignore.Pattern, inVendor bool) gitignore.Matcher {
+	if inVendor || len(gitPatterns) == 0 {
+		return w.callerM
+	}
+	if len(gitReincludes) == 0 {
 		if len(w.caller) == 0 {
 			return gitignore.NewMatcher(gitPatterns)
 		}
 		return gitignore.NewMatcher(slices.Concat(gitPatterns, w.caller))
 	}
-	if inVendor || len(gitPatterns) == 0 {
-		return gitignore.NewMatcher(slices.Concat(w.caller, reincludes))
+	if len(w.caller) == 0 {
+		return gitignore.NewMatcher(slices.Concat(gitPatterns, gitReincludes))
 	}
-	return gitignore.NewMatcher(slices.Concat(gitPatterns, w.caller, reincludes))
+	return gitignore.NewMatcher(slices.Concat(gitPatterns, gitReincludes, w.caller))
 }
 
-// appendReincludeDir adds an exact-directory inclusion for a symlinked directory that matched a dir-only exclude rule,
-// so Matcher.Match's ancestor loop does not treat the symlink itself as an excluded directory for its descendants.
-func appendReincludeDir(reincludes []gitignore.Pattern, segs []string) []gitignore.Pattern {
+// exactDirPattern builds an anchored dir-only gitignore pattern for segs with optional "!" prefix.
+func exactDirPattern(prefix string, segs []string) gitignore.Pattern {
 	var b strings.Builder
-	b.WriteString("!/")
+	b.WriteString(prefix)
+	b.WriteByte('/')
 	for i, seg := range segs {
 		if i > 0 {
 			b.WriteByte('/')
@@ -300,7 +300,7 @@ func appendReincludeDir(reincludes []gitignore.Pattern, segs []string) []gitigno
 		}
 	}
 	b.WriteByte('/')
-	return append(reincludes[:len(reincludes):len(reincludes)], gitignore.ParsePattern(b.String(), nil))
+	return gitignore.ParsePattern(b.String(), nil)
 }
 
 func hasEntry(entries []fs.DirEntry, name string) bool {
@@ -388,15 +388,11 @@ type gitRepo struct {
 
 func findGitRepo(canonical string) (gitRepo, error) {
 	for dir := canonical; ; {
-		gitDir, dirEntry, ok, err := gitDirOf(dir)
+		commonDir, ok, err := gitRepoAt(dir, true)
 		if err != nil {
 			return gitRepo{}, err
 		}
 		if ok {
-			commonDir, err := resolveCommonDir(gitDir, dirEntry)
-			if err != nil {
-				return gitRepo{}, err
-			}
 			var domain []string
 			if dir != canonical {
 				rel, err := filepath.Rel(dir, canonical)
@@ -415,51 +411,65 @@ func findGitRepo(canonical string) (gitRepo, error) {
 	}
 }
 
-// gitDirOf reports whether dir is a git repository root: a .git directory with HEAD, objects/ and refs/ (or
-// reftable/), or a regular .git file starting with "gitdir:" and a non-empty path.
-func gitDirOf(dir string) (gitDir string, isDirectory, ok bool, err error) {
+// gitRepoAt reports whether dir holds a git repository: a .git directory with HEAD, objects/ and refs/ (or
+// reftable/), or a .git file whose gitdir: points to a valid git directory (HEAD in gitdir, objects/ and refs/ or
+// reftable/ in commondir). When strictFile is true (upward discovery), a broken .git file returns an error with its
+// path; when false (nested walk), it is not a repository and the directory is walked.
+func gitRepoAt(dir string, strictFile bool) (commonDir string, ok bool, err error) {
 	dotGit := filepath.Join(dir, ".git")
 	info, err := os.Stat(dotGit)
 	if broken(err) {
-		return "", false, false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return "", false, false, err
+		return "", false, err
 	}
 	if info.IsDir() {
-		if !isGitDir(dotGit) {
-			return "", false, false, nil
+		if !isGitDir(dotGit, dotGit) {
+			return "", false, nil
 		}
-		return dotGit, true, true, nil
+		return dotGit, true, nil
 	}
 	if !info.Mode().IsRegular() {
-		return "", false, false, nil
+		return "", false, nil
 	}
 	data, err := os.ReadFile(dotGit)
 	if err != nil {
-		return "", false, false, err
+		return "", false, err
 	}
 	line, _, _ := strings.Cut(string(data), "\n")
 	line = strings.TrimRight(line, "\r")
 	raw, hasPrefix := strings.CutPrefix(line, "gitdir:")
-	if !hasPrefix {
-		return "", false, false, nil
-	}
 	raw = strings.TrimLeft(raw, " \t")
-	if raw == "" {
-		return "", false, false, nil
+	if !hasPrefix || raw == "" {
+		if strictFile {
+			return "", false, fmt.Errorf("php: %s: invalid gitfile", dotGit)
+		}
+		return "", false, nil
 	}
-	gd := filepath.FromSlash(raw)
-	if !filepath.IsAbs(gd) {
-		gd = filepath.Join(dir, gd)
+	gitDir := filepath.FromSlash(raw)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
 	}
-	return filepath.Clean(gd), false, true, nil
+	gitDir = filepath.Clean(gitDir)
+
+	commonDir, err = resolveCommonDir(gitDir)
+	if err != nil {
+		return "", false, err
+	}
+	if !isGitDir(gitDir, commonDir) {
+		if strictFile {
+			return "", false, fmt.Errorf("php: %s: not a git repository: %s", dotGit, gitDir)
+		}
+		return "", false, nil
+	}
+	return commonDir, true, nil
 }
 
-func isGitDir(dir string) bool {
-	return exists(filepath.Join(dir, "HEAD")) &&
-		isDir(filepath.Join(dir, "objects")) &&
-		(isDir(filepath.Join(dir, "refs")) || isDir(filepath.Join(dir, "reftable")))
+func isGitDir(gitDir, commonDir string) bool {
+	return exists(filepath.Join(gitDir, "HEAD")) &&
+		isDir(filepath.Join(commonDir, "objects")) &&
+		(isDir(filepath.Join(commonDir, "refs")) || isDir(filepath.Join(commonDir, "reftable")))
 }
 
 func isDir(p string) bool {
@@ -467,10 +477,7 @@ func isDir(p string) bool {
 	return err == nil && info.IsDir()
 }
 
-func resolveCommonDir(gitDir string, isDirectory bool) (string, error) {
-	if isDirectory {
-		return gitDir, nil
-	}
+func resolveCommonDir(gitDir string) (string, error) {
 	commonPath := filepath.Join(gitDir, "commondir")
 	commonData, err := os.ReadFile(commonPath)
 	if errors.Is(err, fs.ErrNotExist) {

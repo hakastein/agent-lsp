@@ -49,7 +49,9 @@ func TestUnreadableGitRuleFileFailsOpen(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			skipAsRoot(t, true)
 			cache(t)
-			root := filepath.Join(t.TempDir(), "root")
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			root := filepath.Join(base, "root")
 			if tt.gitDir {
 				initGitDir(t, root)
 			}
@@ -58,7 +60,7 @@ func TestUnreadableGitRuleFileFailsOpen(t *testing.T) {
 			spoil, _ := chmod(t, locked, 0, 0o600)
 			spoil()
 
-			_, _, err := tryOpen(t, root)
+			_, _, err = tryOpen(t, root)
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), locked+": permission denied")
