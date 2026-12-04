@@ -385,12 +385,16 @@ func TestWalkIgnoreRules(t *testing.T) {
 					"plain_git_file/Keep.php":  walkProbePHP,
 					"broken_git_file/.git":     "gitdir: /nonexistent/x\n",
 					"broken_git_file/Keep.php": walkProbePHP,
+					"gitfile_to_file/notadir":  "hello\n",
+					"gitfile_to_file/.git":     "gitdir: ./notadir\n",
+					"gitfile_to_file/Keep.php": walkProbePHP,
 				})
 				return e.root, nil
 			},
 			want: []string{
 				"root broken_git_file/Keep.php",
 				"root empty_git/Keep.php",
+				"root gitfile_to_file/Keep.php",
 				"root plain_git_file/Keep.php",
 				"root src/Keep.php",
 			},
@@ -572,6 +576,42 @@ func TestWalkSymlinkIgnoreRules(t *testing.T) {
 			want: []string{"root root_kept.php", "root sub/sub_kept.php"},
 		},
 		{
+			name: "symlink to directory inside git-ignored directory re-included by caller",
+			arrange: func(t *testing.T, base string) (string, []string) {
+				root := filepath.Join(base, "root")
+				initGitDir(t, root)
+				writeTree(t, root, map[string]string{
+					".gitignore":               "ignored/\ntarget/\n",
+					"ignored/realdir/Real.php": walkProbePHP,
+					"ignored/sub/":             "",
+					"target/Sym.php":           walkProbePHP,
+				})
+				symlink(t, filepath.Join("..", "target"), filepath.Join(root, "ignored", "lnk"))
+				symlink(t, filepath.Join("..", "..", "target"), filepath.Join(root, "ignored", "sub", "lnk"))
+				return root, []string{"!/ignored/"}
+			},
+			want: []string{
+				"root ignored/lnk/Sym.php",
+				"root ignored/realdir/Real.php",
+				"root ignored/sub/lnk/Sym.php",
+			},
+		},
+		{
+			name: "nested .git file pointing to symlink loop is walked",
+			arrange: func(t *testing.T, base string) (string, []string) {
+				root := filepath.Join(base, "root")
+				initGitDir(t, root)
+				writeTree(t, root, map[string]string{
+					"sub/.git":     "gitdir: ./loop_a\n",
+					"sub/Keep.php": walkProbePHP,
+				})
+				symlink(t, "loop_b", filepath.Join(root, "sub", "loop_a"))
+				symlink(t, "loop_a", filepath.Join(root, "sub", "loop_b"))
+				return root, nil
+			},
+			want: []string{"root sub/Keep.php"},
+		},
+		{
 			name: "root opened via symlink finds enclosing repo from canonical path",
 			arrange: func(t *testing.T, base string) (string, []string) {
 				mono := filepath.Join(base, "mono")
@@ -674,6 +714,43 @@ func TestOpenFailsOnBrokenGitFile(t *testing.T) {
 					"src/Keep.php": walkProbePHP,
 				})
 				return base, filepath.Join(base, ".git")
+			},
+		},
+		{
+			name: "gitdir pointing to regular file at root",
+			arrange: func(t *testing.T, base string) (string, string) {
+				writeTree(t, base, map[string]string{
+					"composer.json": "{}",
+					"notadir":       "hello\n",
+					".git":          "gitdir: ./notadir\n",
+					"src/Keep.php":  walkProbePHP,
+				})
+				return base, filepath.Join(base, ".git")
+			},
+		},
+		{
+			name: "gitdir pointing to regular file above root",
+			arrange: func(t *testing.T, base string) (string, string) {
+				writeTree(t, base, map[string]string{
+					"notadir":           "hello\n",
+					".git":              "gitdir: ./notadir\n",
+					"app/composer.json": "{}",
+					"app/src/Keep.php":  walkProbePHP,
+				})
+				return filepath.Join(base, "app"), filepath.Join(base, ".git")
+			},
+		},
+		{
+			name: "gitdir pointing to symlink loop above root",
+			arrange: func(t *testing.T, base string) (string, string) {
+				writeTree(t, base, map[string]string{
+					".git":              "gitdir: ./loop_a\n",
+					"app/composer.json": "{}",
+					"app/src/Keep.php":  walkProbePHP,
+				})
+				symlink(t, "loop_b", filepath.Join(base, "loop_a"))
+				symlink(t, "loop_a", filepath.Join(base, "loop_b"))
+				return filepath.Join(base, "app"), filepath.Join(base, ".git")
 			},
 		},
 	}

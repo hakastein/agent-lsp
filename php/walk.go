@@ -139,7 +139,7 @@ func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, 
 					}
 					continue
 				}
-				if isSymlink && gitM != nil && gitM.Match(entrySegs, true) {
+				if gitM != nil && gitM.Match(entrySegs, true) {
 					nextGitReincludes = append(gitReincludes[:len(gitReincludes):len(gitReincludes)],
 						exactDirPattern("!", entrySegs))
 				}
@@ -453,6 +453,12 @@ func gitRepoAt(dir string, strictFile bool) (commonDir string, ok bool, err erro
 	}
 	gitDir = filepath.Clean(gitDir)
 
+	if !isDir(gitDir) {
+		if strictFile {
+			return "", false, fmt.Errorf("php: %s: not a git repository: %s", dotGit, gitDir)
+		}
+		return "", false, nil
+	}
 	commonDir, err = resolveCommonDir(gitDir)
 	if err != nil {
 		return "", false, err
