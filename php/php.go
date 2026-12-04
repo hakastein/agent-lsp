@@ -13,9 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -157,17 +155,19 @@ CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target);
 
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
-	root  string
-	db    *cachedb.DB
-	salt  []byte
-	stubs string // the root of the stubs in php1_files
+	root   string
+	vendor string // Composer vendor-dir relative to root with forward slashes, or ""
+	db     *cachedb.DB
+	salt   []byte
+	stubs  string // the root of the stubs in php1_files
 }
 
 // Open opens the index of root, a directory with a composer.json file or a .git entry, and brings it up to the
 // .php files under root: a file whose size or modification time changed is hashed again, and a content whose facts
-// the cache does not hold is parsed. The stubs are parsed once for a cache. Answers come from the files as they were
-// at Open. logf, if not nil, receives diagnostic lines; they are not a contract.
-func Open(root string, logf func(format string, args ...any)) (*Index, error) {
+// the cache does not hold is parsed. ignore holds extra gitignore lines relative to root, applied after git rules
+// and PHP's Composer vendor-dir rule; nil adds none. The stubs are parsed once for a cache. Answers come from the
+// files as they were at Open. logf, if not nil, receives diagnostic lines; they are not a contract.
+func Open(root string, ignore []string, logf func(format string, args ...any)) (*Index, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -177,6 +177,10 @@ func Open(root string, logf func(format string, args ...any)) (*Index, error) {
 	}
 	if !exists(filepath.Join(root, "composer.json")) && !exists(filepath.Join(root, ".git")) {
 		return nil, fmt.Errorf("php: %s: no composer.json or .git", root)
+	}
+	vendor, err := composerVendorDir(root)
+	if err != nil {
+		return nil, err
 	}
 	s, err := salt()
 	if err != nil {
@@ -190,21 +194,21 @@ func Open(root string, logf func(format string, args ...any)) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix := &Index{root: root, db: db, salt: s, stubs: "stubs:" + stubs.digest}
-	if err := ix.open(stubs, logf); err != nil {
+	ix := &Index{root: root, vendor: vendor, db: db, salt: s, stubs: "stubs:" + stubs.digest}
+	if err := ix.open(stubs, ignore, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
 	}
 	return ix, nil
 }
 
-func (ix *Index) open(stubs stubSet, logf func(string, ...any)) error {
+func (ix *Index) open(stubs stubSet, ignore []string, logf func(string, ...any)) error {
 	n, parsed, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, logf)
 	if err != nil {
 		return err
 	}
 	logf("php: stubs: %d files, %d parsed", n, parsed)
-	paths, err := phpFiles(ix.root, logf)
+	paths, err := phpFiles(ix.root, ignore, ix.vendor, logf)
 	if err != nil {
 		return err
 	}
@@ -224,79 +228,6 @@ func (ix *Index) Close() error {
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
-}
-
-// phpFiles lists the .php files under root, relative, with forward slashes, sorted. Symlinks are followed, to files
-// and to directories, also outside root; a file is named by its path through the symlink. A directory that is
-// already on the way from root to it is not walked again. Only regular files are listed.
-//
-// An entry that cannot be walked is an error: the list would miss files without saying so. Only a broken symlink
-// whose name does not end in .php is skipped: what it pointed at, a file or a directory, cannot be known. A symlink
-// is broken when its target does not exist or its chain of symlinks does not end; any other error of following it
-// is an error.
-func phpFiles(root string, logf func(string, ...any)) ([]string, error) {
-	canonical, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	if err := walkDir(root, "", entries, []string{canonical}, &paths, logf); err != nil {
-		return nil, err
-	}
-	slices.Sort(paths)
-	return paths, nil
-}
-
-// walkDir lists the .php files of the directory dir, whose path relative to the root is rel; chain holds the
-// canonical paths of the directories from the root to dir.
-func walkDir(dir, rel string, entries []fs.DirEntry, chain []string, paths *[]string, logf func(string, ...any)) error {
-	for _, e := range entries {
-		p, r := filepath.Join(dir, e.Name()), path.Join(rel, e.Name())
-		mode := e.Type()
-		if mode&fs.ModeSymlink != 0 {
-			info, err := os.Stat(p) // never opens the target: a named pipe does not block it
-			switch {
-			case err == nil:
-				mode = info.Mode().Type()
-			case broken(err) && !strings.HasSuffix(e.Name(), ".php"):
-				logf("php: skip %s: %v", p, err)
-				continue
-			default:
-				return err
-			}
-		}
-		switch {
-		case mode.IsDir():
-			canonical, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return err
-			}
-			if slices.Contains(chain, canonical) {
-				logf("php: skip %s: a symlink cycle", p)
-				continue
-			}
-			sub, err := os.ReadDir(p)
-			if err != nil {
-				return err
-			}
-			if err := walkDir(p, r, sub, append(chain[:len(chain):len(chain)], canonical), paths, logf); err != nil {
-				return err
-			}
-		case mode.IsRegular() && strings.HasSuffix(e.Name(), ".php"):
-			*paths = append(*paths, r)
-		}
-	}
-	return nil
-}
-
-// broken reports whether err, from following a symlink, says that the symlink leads nowhere: its target does not
-// exist or the chain of symlinks does not end.
-func broken(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errSymlinkLoop)
 }
 
 // stat is the size and the modification time of the file p under the root, through symlinks.
@@ -728,7 +659,7 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 			if n.File, err = stubFile(strings.TrimPrefix(ix.stubs, "stubs:"), p); err != nil {
 				return fmt.Errorf("php: %w", err)
 			}
-		case slices.Contains(strings.Split(p, "/"), "vendor"):
+		case ix.isVendor(p):
 			s.Origin = agentlsp.OriginVendor
 			n.File = ix.path(p)
 		default:
@@ -810,6 +741,11 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 
 // path is the absolute path of the file p of the root.
 func (ix *Index) path(p string) string { return filepath.Join(ix.root, filepath.FromSlash(p)) }
+
+func (ix *Index) isVendor(p string) bool {
+	return ix.vendor != "" && (p == ix.vendor || strings.HasPrefix(p, ix.vendor+"/")) ||
+		slices.Contains(strings.Split(p, "/"), "vendor")
+}
 
 // place is the path of the file of pos relative to the root, with forward slashes, or what makes pos no place in a
 // file of the root (position.Check).

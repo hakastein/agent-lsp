@@ -18,7 +18,7 @@ import (
 	"github.com/hakastein/agent-lsp/golang"
 )
 
-ix, err := golang.Open(root, nil) // root holds go.mod or go.work; for php.Open, composer.json or .git
+ix, err := golang.Open(root, nil) // root holds go.mod or go.work; php.Open(root, ignore, logf) takes composer.json or .git
 if err != nil {
 	return err
 }
@@ -185,8 +185,10 @@ With the edits of both renamings made, the module builds and passes `go vet ./..
 ## PHP
 
 Package `php` answers about the `.php` files of a root: a directory with `composer.json` or `.git` (a checkout or a
-worktree); `Open` does not look above it. Finding the root of a file — the nearest `composer.json` above it, without
-one the top of the git checkout — is left to the program, as the module root of Go is.
+worktree). Finding the root of a file — the nearest `composer.json` above it, without one the top of the git checkout —
+is left to the program, as the module root of Go is. `Open` checks `composer.json` or `.git` in `root` itself, and
+looks above the resolved path of `root` only to find its enclosing git repository (`.git`) and read `.gitignore` files
+from the repository top down to `root`.
 
 - `Definition`, `Symbols` and `Outline` know classes, interfaces, traits, enums, functions, constants (`const` and
   `define('NAME', …)` with a string literal), methods, properties (also promoted constructor parameters) and class
@@ -198,10 +200,12 @@ one the top of the git checkout — is left to the program, as the module root o
   attributes, function calls, constants, and the names of `use` statements. An unqualified function or constant in a
   namespace that no `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop`
   is `Shop\strlen` when that is declared, `strlen` otherwise.
-- Declarations come from the root, its `vendor/` directory and the stubs of the standard library (below); `Origin`
-  is `""`, `"vendor"` or `"std"`. A declaration holds its range from its first attribute, modifier or keyword, its
-  signature (the text up to the body of a class-like or a function, the whole text of a method without a body, the
-  first line of a constant or property) and its doc comment `/** … */` when it ends right before the declaration.
+- Declarations come from the root, its Composer vendor directory (`vendor/` or `config.vendor-dir` in `composer.json`)
+  and the stubs of the standard library (below); `Origin` is `""`, `"vendor"` (for files under the Composer vendor
+  directory or a `vendor` path segment) or `"std"`. A declaration holds its range from its first attribute, modifier
+  or keyword, its signature (the text up to the body of a class-like or a function, the whole text of a method without
+  a body, the first line of a constant or property) and its doc comment `/** … */` when it ends right before the
+  declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
   above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
   resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that
@@ -304,14 +308,39 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
   file. A second worktree or copy of a project reads and hashes its files but parses none that the first had.
 - Answers come from the files as they were at `Open`.
 - Entries not used for 14 days are deleted along the way; damage of the cache file is handled as for Go (above).
+- The walk applies rules in order: git ignore rules, PHP's default rule for the Composer dependency directory, and
+  extra `ignore` lines passed to `Open` (gitignore syntax relative to the root; `nil` adds none).
+  - For a root inside a git repository — nearest `.git` upward from the resolved (canonical) path of `root`, matching
+    git's own check (a `.git` directory with `HEAD`, `objects/` and `refs/` or `reftable/`, or a `.git` file whose
+    `gitdir:` points to a valid git directory; a broken `.git` file encountered upward fails `Open` with its path) —
+    git rules come from `core.excludesFile` (repository config, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` or
+    `~/.config/git/config`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`),
+    `<commondir>/info/exclude`, and `.gitignore` files from the repository top down to each walked directory (including
+    levels above the root). A `.gitignore` that is itself a symlink is not read. If the root lies inside a directory
+    ignored by the enclosing repository, git rules of that repository do not apply (and `Open` logs a diagnostic line);
+    a root outside any git repository likewise has no git rules.
+  - The Composer dependency directory of the root (`vendor/`, or a relative `config.vendor-dir` from `composer.json`)
+    is walked by default even when excluded by git rules; git ignore rules and nested `.git` skipping do not apply
+    inside it. Extra `ignore` rules passed to `Open` apply last and work inside the dependency directory too (for
+    example, `/vendor/` or `/vendor/acme/big/` excludes dependencies, including symlinked vendor directories and
+    Composer path repositories, and `!` re-includes a git-ignored directory).
+  - `.git` entries are never read or walked. Any subdirectory under the root (outside the Composer dependency
+    directory) that is a git repository of its own (a valid `.git` directory or a `.git` file whose `gitdir:` points
+    to a valid git directory — an empty `.git` directory or a broken `.git` file does not stop the walk) is skipped and
+    reported in diagnostics.
 - Symbolic links to files and directories are followed, also outside the root; a file is named by its path through
-  the link, and a directory already on the path from the root is not walked again. Only regular files are read.
-- Skipped on purpose, and only these: an entry that is not a regular file (a named pipe, a socket, a device), a
-  directory already on the path from the root, and a broken symlink whose name does not end in `.php`. A symlink is
-  broken only when its target is missing or its chain of links never ends. Any other entry that cannot be read makes
-  `Open` fail with the path and the OS error: a directory that cannot be listed, an entry that cannot be stat-ed
-  (also a symlink whose target path runs through a regular file or a directory without permission), a `.php` file
-  that cannot be opened or read, a broken `.php` symlink.
+  the link, and ignore rules apply to that path. For git rules a symlink to a directory is a file (`x/` does not
+  exclude it, `x` does); for PHP's Composer vendor-dir rule and caller `ignore` rules it is a directory (`x/` matches
+  it). A symlink target directory outside the root does not contribute its own `.gitignore`, and a directory already on
+  the path from the root is not walked again. Only regular files are read.
+- Skipped on purpose, and only these: ignored entries, `.git` entries, nested repositories, entries that are not
+  regular files (named pipes, sockets, devices), directories already on the path from the root, and broken symlinks
+  whose name does not end in `.php` (or that are ignored). A symlink is broken only when its target is missing or its
+  chain of links never ends. Any other entry or rule file that cannot be read makes `Open` fail with the path and the
+  error: a directory that cannot be listed, an entry that cannot be stat-ed (also a symlink whose target path runs
+  through a regular file or a directory without permission), an unreadable `.gitignore`, git config, `info/exclude`,
+  `commondir` or invalid `composer.json`, a `.php` file that cannot be opened or read, or a non-ignored broken `.php`
+  symlink.
 - The diagnostic lines say how many files of the stubs and of the root there are and how many were parsed.
 
 ### The stubs
@@ -337,24 +366,30 @@ directory (8215 `.php` files), median of three runs:
 The cache file grows to about 61 MB with `laravel/laravel`, its `vendor/` directory and the stubs, and by about 5 MB
 with each next root of the same files, such as a worktree; most of it is declarations with their doc comments.
 
-### The PHP parser
+### Replaced forks
 
-PHP is parsed by a fork of `github.com/VKCOM/php-parser` that `go.mod` puts in place with `replace`. Go applies
-`replace` only in the main module, so a program that imports agent-lsp copies that `replace` line into its own
-`go.mod`:
+PHP uses two forks that `go.mod` puts in place with `replace`. Go applies `replace` only in the main module, so a
+program that imports agent-lsp copies both `replace` lines into its own `go.mod`:
 
 ```
-replace github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203163711-18a1b3420854
+replace (
+	github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203163711-18a1b3420854
+	github.com/go-git/go-git/v6 => github.com/hakastein/go-git/v6 v6.0.0-20261204120950-4eab87ae5321
+)
 ```
 
-Beyond upstream `VKCOM/php-parser`, the fork's `php8` grammar parses: a class named `Enum`, strings with the `b`
-prefix, DNF types (`(A&B)|null`), dynamic class constant fetch (`Foo::{$name}`), typed class constants, property hooks
-(including with default values and on promoted constructor parameters), asymmetric visibility (`private(set)`,
-`protected(set)`, `public(set)`), `new` without parentheses before `->`, `::` and `[`, `readonly` anonymous classes,
-attributes on `const`, reserved words as enum `case` names, and `exit`/`die`/`clone` declarations in the stubs. The
-removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was already a parse error; only the
-recovered tree changes). Without the `replace` line the program is built with the upstream parser, which loses classes
-that use this syntax.
+- **PHP parser** (`github.com/VKCOM/php-parser`): beyond upstream, the fork's `php8` grammar parses a class named
+  `Enum`, strings with the `b` prefix, DNF types (`(A&B)|null`), dynamic class constant fetch (`Foo::{$name}`), typed
+  class constants, property hooks (including with default values and on promoted constructor parameters), asymmetric
+  visibility (`private(set)`, `protected(set)`, `public(set)`), `new` without parentheses before `->`, `::` and `[`,
+  `readonly` anonymous classes, attributes on `const`, reserved words as enum `case` names, and `exit`/`die`/`clone`
+  declarations in the stubs. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was
+  already a parse error; only the recovered tree changes). Without the `replace` line the program is built with the
+  upstream parser, which loses classes that use this syntax.
+- **gitignore matcher** (`github.com/go-git/go-git/v6`): beyond upstream `go-git/v6`, the fork's
+  `plumbing/format/gitignore` matches git's directory-first evaluation, exact-path pattern matching, `[!x]` wildmatch
+  brackets, and trailing segment alignment after `**` (such as `a/**/*` with `!a/b`). Without the `replace` line the
+  program builds with upstream `go-git/v6`, which diverges from git on those patterns.
 
 ## Development
 
