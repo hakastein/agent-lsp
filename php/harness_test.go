@@ -43,17 +43,24 @@ func cache(t *testing.T) {
 // cacheAt makes home the user's home and cache directory for the rest of the test.
 func cacheAt(t *testing.T, home string) {
 	t.Helper()
-	for _, name := range []string{"HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"} {
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA"} {
 		t.Setenv(name, home)
 	}
+	t.Setenv("XDG_CONFIG_HOME", "")
 }
 
 // tryOpen opens the index of root and returns it with the diagnostic lines Open wrote. The index is closed when
 // the test ends.
 func tryOpen(t *testing.T, root string) (*php.Index, string, error) {
 	t.Helper()
+	return tryOpenWith(t, root, nil)
+}
+
+// tryOpenWith opens the index of root with extra ignore lines and returns it with the diagnostic lines Open wrote.
+func tryOpenWith(t *testing.T, root string, ignore []string) (*php.Index, string, error) {
+	t.Helper()
 	var log strings.Builder
-	ix, err := php.Open(root, func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) })
+	ix, err := php.Open(root, ignore, func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) })
 	if err == nil {
 		t.Cleanup(func() { require.NoError(t, ix.Close()) })
 	}
@@ -64,6 +71,14 @@ func tryOpen(t *testing.T, root string) (*php.Index, string, error) {
 func open(t *testing.T, root string) (*php.Index, string) {
 	t.Helper()
 	ix, log, err := tryOpen(t, root)
+	require.NoError(t, err)
+	return ix, log
+}
+
+// openWith is tryOpenWith of an index that must open.
+func openWith(t *testing.T, root string, ignore []string) (*php.Index, string) {
+	t.Helper()
+	ix, log, err := tryOpenWith(t, root, ignore)
 	require.NoError(t, err)
 	return ix, log
 }
