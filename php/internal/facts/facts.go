@@ -36,7 +36,7 @@ type Decl struct {
 	Signature string
 	Doc       string
 	Relations []Relation
-	Callables []CallableParam
+	Params    []Param
 }
 
 // Link is a place that names a declaration by its key: a name of a class, a function or a constant. An unqualified
@@ -77,7 +77,6 @@ func Parse(src []byte) (Facts, []string) {
 		skip:     map[ast.Vertex]bool{},
 		kinds:    map[ast.Vertex]string{},
 		paramDoc: map[ast.Vertex]string{},
-		skipPass: map[ast.Vertex]bool{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
@@ -93,7 +92,6 @@ type collector struct {
 	skip     map[ast.Vertex]bool   // names that name no declaration: namespace names, names of use statements
 	kinds    map[ast.Vertex]string // names of functions and constants; any other name is of a class
 	paramDoc map[ast.Vertex]string // doc comment of the enclosing function/method for each Parameter node
-	skipPass map[ast.Vertex]bool   // Argument nodes of built-ins known not to take the argument by reference
 
 	classes    []classDecl
 	decls      []Decl
@@ -108,6 +106,7 @@ type collector struct {
 
 type classDecl struct {
 	start, end int
+	kind       agentlsp.Kind
 	name       string // "" for an anonymous class
 	parent     string // the key of the class it extends
 	decl       int    // its index in decls, -1 for none
@@ -123,19 +122,29 @@ type member struct {
 type event struct {
 	kind  eventKind
 	at    int
-	end   int    // write: the end of the write
-	name  string // the variable
-	r     recv   // write: what the variable gets
-	param bool   // write: the declared type of a parameter
+	end   int      // write: end of the write; catchBind/varHint: end of the enclosing block
+	after int      // catchBind/varHint: start of the range where the binding applies
+	name  string   // the variable
+	r     recv     // write/catchBind/varHint: what the variable gets
+	guard rawGuard // pass: the call and argument through which the variable was passed
+}
+
+type rawGuard struct {
+	callee  rawCallee
+	argPos  int
+	argName string
+	at      int
 }
 
 type eventKind int
 
 const (
-	write   eventKind = iota // the variable gets a known receiver
-	spoil                    // the variable gets something else or may be rebound
-	pass                     // the variable is passed as an argument: by reference, it may be rebound
-	dynamic                  // any variable of the scope may be rebound
+	write     eventKind = iota // the variable gets a known receiver
+	spoil                      // the variable gets something else or may be rebound
+	pass                       // the variable was passed as a call argument: valid unless parameter is by-reference
+	dynamic                    // any variable of the scope may be rebound
+	catchBind                  // catch (T $e) { ... }: scoped to the catch block
+	varHint                    // inline /** @var T $z */ before a statement: scoped to the block
 )
 
 func (c *collector) facts() Facts {
@@ -202,8 +211,8 @@ func (c *collector) flow() *flow {
 		s.parent = innermost(scopes[:i+1], s.start)
 		for _, u := range s.uses {
 			if u.byRef {
-				s.parent.spoil(u.name)
-				s.spoil(u.name)
+				s.parent.spoil(u.name, s.start)
+				s.spoil(u.name, s.start)
 			} else {
 				s.imports[u.name] = true
 			}
@@ -213,22 +222,29 @@ func (c *collector) flow() *flow {
 		s := innermost(scopes, e.at)
 		switch e.kind {
 		case write:
-			s.assign(e.name, assignment{r: e.r, param: e.param}, e.at, e.end)
+			s.assign(e.name, e.r, e.at, e.end)
 		case spoil:
-			s.spoil(e.name)
+			s.spoil(e.name, e.at)
 		case pass:
-			s.pass(e.name)
+			g := e.guard
+			g.at = e.at
+			s.guard(e.name, g)
 		case dynamic:
 			s.dynamic = true
+		case catchBind:
+			s.catches = append(s.catches, scopedBind{name: e.name, r: e.r, after: e.after, end: e.end})
+		case varHint:
+			s.hints = append(s.hints, scopedBind{name: e.name, r: e.r, after: e.after, end: e.end})
 		}
 	}
-	return &flow{scopes: scopes, busy: map[*binding]bool{}}
+	return &flow{scopes: scopes, busy: map[*binding]bool{}, busyGuard: map[*binding]bool{}}
 }
 
 // flow resolves receivers whose base is a variable by the scopes; with no scopes, no variable is known.
 type flow struct {
-	scopes []*scope
-	busy   map[*binding]bool // bindings being resolved: a write that reads its own variable gives nothing
+	scopes    []*scope
+	busy      map[*binding]bool // bindings being resolved: a write that reads its own variable gives nothing
+	busyGuard map[*binding]bool // bindings whose guards are being resolved: break self-reference like `$x->m($x)`
 }
 
 // final is the receiver r with its variable resolved; empty when it is not known.
@@ -254,6 +270,7 @@ func (f *flow) final(r recv) Receiver {
 		Func:     b.Func,
 		Fallback: b.Fallback,
 		Steps:    append(slices.Clone(b.Steps), r.steps...),
+		Guards:   b.Guards,
 	}
 }
 
@@ -307,6 +324,83 @@ func (c *collector) event(n ast.Vertex, e event) {
 	c.events = append(c.events, e)
 }
 
+// blockHints records inline `/** @var T $z */` comments standing right before statements of stmts, scoped to the
+// enclosing block.
+func (c *collector) blockHints(stmts []ast.Vertex, block *position.Position) {
+	if block == nil {
+		return
+	}
+	for _, st := range stmts {
+		c.stmtHint(st, block.EndPos)
+	}
+}
+
+func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
+	if st == nil {
+		return
+	}
+	p := st.GetPosition()
+	if p == nil {
+		return
+	}
+	doc := c.doc(p.StartPos)
+	if doc == "" {
+		return
+	}
+	selfClass := c.classKeyAt(p.StartPos)
+	for _, tag := range docVarTags(doc) {
+		cs := classesOf(c.types(nil, tag.typ, p.StartPos), selfClass)
+		if len(cs) == 0 {
+			continue
+		}
+		c.events = append(c.events, event{
+			kind:  varHint,
+			at:    p.StartPos,
+			after: p.StartPos,
+			end:   blockEnd,
+			name:  tag.name,
+			r:     recv{classes: cs},
+		})
+	}
+}
+
+func (c *collector) StmtStmtList(n *ast.StmtStmtList) { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtTry(n *ast.StmtTry)           { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtFinally(n *ast.StmtFinally)   { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtCase(n *ast.StmtCase)         { c.blockHints(n.Stmts, n.Position) }
+func (c *collector) StmtDefault(n *ast.StmtDefault)   { c.blockHints(n.Stmts, n.Position) }
+
+func (c *collector) StmtIf(n *ast.StmtIf) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+func (c *collector) StmtElse(n *ast.StmtElse) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+func (c *collector) StmtElseIf(n *ast.StmtElseIf) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+func (c *collector) StmtFor(n *ast.StmtFor) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+func (c *collector) StmtWhile(n *ast.StmtWhile) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+func (c *collector) StmtDo(n *ast.StmtDo) {
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
+}
+
 // The traversal visits a node before its children: a namespace statement before the code it covers.
 func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 	name := ""
@@ -318,6 +412,9 @@ func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 }
 
 func (c *collector) StmtClass(n *ast.StmtClass) {
+	if len(n.Args) > 0 {
+		c.callGuards(rawCallee{}, false, n.Args)
+	}
 	var extends []ast.Vertex
 	if n.Extends != nil {
 		extends = []ast.Vertex{n.Extends}
@@ -336,8 +433,13 @@ func (c *collector) StmtTrait(n *ast.StmtTrait) {
 }
 
 func (c *collector) StmtEnum(n *ast.StmtEnum) {
-	c.class(n, n.Name, agentlsp.KindEnum, startOf(n.OpenCurlyBracketTkn),
-		c.relations(RelImplements, n.Implements, n.Position))
+	rels := c.relations(RelImplements, n.Implements, n.Position)
+	if n.Type != nil {
+		rels = append(rels, Relation{Kind: RelImplements, Target: classKey("BackedEnum")})
+	} else {
+		rels = append(rels, Relation{Kind: RelImplements, Target: classKey("UnitEnum")})
+	}
+	c.class(n, n.Name, agentlsp.KindEnum, startOf(n.OpenCurlyBracketTkn), rels)
 }
 
 // class records a class-like with the classes and interfaces it extends and implements; the traits it uses come
@@ -348,7 +450,7 @@ func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, bod
 		c.noPosition = true
 		return
 	}
-	decl := classDecl{start: p.StartPos, end: p.EndPos, decl: -1}
+	decl := classDecl{start: p.StartPos, end: p.EndPos, kind: kind, decl: -1}
 	if kind == agentlsp.KindClass && len(rels) > 0 && rels[0].Kind == RelExtends {
 		decl.parent = rels[0].Target
 	}
@@ -385,6 +487,15 @@ func (c *collector) setParamDoc(params []ast.Vertex, doc string) {
 	}
 }
 
+func hasModifier(mods []ast.Vertex, want string) bool {
+	for _, m := range mods {
+		if strings.EqualFold(identName(m), want) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 	body := -1 // a method without a body: its signature is its whole text
 	if n.Position != nil {
@@ -395,7 +506,10 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 	}
 	if d := c.member(agentlsp.KindMethod, n.Name, n, body); d != nil {
 		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
-		d.Callables = callableParams(n.Params, d.Doc)
+		if hasModifier(n.Modifiers, "abstract") {
+			d.Relations = append(d.Relations, Relation{Kind: RelAbstract})
+		}
+		d.Params = declParams(n.Params, d.Doc)
 		c.setParamDoc(n.Params, d.Doc)
 	}
 	c.scope(n, &scope{})
@@ -405,11 +519,12 @@ func (c *collector) StmtFunction(n *ast.StmtFunction) {
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))
 		d.Relations = c.types(n.ReturnType, docType(d.Doc, "return", ""), n.Position.StartPos)
-		d.Callables = callableParams(n.Params, d.Doc)
+		d.Params = declParams(n.Params, d.Doc)
 		c.decls = append(c.decls, d)
 		c.setParamDoc(n.Params, d.Doc)
 	}
 	c.scope(n, &scope{})
+	c.blockHints(n.Stmts, n.Position)
 }
 
 func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) { c.scope(n, &scope{arrow: true}) }
@@ -422,6 +537,7 @@ func (c *collector) ExprClosure(n *ast.ExprClosure) {
 		}
 	}
 	c.scope(n, s)
+	c.blockHints(n.Stmts, n.Position)
 }
 
 func (c *collector) scope(n ast.Vertex, s *scope) {
@@ -441,8 +557,9 @@ func (c *collector) ExprAssign(n *ast.ExprAssign) {
 		return
 	}
 	r := c.recv(n.Expr)
-	// `/** @var T $x */` right before the assignment states what it gives.
-	if cs := classesOf(c.types(nil, docType(c.doc(n.Position.StartPos), "var", name), n.Position.StartPos)); len(cs) > 0 {
+	// `/** @var T $x */` or `/** @var T */` right before the assignment states what it gives.
+	if cs := classesOf(c.types(nil, docType(c.doc(n.Position.StartPos), "var", name), n.Position.StartPos),
+		c.classKeyAt(n.Position.StartPos)); len(cs) > 0 {
 		r = recv{classes: cs}
 	}
 	if r.known() {
@@ -478,11 +595,13 @@ func (c *collector) ExprPostDec(n *ast.ExprPostDec)                   { c.spoilT
 func (c *collector) StmtStaticVar(n *ast.StmtStaticVar)               { c.spoilTarget(n.Var) }
 
 func (c *collector) StmtCatch(n *ast.StmtCatch) {
+	c.blockHints(n.Stmts, n.Position)
 	if n.Var == nil {
 		return
 	}
 	name := variable(n.Var)
-	if name == "" || n.Position == nil {
+	vp := n.Var.GetPosition()
+	if name == "" || n.Position == nil || vp == nil {
 		c.spoilTarget(n.Var)
 		return
 	}
@@ -496,24 +615,16 @@ func (c *collector) StmtCatch(n *ast.StmtCatch) {
 		c.spoilTarget(n.Var)
 		return
 	}
-	// Record the write on n.Var so its end offset precedes the catch body `{ ... }`.
-	c.event(n.Var, event{kind: write, name: name, r: recv{classes: classes}})
-}
-
-// A variable passed directly as an argument may be passed by reference: without the callee's signature it may be
-// rebound. Array literals pass elements by value unless prefixed with `&`, which ExprArrayItem handles.
-func (c *collector) Argument(n *ast.Argument) {
-	if c.skipPass[n] {
-		return
-	}
-	e := unbracket(n.Expr)
-	if n.AmpersandTkn != nil {
-		c.spoilTarget(e)
-		return
-	}
-	if v := variable(e); v != "" {
-		c.event(e, event{kind: pass, name: v})
-	}
+	r := recv{classes: classes}
+	c.event(n.Var, event{kind: write, name: name, r: r})
+	c.events = append(c.events, event{
+		kind:  catchBind,
+		at:    vp.StartPos,
+		after: vp.EndPos,
+		end:   n.Position.EndPos,
+		name:  name,
+		r:     r,
+	})
 }
 
 func (c *collector) ExprArrayItem(n *ast.ExprArrayItem) {
@@ -525,6 +636,9 @@ func (c *collector) ExprArrayItem(n *ast.ExprArrayItem) {
 func (c *collector) StmtForeach(n *ast.StmtForeach) {
 	c.spoilTarget(n.Key)
 	c.spoilTarget(n.Var)
+	if _, list := n.Stmt.(*ast.StmtStmtList); !list && n.Position != nil {
+		c.stmtHint(n.Stmt, n.Position.EndPos)
+	}
 }
 
 func (c *collector) StmtGlobal(n *ast.StmtGlobal) {
@@ -553,6 +667,45 @@ func (c *collector) ExprIncludeOnce(n *ast.ExprIncludeOnce) { c.event(n, event{k
 func (c *collector) ExprRequire(n *ast.ExprRequire)         { c.event(n, event{kind: dynamic}) }
 func (c *collector) ExprRequireOnce(n *ast.ExprRequireOnce) { c.event(n, event{kind: dynamic}) }
 
+// callGuards records a pass guard for each plain variable argument `$x` (not `...$x`, not `$x->p`, not `$x[0]`);
+// when the callee or positional index is unknown, the variable is spoiled.
+func (c *collector) callGuards(callee rawCallee, hasCallee bool, args []ast.Vertex) {
+	spread := false
+	for i, a := range args {
+		arg, ok := a.(*ast.Argument)
+		if !ok {
+			continue
+		}
+		if arg.VariadicTkn != nil {
+			spread = true
+			continue
+		}
+		e := unbracket(arg.Expr)
+		v := variable(e)
+		if v == "" {
+			continue
+		}
+		if arg.AmpersandTkn != nil || !hasCallee {
+			c.event(e, event{kind: spoil, name: v})
+			continue
+		}
+		if arg.Name != nil {
+			argName := identName(arg.Name)
+			if argName == "" {
+				c.event(e, event{kind: spoil, name: v})
+				continue
+			}
+			c.event(e, event{kind: pass, name: v, guard: rawGuard{callee: callee, argPos: -1, argName: argName}})
+			continue
+		}
+		if spread {
+			c.event(e, event{kind: spoil, name: v})
+			continue
+		}
+		c.event(e, event{kind: pass, name: v, guard: rawGuard{callee: callee, argPos: i}})
+	}
+}
+
 // extract, and parse_str or mb_parse_str with one argument, write variables of the current scope by names taken
 // from data. define declares a constant. method_exists and property_exists name a member of their first argument.
 func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
@@ -569,11 +722,14 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	case *ast.NameRelative:
 		parts = f.Parts
 	default:
-		return // PHP refuses to call these functions dynamically
-	}
-	if len(parts) == 0 {
+		c.callGuards(rawCallee{}, false, n.Args)
 		return
 	}
+	if len(parts) == 0 {
+		c.callGuards(rawCallee{}, false, n.Args)
+		return
+	}
+	skipCandidates := false
 	if part, ok := parts[len(parts)-1].(*ast.NamePart); ok {
 		switch strings.ToLower(string(part.Value)) {
 		case "extract":
@@ -585,25 +741,32 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 		case "define":
 			if len(parts) == 1 {
 				c.define(n)
-				return
+				skipCandidates = true
 			}
 		case "method_exists":
 			if unqualOrGlobal {
 				c.memberExists(MemberMethod, n.Args)
-				return
+				skipCandidates = true
 			}
 		case "property_exists":
 			if unqualOrGlobal {
 				c.memberExists(MemberProperty, n.Args)
-				return
+				skipCandidates = true
 			}
 		}
 	}
 	if len(n.Args) == 0 {
 		return
 	}
-	if key, fallback := c.functionRef(n.Function); key != "" {
-		c.callCandidates(rawCallee{fn: key, fallback: fallback}, n.Args)
+	key, fallback := c.resolveName(n.Function, functionRef)
+	if key == "" {
+		c.callGuards(rawCallee{}, false, n.Args)
+		return
+	}
+	callee := rawCallee{fn: key, fallback: fallback}
+	c.callGuards(callee, true, n.Args)
+	if !skipCandidates {
+		c.callCandidates(callee, n.Args)
 	}
 }
 
@@ -612,8 +775,12 @@ func (c *collector) ExprNew(n *ast.ExprNew) {
 		return
 	}
 	if cls := c.classKeyOf(n.Class, n.Position); cls != "" {
-		c.callCandidates(rawCallee{r: recv{classes: []string{cls}}, method: "__construct"}, n.Args)
+		callee := rawCallee{r: recv{classes: []string{cls}}, method: "__construct"}
+		c.callGuards(callee, true, n.Args)
+		c.callCandidates(callee, n.Args)
+		return
 	}
+	c.callGuards(rawCallee{}, false, n.Args)
 }
 
 func (c *collector) ExprConstFetch(n *ast.ExprConstFetch) { c.kinds[n.Const] = constRef }
@@ -707,6 +874,8 @@ type scope struct {
 	imports    map[string]bool // a closure sees the variables of its parent it imports by value with `use`
 	dynamic    bool            // something in the scope may write any of its variables
 	vars       map[string]*binding
+	catches    []scopedBind
+	hints      []scopedBind
 }
 
 type closureUse struct {
@@ -714,41 +883,50 @@ type closureUse struct {
 	byRef bool
 }
 
+// scopedBind is a catch or inline `@var` binding valid for uses of name in [after, end).
+type scopedBind struct {
+	name       string
+	r          recv
+	after, end int
+}
+
 // binding is what the scope's writes say about a variable.
 type binding struct {
-	writes []assignment
-	first  int  // the start of the first write
-	after  int  // the variable holds what its writes give only after this byte offset: the end of the first write
-	bad    bool // some write gives an unknown receiver, or the variable may be rebound
-	passed bool // the variable is passed as an argument
+	writes   []recv
+	writePos []int      // start offset of every write or spoil in this scope
+	guards   []rawGuard // calls that received the variable as an argument
+	first    int        // the start of the first write
+	after    int        // the variable holds what its writes give only after this byte offset: the end of the first write
+	bad      bool       // some write gives an unknown receiver, or the variable may be rebound
 }
 
-// assignment is what a write gives a variable; a parameter's declared type is not unbound by passing the variable.
-type assignment struct {
-	r     recv
-	param bool
-}
-
-func (s *scope) assign(name string, w assignment, at, end int) {
-	b, ok := s.vars[name]
-	if !ok {
-		b = &binding{first: at, after: end}
-		s.vars[name] = b
-	}
-	b.writes = append(b.writes, w)
-	if at < b.first {
+func (s *scope) assign(name string, r recv, at, end int) {
+	b := s.binding(name)
+	if len(b.writes) == 0 {
+		b.first, b.after = at, end
+	} else if at < b.first {
 		b.first, b.after = at, end
 	}
+	b.writes = append(b.writes, r)
+	b.writePos = append(b.writePos, at)
 }
 
-func (s *scope) spoil(name string) {
+func (s *scope) spoil(name string, at int) {
 	if name == "" {
 		return
 	}
-	s.binding(name).bad = true
+	b := s.binding(name)
+	b.bad = true
+	b.writePos = append(b.writePos, at)
 }
 
-func (s *scope) pass(name string) { s.binding(name).passed = true }
+func (s *scope) guard(name string, g rawGuard) {
+	if name == "" {
+		return
+	}
+	b := s.binding(name)
+	b.guards = append(b.guards, g)
+}
 
 func (s *scope) binding(name string) *binding {
 	b, ok := s.vars[name]
@@ -759,34 +937,110 @@ func (s *scope) binding(name string) *binding {
 	return b
 }
 
+func (b *binding) hasWriteIn(lo, hi int, strictLo bool) bool {
+	if b == nil {
+		return false
+	}
+	for _, pos := range b.writePos {
+		if (pos > lo || !strictLo && pos == lo) && pos < hi {
+			return true
+		}
+	}
+	return false
+}
+
+func innermostBind(binds []scopedBind, name string, at int) *scopedBind {
+	var best *scopedBind
+	for i := range binds {
+		b := &binds[i]
+		if b.name == name && b.after <= at && at < b.end && (best == nil || b.after >= best.after) {
+			best = b
+		}
+	}
+	return best
+}
+
+func hasGuard(guards []Guard, g Guard) bool {
+	want := g.String()
+	for _, existing := range guards {
+		if existing.String() == want {
+			return true
+		}
+	}
+	return false
+}
+
 // typeOf is the receiver of variable name at byte offset at, resolved by f; empty when it is not known. An opaque
 // scope (the file's top level, a class-like body or promoted property hooks) never knows a variable.
 func (s *scope) typeOf(f *flow, name string, at int) Receiver {
 	if s.opaque || s.dynamic {
 		return Receiver{}
 	}
-	b, ok := s.vars[name]
-	if !ok {
-		if s.parent != nil && (s.arrow || s.imports[name]) {
-			return s.parent.typeOf(f, name, at)
+	b := s.vars[name]
+	var base Receiver
+	var guardList []rawGuard
+	switch {
+	case innermostBind(s.hints, name, at) != nil && !b.hasWriteIn(innermostBind(s.hints, name, at).after, at, true):
+		base = f.final(innermostBind(s.hints, name, at).r)
+		if b != nil {
+			guardList = b.guards
 		}
-		return Receiver{}
-	}
-	declared := len(b.writes) == 1 && b.writes[0].param
-	if b.bad || at < b.after || b.passed && !declared || f.busy[b] {
-		return Receiver{}
-	}
-	f.busy[b] = true
-	defer delete(f.busy, b)
-	var out Receiver
-	var encoded string
-	for i, w := range b.writes {
-		r := f.final(w.r)
-		enc := r.String()
-		if enc == "" || i > 0 && enc != encoded {
+	case innermostBind(s.catches, name, at) != nil && !b.hasWriteIn(innermostBind(s.catches, name, at).after, innermostBind(s.catches, name, at).end, false):
+		cb := innermostBind(s.catches, name, at)
+		base = f.final(cb.r)
+		if b != nil {
+			for _, g := range b.guards {
+				if cb.after <= g.at && g.at < cb.end {
+					guardList = append(guardList, g)
+				}
+			}
+		}
+	case b == nil || len(b.writes) == 0 && !b.bad:
+		if s.parent != nil && (s.arrow || s.imports[name]) {
+			base = s.parent.typeOf(f, name, at)
+			if b != nil {
+				guardList = b.guards
+			}
+		}
+	default:
+		if b.bad || at < b.after || f.busy[b] {
 			return Receiver{}
 		}
-		out, encoded = r, enc
+		f.busy[b] = true
+		var encoded string
+		for i, w := range b.writes {
+			r := f.final(w)
+			enc := r.String()
+			if enc == "" || i > 0 && enc != encoded {
+				delete(f.busy, b)
+				return Receiver{}
+			}
+			base, encoded = r, enc
+		}
+		delete(f.busy, b)
+		guardList = b.guards
 	}
-	return out
+	if base.Empty() || len(guardList) == 0 {
+		return base
+	}
+	if b != nil && f.busyGuard[b] {
+		return base
+	}
+	if b != nil {
+		f.busyGuard[b] = true
+		defer delete(f.busyGuard, b)
+	}
+	guards := slices.Clone(base.Guards)
+	for _, rg := range guardList {
+		callee, ok := f.callee(rg.callee)
+		if !ok {
+			return Receiver{}
+		}
+		g := Guard{Callee: callee, ArgPos: rg.argPos, ArgName: rg.argName}
+		if !hasGuard(guards, g) {
+			guards = append(guards, g)
+		}
+	}
+	base.Guards = guards
+	return base
 }

@@ -204,10 +204,11 @@ one the top of the git checkout — is left to the program, as the module root o
   first line of a constant or property) and its doc comment `/** … */` when it ends right before the declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
   above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
-  resolve to it (including `method_exists`/`property_exists`), and the callback arguments that resolve to it. For a
-  class-like, `Implementations` holds the class-likes of the root (`vendor/` included) that extend, implement or use
-  it, also through others; for a member, the members of the same kind and name that those class-likes declare: its
-  overrides and implementations. Places that cannot be resolved are not returned.
+  resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that
+  resolve to it. For a class-like, `Implementations` holds the class-likes of the root (`vendor/` included) that
+  extend, implement or use it, also through others; for a member, the members of the same kind and name that those
+  class-likes declare or bring in from traits: its overrides and implementations. Places that cannot be resolved are
+  not returned.
 - `Symbols` takes a bare name (`Cart`, `add`), a name in its class (`Cart::add`) or in its namespace (`Shop\Cart`,
   `\Shop\Cart::add`); a bare name matches the last segment of every qualified name. Names compare as PHP compares
   them: case-insensitively but for constants and properties. It searches the root, `vendor/` and the stubs (Go
@@ -220,17 +221,20 @@ An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::creat
 through its receiver:
 
 - `new Cart()` and a class name before `::`; `$this`, `self` and `static` name the class-like around the access (also
-  inside property hooks), `parent` its parent; an anonymous class and a dynamic class or member name (`$x->$m()`,
-  `Foo::$m()`, `Foo::{$n}`) give nothing.
+  inside property hooks), `parent` its parent; `clone $c` takes the receiver of `$c`; an anonymous class and a dynamic
+  class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
 - A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
 - A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
-  property.
+  property, `::CASE` the type of the class constant or enum case (enums implicitly implement `UnitEnum` /
+  `BackedEnum`, so `Suit::from()` resolves through the stubs).
 - A variable inside a function, method or closure body where every write to it in that body gives the same receiver,
   the first write comes before the access and nothing can bind the variable to another value. A write is an assignment
-  of an expression with a receiver, or of any expression right after `/** @var Cart $cart */`, a typed parameter (also
-  typed by `@param`), or a `catch (A|B $e)` variable; a write that reads its own variable (`$q = $q->where()`) gives
-  nothing. An arrow function sees the variables of its parent; a closure sees those it imports with `use` by value.
-  Such a variable is known when, following the chain of arrow functions and `use` captures outward, it comes from a
+  of an expression with a receiver, or of any expression right after `/** @var Cart $cart */`, or a typed parameter
+  (also typed by `@param`); a write that reads its own variable (`$q = $q->where()`) gives nothing. Inside a
+  `catch (A|B $e) { ... }` block, `$e` has that `catch`'s types for the block unless overwritten inside it. An inline
+  `/** @var Cart $z */` before any statement in a block gives `$z` that type in the block until a later write. An
+  arrow function sees the variables of its parent; a closure sees those it imports with `use` by value. Such a
+  variable is known when, following the chain of arrow functions and `use` captures outward, it comes from a
   function, method or closure body where it is known; a chain that reaches the top level of the file or a class-like
   body gives an unknown variable.
 - A variable at the top level of a file or in a class-like body outside a method, function or closure (such as a
@@ -241,29 +245,33 @@ through its receiver:
   case-sensitive) is never known in any scope.
 - Any other write makes the variable unknown: an assignment of an expression without a receiver, a compound
   assignment, `++`/`--`, an untyped parameter, `foreach` (also by reference), `list(...)` and `[...]` destructuring
-  (also with keys), `global`, `static`, `unset`, a reference (`$y = &$x`, `use (&$x)`), and passing it directly as an
-  argument (the parameter may be by reference) — except a typed parameter nothing else writes and the first argument
-  of `method_exists`/`property_exists`. A method call on the variable itself and passing it inside an array literal
-  without `&` (`[$x, 'm']`) do not.
+  (also with keys), `global`, `static`, `unset`, a reference (`$y = &$x`, `use (&$x)`).
+- Passing a plain variable `$x` (not `...$x`, `$x->p`, `$x[0]`) as a call argument attaches a guard checked at query
+  time against the callee's declarations (root, `vendor/` and stubs): `$x` keeps its type only if the callee resolves
+  (or is a declared class with no `__construct`) and the matching parameter (including `&...$a`) is not by-reference;
+  an unresolved callee (`$f($x)`, `__call`, undeclared function) or a by-reference parameter makes `$x` unknown (typed
+  parameters included). A method call on the variable itself and passing it inside an array literal without `&`
+  (`[$x, 'm']`) do not.
 - Every variable of the body is unknown when the body has `$$name` or `${...}` (also in `global $$name`), `extract`,
   `eval`, `include`, `include_once`, `require`, `require_once`, or `parse_str` or `mb_parse_str` with one argument.
 - A type is the classes of the native type (`?Cart`, unions, intersections, DNF) or of PHPDoc (`@return`, `@var`,
   `@param`): PHPDoc when it names a class, the native type otherwise. A generic class in PHPDoc counts without its
-  parameters; arrays and scalars are no classes. `static` and `$this` are the class of the receiver.
-- The member is looked up as PHP does: in the class-like, then in its traits, its parents and its interfaces; the
-  first one found is the answer. The lookup runs at the question over the declarations of the root, `vendor/` and the
-  stubs, so an edit of a parent changes the answer without parsing its subclasses.
+  parameters; arrays and scalars are no classes. `static`, `$this`, and `self` in a trait are the class of the
+  receiver.
+- The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
+  parents and its interfaces; concrete declarations take precedence over abstract ones (an abstract trait method does
+  not hide an inherited concrete method). The lookup runs at the question over the declarations of the root, `vendor/`
+  and the stubs, so an edit of a parent changes the answer without parsing its subclasses.
 - String literals are resolved only as callbacks or in `method_exists`/`property_exists`:
-  - an argument of a call whose resolved parameter has type `callable` (native `callable`, `?callable`, union, or
-    PHPDoc `@param` `callable`, `callable(…): …`, `callable-string`; `\Closure` is not counted), matched by position
-    (before any `...$args`) or case-sensitive argument name: `'func'` (function), `'Foo::m'` and `['Foo', 'm']`
-    (class and method), `[Foo::class, 'm']` and `[$obj, 'm']` (method). String names ignore `namespace` and `use`
-    (leading `\` is stripped); `Foo::class` resolves by `use`.
+  - an argument of a call whose resolved parameter has type `callable` (native `callable`, `?callable`, union,
+    variadic `callable ...$cbs`, or PHPDoc `@param` `callable`, `callable(…): …`, `callable-string`; `\Closure` is not
+    counted), matched by position (before any `...$args`) or case-sensitive argument name: `'func'` (function),
+    `'Foo::m'` and `['Foo', 'm']` (class and method), `[Foo::class, 'm']` and `[$obj, 'm']` (method). String names
+    ignore `namespace` and `use` (leading `\` is stripped); `Foo::class` resolves by `use`.
   - unqualified or global `method_exists(X, 'm')` and `property_exists(X, 'p')`, where `X` is an expression,
     `Foo::class` or a class-name string.
 - Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
-  `instanceof`, `Closure::bind`, `new Cart()` as a use of `Cart::__construct`, trait methods implementing interfaces,
-  and strings outside callbacks.
+  `instanceof`, `Closure::bind`, `new Cart()` as a use of `Cart::__construct`, and strings outside callbacks.
 
 These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md) (in Russian).
 

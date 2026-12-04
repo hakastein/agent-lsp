@@ -98,7 +98,7 @@ func executableSum() ([sha256.Size]byte, error) {
 //
 // php1_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
-// php1_facts names the facts of a content extracted by a salt; php1_decls, php1_relations, php1_callables,
+// php1_facts names the facts of a content extracted by a salt; php1_decls, php1_relations, php1_params,
 // php1_links, php1_members and php1_candidates are those facts, deleted with their row of php1_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php1_files (
@@ -137,11 +137,12 @@ CREATE TABLE IF NOT EXISTS php1_members (
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS php1_members_facts ON php1_members (facts, sl);
 CREATE INDEX IF NOT EXISTS php1_members_lname ON php1_members (lname);
-CREATE TABLE IF NOT EXISTS php1_callables (
+CREATE TABLE IF NOT EXISTS php1_params (
 	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
-	key TEXT NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_callables_facts ON php1_callables (facts);
-CREATE INDEX IF NOT EXISTS php1_callables_key ON php1_callables (key);
+	key TEXT NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL,
+	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php1_params_facts ON php1_params (facts);
+CREATE INDEX IF NOT EXISTS php1_params_key ON php1_params (key);
 CREATE TABLE IF NOT EXISTS php1_candidates (
 	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
 	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL,
@@ -150,7 +151,7 @@ CREATE TABLE IF NOT EXISTS php1_candidates (
 	csl INTEGER NOT NULL, csc INTEGER NOT NULL, cel INTEGER NOT NULL, cec INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS php1_candidates_facts ON php1_candidates (facts);
 CREATE INDEX IF NOT EXISTS php1_candidates_lname ON php1_candidates (lname);
-CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target) WHERE target != '';
+CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target);
 `
 
 // Index is the index of the .php files under one root and of the stubs.
@@ -486,11 +487,12 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		return err
 	}
 	defer rel.Close()
-	callable, err := tx.Prepare(`INSERT INTO php1_callables (facts, key, pos, name) VALUES (?, ?, ?, ?)`)
+	param, err := tx.Prepare(`INSERT INTO php1_params (facts, key, pos, name, callable, byref, variadic)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
-	defer callable.Close()
+	defer param.Close()
 	for _, d := range f.Decls {
 		n, r := d.NameRange, d.Range
 		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container,
@@ -503,8 +505,8 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 				return err
 			}
 		}
-		for _, c := range d.Callables {
-			if _, err := callable.Exec(id, d.Key, c.Pos, c.Name); err != nil {
+		for _, p := range d.Params {
+			if _, err := param.Exec(id, d.Key, p.Pos, p.Name, p.Callable, p.ByRef, p.Variadic); err != nil {
 				return err
 			}
 		}
@@ -768,10 +770,13 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 	}
 	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php1_members t ON t.facts = x.id WHERE `+at,
 		args...)
-	var accesses [][3]string
+	type memberAccess struct {
+		kind, name, receiver string
+	}
+	var accesses []memberAccess
 	if err := scanRows(rows, err, func() error {
-		var a [3]string
-		if err := rows.Scan(&a[0], &a[1], &a[2]); err != nil {
+		var a memberAccess
+		if err := rows.Scan(&a.kind, &a.name, &a.receiver); err != nil {
 			return err
 		}
 		accesses = append(accesses, a)
@@ -781,7 +786,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 	}
 	var keys []string
 	for _, a := range accesses {
-		for _, k := range r.targets(a[0], a[1], a[2]) {
+		for _, k := range r.targets(a.kind, a.name, a.receiver) {
 			if !slices.Contains(keys, k) {
 				keys = append(keys, k)
 			}

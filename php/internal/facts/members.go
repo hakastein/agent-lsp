@@ -3,6 +3,7 @@ package facts
 import (
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/VKCOM/php-parser/pkg/ast"
@@ -11,39 +12,109 @@ import (
 	agentlsp "github.com/hakastein/agent-lsp"
 )
 
-// Relation ties a declaration to a class-like: a class-like to the traits it uses, the classes or interfaces it
-// extends and the interfaces it implements; a function or method to the classes it returns; a property to the
-// classes of its type. Target is the key of the class-like, or Static: the class of the receiver.
+// Relation ties a declaration to a class-like or records trait adaptation / abstractness: a class-like to the traits
+// it uses, the classes or interfaces it extends, the interfaces it implements, and its trait insteadof/as rules; a
+// function or method to the classes it returns (and RelAbstract when abstract); a property or class constant to the
+// classes of its type. Target is the key of the class-like, Static (the class of the receiver), a member key
+// (RelTraitExclude), or a TraitAlias value (RelTraitAlias).
 type Relation struct {
-	Kind   string // RelTrait, RelExtends, RelImplements or RelType
+	Kind   string // RelTrait, RelExtends, RelImplements, RelType, RelAbstract, RelTraitExclude or RelTraitAlias
 	Target string
 }
 
 // The kinds of relations.
 const (
-	RelTrait      = "t"
-	RelExtends    = "e"
-	RelImplements = "i"
-	RelType       = "r"
+	RelTrait        = "t"
+	RelExtends      = "e"
+	RelImplements   = "i"
+	RelType         = "r"
+	RelAbstract     = "b"
+	RelTraitExclude = "x"
+	RelTraitAlias   = "a"
 )
 
-// Static is the target of a type that is the class of the receiver: `static`, and `$this` in PHPDoc.
+// Static is the target of a type that is the class of the receiver: `static`, `$this` in PHPDoc, and `self` in a
+// trait.
 const Static = "static"
 
-// Step is one member access in a receiver chain: a method call (its return type) or a property fetch (its type).
+// TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original
+// method name (lower case). ParseTraitAlias decodes it.
+func TraitAlias(alias, trait, orig string) string {
+	alias, orig = strings.ToLower(alias), strings.ToLower(orig)
+	if trait == "" {
+		return alias + "=" + orig
+	}
+	return alias + "=" + MemberKey(MemberMethod, trait, orig)
+}
+
+// ParseTraitAlias decodes a RelTraitAlias target written by TraitAlias.
+func ParseTraitAlias(target string) (alias, trait, orig string) {
+	alias, rhs, ok := strings.Cut(target, "=")
+	if !ok {
+		return "", "", ""
+	}
+	if IsMemberKey(rhs) {
+		_, trait, orig = SplitMemberKey(rhs)
+		return alias, trait, orig
+	}
+	return alias, "", rhs
+}
+
+// Step is one member access in a receiver chain: a method call (its return type), a property fetch (its type), or a
+// class constant / enum case fetch (its type).
 type Step struct {
-	Kind string // MemberMethod or MemberProperty
+	Kind string // MemberMethod, MemberProperty or MemberConst
 	Name string // lower case for MemberMethod
+}
+
+// Guard is a condition on a variable receiver: the variable was passed as argument ArgPos (or named ArgName) to
+// Callee, so the receiver holds only when Callee resolves and that parameter is not by-reference.
+type Guard struct {
+	Callee  Callee
+	ArgPos  int    // 0-based for positional arguments, -1 for named arguments
+	ArgName string // non-empty for named arguments
+}
+
+func (g Guard) String() string {
+	cs := g.Callee.String()
+	if cs == "" {
+		return ""
+	}
+	if g.ArgName != "" {
+		return cs + "@" + g.ArgName
+	}
+	return cs + "#" + strconv.Itoa(g.ArgPos)
+}
+
+func parseGuard(s string) (Guard, bool) {
+	closeIdx := strings.LastIndexByte(s, ']')
+	sep := strings.LastIndexAny(s, "#@")
+	if sep <= closeIdx || sep <= 0 || sep+1 >= len(s) {
+		return Guard{}, false
+	}
+	callee := ParseCallee(s[:sep])
+	if callee.Func == "" && callee.Method == "" {
+		return Guard{}, false
+	}
+	if s[sep] == '@' {
+		return Guard{Callee: callee, ArgPos: -1, ArgName: s[sep+1:]}, true
+	}
+	pos, err := strconv.Atoi(s[sep+1:])
+	if err != nil || pos < 0 {
+		return Guard{}, false
+	}
+	return Guard{Callee: callee, ArgPos: pos}, true
 }
 
 // Receiver is what a file knows of the value a member is accessed on: either the keys of class-likes (Classes) or a
 // function whose return type gives them (Func, with optional Fallback for an unqualified call in a namespace),
-// followed by member steps along a chain.
+// followed by member steps along a chain and any pass-by-reference guards on variables along the way.
 type Receiver struct {
 	Classes  []string
 	Func     string
 	Fallback string
 	Steps    []Step
+	Guards   []Guard
 }
 
 // Empty reports whether r names no base class or function.
@@ -70,6 +141,16 @@ func (r Receiver) String() string {
 		b.WriteByte(':')
 		b.WriteString(s.Name)
 	}
+	if len(r.Guards) > 0 {
+		b.WriteByte('[')
+		for i, g := range r.Guards {
+			if i > 0 {
+				b.WriteByte(';')
+			}
+			b.WriteString(g.String())
+		}
+		b.WriteByte(']')
+	}
 	return b.String()
 }
 
@@ -78,7 +159,11 @@ func ParseReceiver(s string) Receiver {
 	if s == "" {
 		return Receiver{}
 	}
-	parts := strings.Split(s, " ")
+	head, guardBody := s, ""
+	if open := strings.IndexByte(s, '['); open >= 0 && strings.HasSuffix(s, "]") {
+		head, guardBody = s[:open], s[open+1:len(s)-1]
+	}
+	parts := strings.Split(head, " ")
 	base := strings.Split(parts[0], "|")
 	var r Receiver
 	if strings.HasPrefix(base[0], "f:") {
@@ -94,7 +179,36 @@ func ParseReceiver(s string) Receiver {
 			r.Steps = append(r.Steps, Step{Kind: kind, Name: name})
 		}
 	}
+	if guardBody != "" {
+		for _, part := range splitGuards(guardBody) {
+			if g, ok := parseGuard(part); ok {
+				r.Guards = append(r.Guards, g)
+			}
+		}
+	}
 	return r
+}
+
+func splitGuards(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, s[start:])
+	return out
 }
 
 // Member is a place that names a member of a class-like: a method, a property or a class constant after `->`, `?->`
@@ -208,17 +322,31 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv) {
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 	r := c.recv(n.Var)
 	c.memberSite(MemberMethod, n.Method, r)
-	if name := identName(n.Method); name != "" && len(n.Args) > 0 && r.known() {
-		c.callCandidates(rawCallee{r: r, method: strings.ToLower(name)}, n.Args)
+	if len(n.Args) == 0 {
+		return
 	}
+	if name := identName(n.Method); name != "" && r.known() {
+		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		c.callGuards(callee, true, n.Args)
+		c.callCandidates(callee, n.Args)
+		return
+	}
+	c.callGuards(rawCallee{}, false, n.Args)
 }
 
 func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 	r := c.recv(n.Var)
 	c.memberSite(MemberMethod, n.Method, r)
-	if name := identName(n.Method); name != "" && len(n.Args) > 0 && r.known() {
-		c.callCandidates(rawCallee{r: r, method: strings.ToLower(name)}, n.Args)
+	if len(n.Args) == 0 {
+		return
 	}
+	if name := identName(n.Method); name != "" && r.known() {
+		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		c.callGuards(callee, true, n.Args)
+		c.callCandidates(callee, n.Args)
+		return
+	}
+	c.callGuards(rawCallee{}, false, n.Args)
 }
 
 func (c *collector) ExprPropertyFetch(n *ast.ExprPropertyFetch) {
@@ -232,9 +360,16 @@ func (c *collector) ExprNullsafePropertyFetch(n *ast.ExprNullsafePropertyFetch) 
 func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 	r := c.staticRecv(n.Class, n.Position)
 	c.memberSite(MemberMethod, n.Call, r)
-	if name := identName(n.Call); name != "" && len(n.Args) > 0 && r.known() {
-		c.callCandidates(rawCallee{r: r, method: strings.ToLower(name)}, n.Args)
+	if len(n.Args) == 0 {
+		return
 	}
+	if name := identName(n.Call); name != "" && r.known() {
+		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		c.callGuards(callee, true, n.Args)
+		c.callCandidates(callee, n.Args)
+		return
+	}
+	c.callGuards(rawCallee{}, false, n.Args)
 }
 
 func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
@@ -267,6 +402,8 @@ func (c *collector) recv(e ast.Vertex) recv {
 	switch n := unbracket(e).(type) {
 	case *ast.ExprNew:
 		return recv{classes: classList(c.classKeyOf(n.Class, n.Position))}
+	case *ast.ExprClone:
+		return c.recv(n.Expr)
 	case *ast.ExprVariable:
 		if n.Position == nil {
 			return recv{}
@@ -278,7 +415,7 @@ func (c *collector) recv(e ast.Vertex) recv {
 			return recv{v: v, at: n.Position.StartPos}
 		}
 	case *ast.ExprFunctionCall:
-		if key, fallback := c.functionRef(n.Function); key != "" {
+		if key, fallback := c.resolveName(n.Function, functionRef); key != "" {
 			return recv{fn: key, fallback: fallback}
 		}
 	case *ast.ExprMethodCall:
@@ -293,6 +430,11 @@ func (c *collector) recv(e ast.Vertex) recv {
 		return c.staticRecv(n.Class, n.Position).step(MemberMethod, identName(n.Call))
 	case *ast.ExprStaticPropertyFetch:
 		return c.staticRecv(n.Class, n.Position).step(MemberProperty, staticPropName(n.Prop))
+	case *ast.ExprClassConstFetch:
+		name := identName(n.Const)
+		if name != "" && !strings.EqualFold(name, "class") {
+			return c.staticRecv(n.Class, n.Position).step(MemberConst, name)
+		}
 	}
 	return recv{}
 }
@@ -327,38 +469,6 @@ func (c *collector) classOrRecv(e ast.Vertex) recv {
 		return recv{}
 	}
 	return c.recv(e)
-}
-
-// functionRef resolves a function name in a call to its key and optional global fallback.
-func (c *collector) functionRef(n ast.Vertex) (key, fallback string) {
-	var parts []ast.Vertex
-	var plain bool
-	switch f := n.(type) {
-	case *ast.Name:
-		parts, plain = f.Parts, true
-	case *ast.NameFullyQualified:
-		parts = f.Parts
-	case *ast.NameRelative:
-		parts = f.Parts
-	default:
-		return "", ""
-	}
-	if len(parts) == 0 {
-		return "", ""
-	}
-	fqn, err := c.ns.ResolveName(n, functionRef)
-	if err != nil {
-		return "", ""
-	}
-	key = functionKey(fqn)
-	if plain && len(parts) == 1 && c.ns.Namespace != "" {
-		if part, ok := parts[0].(*ast.NamePart); ok {
-			if _, err := c.ns.ResolveAlias(n, functionRef); err != nil {
-				fallback = functionKey(string(part.Value))
-			}
-		}
-	}
-	return key, fallback
 }
 
 // classKeyOf is the key of the class-like a name in the code at p names: self and static name the class-like
@@ -413,6 +523,11 @@ func (c *collector) classKeyAt(at int) string {
 	return ""
 }
 
+func (c *collector) inTrait(at int) bool {
+	k := c.classDeclAt(at)
+	return k != nil && k.kind == agentlsp.KindTrait
+}
+
 // types is the type a declaration states for a value at the byte offset at: the class-likes of its PHPDoc type doc
 // when that names any, otherwise those of its native type.
 func (c *collector) types(native ast.Vertex, doc string, at int) []Relation {
@@ -427,12 +542,16 @@ func (c *collector) types(native ast.Vertex, doc string, at int) []Relation {
 	return out
 }
 
-// classesOf is the class-like keys of types, excluding Static.
-func classesOf(types []Relation) []string {
+// classesOf is the class-like keys of types, mapping Static to selfClass when inside a class-like.
+func classesOf(types []Relation, selfClass string) []string {
 	var keys []string
 	for _, t := range types {
-		if t.Target != Static {
-			keys = append(keys, t.Target)
+		target := t.Target
+		if target == Static {
+			target = selfClass
+		}
+		if target != "" && !slices.Contains(keys, target) {
+			keys = append(keys, target)
 		}
 	}
 	return keys
@@ -454,9 +573,27 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 			out = append(out, c.nativeTypes(t, at)...)
 		}
 		return out
-	case *ast.Identifier: // `static`
-		if strings.EqualFold(string(n.Value), "static") {
+	case *ast.Identifier: // `static` or `self`
+		switch strings.ToLower(string(n.Value)) {
+		case "static":
 			return []string{Static}
+		case "self":
+			if c.inTrait(at) {
+				return []string{Static}
+			}
+		}
+	case *ast.Name:
+		if len(n.Parts) == 1 {
+			if part, ok := n.Parts[0].(*ast.NamePart); ok {
+				switch strings.ToLower(string(part.Value)) {
+				case "static":
+					return []string{Static}
+				case "self":
+					if c.inTrait(at) {
+						return []string{Static}
+					}
+				}
+			}
 		}
 	}
 	if k := c.classKeyOf(v, &position.Position{StartPos: at}); k != "" {
@@ -465,9 +602,37 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 	return nil
 }
 
+type docVarTag struct {
+	typ, name string
+}
+
+// docVarTags returns every `@var T $name` tag in doc that names a variable.
+func docVarTags(doc string) []docVarTag {
+	var out []docVarTag
+	forEachDocTag(doc, "var", func(typ, name string) bool {
+		if name != "" {
+			out = append(out, docVarTag{typ: typ, name: name})
+		}
+		return true
+	})
+	return out
+}
+
 // docType returns the type text of the first tag of doc (return, var or param) for the variable name: a tag without
 // a variable fits any name, and any tag fits the name "".
 func docType(doc, tag, name string) string {
+	found := ""
+	forEachDocTag(doc, tag, func(typ, v string) bool {
+		if v == "" || name == "" || v == name {
+			found = typ
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func forEachDocTag(doc, tag string, fn func(typ, name string) bool) {
 	for i := 0; i < len(doc); i++ {
 		if doc[i] != '@' || (i > 0 && isIdentChar(doc[i-1])) {
 			continue
@@ -484,12 +649,10 @@ func docType(doc, tag, name string) string {
 		if typ == "" {
 			continue
 		}
-		v := scanDocVar(doc, end)
-		if v == "" || name == "" || v == name {
-			return typ
+		if !fn(typ, scanDocVar(doc, end)) {
+			return
 		}
 	}
-	return ""
 }
 
 // scanDocType scans one PHPDoc type expression starting at start, keeping balanced brackets and callable return
@@ -629,8 +792,8 @@ var docScalars = map[string]bool{"resource": true, "scalar": true, "numeric": tr
 	"double": true, "list": true, "number": true}
 
 // docTypes is the class-likes of a PHPDoc type at the byte offset at: each class of a union or an intersection, a
-// generic class without its parameters, Static for `static` and `$this`. Arrays, scalars and names that are not
-// names of classes are none.
+// generic class without its parameters, Static for `static`, `$this`, and `self` in a trait. Arrays, scalars and
+// names that are not names of classes are none.
 func (c *collector) docTypes(text string, at int) []string {
 	if text == "" {
 		return nil
@@ -642,7 +805,7 @@ func (c *collector) docTypes(text string, at int) []string {
 			t = t[:i]
 		}
 		lower := strings.ToLower(t)
-		if lower == "$this" || lower == "static" {
+		if lower == "$this" || lower == "static" || (lower == "self" && c.inTrait(at)) {
 			out = append(out, Static)
 			continue
 		}
@@ -719,8 +882,8 @@ func (c *collector) Parameter(n *ast.Parameter) {
 	if len(n.Modifiers) > 0 {
 		c.property(n.Var, n, types)
 	}
-	if cs := classesOf(types); len(cs) > 0 {
-		c.event(n, event{kind: write, name: name, r: recv{classes: cs}, param: true})
+	if cs := classesOf(types, c.classKeyAt(p.StartPos)); len(cs) > 0 {
+		c.event(n, event{kind: write, name: name, r: recv{classes: cs}})
 	} else {
 		c.spoilTarget(n.Var)
 	}
@@ -734,9 +897,37 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 	if k == nil || k.decl < 0 {
 		return
 	}
+	rels := &c.decls[k.decl].Relations
 	for _, t := range n.Traits {
 		if key := c.classKeyOf(t, n.Position); key != "" {
-			c.decls[k.decl].Relations = append(c.decls[k.decl].Relations, Relation{Kind: RelTrait, Target: key})
+			*rels = append(*rels, Relation{Kind: RelTrait, Target: key})
+		}
+	}
+	for _, a := range n.Adaptations {
+		switch ad := a.(type) {
+		case *ast.StmtTraitUsePrecedence:
+			method := identName(ad.Method)
+			if method == "" {
+				continue
+			}
+			for _, ex := range ad.Insteadof {
+				if exKey := c.classKeyOf(ex, ad.Position); exKey != "" {
+					*rels = append(*rels, Relation{Kind: RelTraitExclude, Target: MemberKey(MemberMethod, exKey, method)})
+				}
+			}
+		case *ast.StmtTraitUseAlias:
+			alias, orig := identName(ad.Alias), identName(ad.Method)
+			if alias == "" || orig == "" {
+				continue
+			}
+			traitKey := ""
+			if ad.Trait != nil {
+				traitKey = c.classKeyOf(ad.Trait, ad.Position)
+				if traitKey == "" {
+					continue
+				}
+			}
+			*rels = append(*rels, Relation{Kind: RelTraitAlias, Target: TraitAlias(alias, traitKey, orig)})
 		}
 	}
 }

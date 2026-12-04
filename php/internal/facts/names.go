@@ -137,14 +137,34 @@ func (c *collector) StmtConstList(n *ast.StmtConstList) {
 }
 
 func (c *collector) StmtClassConstList(n *ast.StmtClassConstList) {
+	var docRels []Relation
+	if p := n.GetPosition(); p != nil {
+		docRels = c.types(nil, docType(c.doc(p.StartPos), "var", ""), p.StartPos)
+	}
 	for _, k := range n.Consts {
 		if k, ok := k.(*ast.StmtConstant); ok {
-			c.member(agentlsp.KindClassConst, k.Name, n, -1)
+			if d := c.member(agentlsp.KindClassConst, k.Name, n, -1); d != nil {
+				if len(docRels) > 0 {
+					d.Relations = docRels
+				} else if k.Expr != nil {
+					if r := c.recv(k.Expr); len(r.classes) > 0 && len(r.steps) == 0 {
+						for _, cls := range r.classes {
+							d.Relations = append(d.Relations, Relation{Kind: RelType, Target: cls})
+						}
+					}
+				}
+			}
 		}
 	}
 }
 
-func (c *collector) EnumCase(n *ast.EnumCase) { c.member(agentlsp.KindClassConst, n.Name, n, -1) }
+func (c *collector) EnumCase(n *ast.EnumCase) {
+	if d := c.member(agentlsp.KindClassConst, n.Name, n, -1); d != nil && n.Position != nil {
+		if cls := c.classKeyAt(n.Position.StartPos); cls != "" {
+			d.Relations = []Relation{{Kind: RelType, Target: cls}}
+		}
+	}
+}
 
 // define declares the constant its first argument names when that is a string literal.
 func (c *collector) define(n *ast.ExprFunctionCall) {
@@ -221,36 +241,61 @@ func useKind(typ ast.Vertex) string {
 	return classRef
 }
 
-func (c *collector) NameName(n *ast.Name)                         { c.name(n, n.Parts) }
-func (c *collector) NameFullyQualified(n *ast.NameFullyQualified) { c.name(n, n.Parts) }
-func (c *collector) NameRelative(n *ast.NameRelative)             { c.name(n, n.Parts) }
+func (c *collector) NameName(n *ast.Name)                         { c.name(n) }
+func (c *collector) NameFullyQualified(n *ast.NameFullyQualified) { c.name(n) }
+func (c *collector) NameRelative(n *ast.NameRelative)             { c.name(n) }
 
-// name records a name in the code as a link to a class, or to a function or a constant where a call or a
-// constant fetch has marked it so. An unqualified name of a function or a constant that no use statement imports
-// falls back to the global name.
-func (c *collector) name(n ast.Vertex, parts []ast.Vertex) {
-	p := n.GetPosition()
-	if c.skip[n] || p == nil || len(parts) == 0 {
-		return
+// resolveName resolves a name vertex of kind (classRef, functionRef or constRef) by the namespace and use
+// statements, returning its key and, for an unqualified non-imported function or constant in a namespace, its
+// global fallback key.
+func (c *collector) resolveName(n ast.Vertex, kind string) (key, fallback string) {
+	var parts []ast.Vertex
+	var plain bool
+	switch nm := n.(type) {
+	case *ast.Name:
+		parts, plain = nm.Parts, true
+	case *ast.NameFullyQualified:
+		parts = nm.Parts
+	case *ast.NameRelative:
+		parts = nm.Parts
+	default:
+		return "", ""
 	}
-	kind := c.kinds[n]
-	_, plain := n.(*ast.Name)
+	if len(parts) == 0 {
+		return "", ""
+	}
 	single := ""
-	if part, ok := parts[0].(*ast.NamePart); ok && plain && len(parts) == 1 {
-		single = string(part.Value)
+	if plain && len(parts) == 1 {
+		if part, ok := parts[0].(*ast.NamePart); ok {
+			single = string(part.Value)
+		}
 	}
 	if reserved[kind][strings.ToLower(single)] {
-		return
+		return "", ""
 	}
 	fqn, err := c.ns.ResolveName(n, kind)
 	if err != nil {
-		return
+		return "", ""
 	}
-	link := Link{Key: keyOf(kind, fqn), Name: c.lines.span(p)}
+	key = keyOf(kind, fqn)
 	if single != "" && kind != classRef && c.ns.Namespace != "" {
 		if _, err := c.ns.ResolveAlias(n, kind); err != nil {
-			link.Fallback = keyOf(kind, single)
+			fallback = keyOf(kind, single)
 		}
 	}
-	c.links = append(c.links, link)
+	return key, fallback
+}
+
+// name records a name in the code as a link to a class, or to a function or a constant where a call or a
+// constant fetch has marked it so.
+func (c *collector) name(n ast.Vertex) {
+	p := n.GetPosition()
+	if c.skip[n] || p == nil {
+		return
+	}
+	key, fallback := c.resolveName(n, c.kinds[n])
+	if key == "" {
+		return
+	}
+	c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: c.lines.span(p)})
 }

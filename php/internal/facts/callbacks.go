@@ -9,10 +9,13 @@ import (
 	"github.com/VKCOM/php-parser/pkg/position"
 )
 
-// CallableParam is a parameter of a function or method whose native or PHPDoc type includes callable.
-type CallableParam struct {
-	Pos  int
-	Name string
+// Param is a parameter of a function or method with flags that matter at query time.
+type Param struct {
+	Pos      int
+	Name     string
+	Callable bool
+	ByRef    bool
+	Variadic bool
 }
 
 // Callee is the function or method a call invokes: either Func (with optional Fallback for an unqualified call in a
@@ -99,16 +102,24 @@ var (
 	qualifiedIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
 
-func callableParams(params []ast.Vertex, doc string) []CallableParam {
-	var out []CallableParam
+func declParams(params []ast.Vertex, doc string) []Param {
+	var out []Param
 	for i, p := range params {
 		param, ok := p.(*ast.Parameter)
 		if !ok {
 			continue
 		}
 		name := variable(param.Var)
-		if nativeIsCallable(param.Type) || (name != "" && docIsCallable(docType(doc, "param", name))) {
-			out = append(out, CallableParam{Pos: i, Name: name})
+		callable := nativeIsCallable(param.Type) || (name != "" && docIsCallable(docType(doc, "param", name)))
+		byRef := param.AmpersandTkn != nil
+		if callable || byRef {
+			out = append(out, Param{
+				Pos:      i,
+				Name:     name,
+				Callable: callable,
+				ByRef:    byRef,
+				Variadic: param.VariadicTkn != nil,
+			})
 		}
 	}
 	return out
@@ -170,7 +181,6 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 	if !ok || !identifier.MatchString(raw) {
 		return
 	}
-	c.skipPass[arg0] = true
 	c.sites = append(c.sites, site{
 		kind: kind,
 		name: raw,

@@ -9,13 +9,16 @@ import (
 var (
 	rebindCartAdd   = place{"src/Shop/Cart.php", "add(string $sku): void"}
 	rebindResolving = []place{
+		{"src/functions.php", "add('function-argument')"},
+		{"src/functions.php", "add('new-argument')"},
 		{"src/functions.php", "add('plain')"},
 		{"src/functions.php", "add('mutated')"},
 	}
 )
 
-// A variable holds `new X` only when nothing in the program can bind it to another value: a call on it that
-// something else may rebind has no definition.
+// A variable holds `new X` only when nothing in its scope may rebind it: passing it to a by-reference parameter
+// (also in the stubs) or an undeclared callee makes it unknown; a declared by-value parameter or a class without a
+// constructor keeps its type.
 func TestRebindableVariableIsUnknown(t *testing.T) {
 	cache(t)
 	root := newRoot(t, "rebind")
@@ -30,9 +33,9 @@ func TestRebindableVariableIsUnknown(t *testing.T) {
 		{"$GLOBALS in another function", place{"src/top.php", "add('globals')"}, nil},
 		{"by-reference parameter", place{"src/functions.php", "add('by-reference')"}, nil},
 		{"by-reference parameter of a builtin", place{"src/functions.php", "add('builtin')"}, nil},
-		{"argument of a function", place{"src/functions.php", "add('function-argument')"}, nil},
+		{"argument of a function", place{"src/functions.php", "add('function-argument')"}, []place{rebindCartAdd}},
 		{"argument of a method", place{"src/functions.php", "add('method-argument')"}, nil},
-		{"argument of new", place{"src/functions.php", "add('new-argument')"}, nil},
+		{"argument of new", place{"src/functions.php", "add('new-argument')"}, []place{rebindCartAdd}},
 		{"variable variable", place{"src/functions.php", "add('variable-variable')"}, nil},
 		{"extract", place{"src/functions.php", "add('extract')"}, nil},
 		{"include", place{"src/functions.php", "add('include')"}, nil},

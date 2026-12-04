@@ -18,8 +18,9 @@ type resolver struct {
 	err       error
 	declared  map[string]bool
 	relations map[string][]facts.Relation
-	callables map[string][]facts.CallableParam
+	params    map[string][]facts.Param
 	receivers map[string][]string
+	resolving map[string]bool
 }
 
 func (ix *Index) resolver() *resolver {
@@ -27,8 +28,9 @@ func (ix *Index) resolver() *resolver {
 		ix:        ix,
 		declared:  map[string]bool{},
 		relations: map[string][]facts.Relation{},
-		callables: map[string][]facts.CallableParam{},
+		params:    map[string][]facts.Param{},
 		receivers: map[string][]string{},
+		resolving: map[string]bool{},
 	}
 }
 
@@ -66,24 +68,33 @@ func (r *resolver) rels(key string) []facts.Relation {
 	return rels
 }
 
-// callableParams is the callable parameters of the declarations with key in the root and the stubs.
-func (r *resolver) callableParams(key string) []facts.CallableParam {
-	if ps, seen := r.callables[key]; seen || r.err != nil {
+func (r *resolver) isAbstract(key string) bool {
+	for _, rel := range r.rels(key) {
+		if rel.Kind == facts.RelAbstract {
+			return true
+		}
+	}
+	return false
+}
+
+// declParams is the flagged parameters (callable or by-ref) of the declarations with key in the root and the stubs.
+func (r *resolver) declParams(key string) []facts.Param {
+	if ps, seen := r.params[key]; seen || r.err != nil {
 		return ps
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name FROM php1_callables t
+	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic FROM php1_params t
 		JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
 		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
-	var ps []facts.CallableParam
+	var ps []facts.Param
 	r.fail(scanRows(rows, err, func() error {
-		var p facts.CallableParam
-		if err := rows.Scan(&p.Pos, &p.Name); err != nil {
+		var p facts.Param
+		if err := rows.Scan(&p.Pos, &p.Name, &p.Callable, &p.ByRef, &p.Variadic); err != nil {
 			return err
 		}
 		ps = append(ps, p)
 		return nil
 	}))
-	r.callables[key] = ps
+	r.params[key] = ps
 	return ps
 }
 
@@ -94,36 +105,131 @@ func (r *resolver) fail(err error) {
 }
 
 // member is the key of the member of the kind with the name that the class-like class has: its own, or the first
-// found in its traits, then its parents, then its interfaces, as PHP finds it; "" for none.
+// concrete one found in its traits (honoring insteadof and as), then its parents, then its interfaces, falling back
+// to an abstract declaration if no concrete one exists; "" for none.
 func (r *resolver) member(class, kind, name string, seen map[string]bool) string {
-	if seen[class] {
+	visit := class + "\x00" + strings.ToLower(name)
+	if seen[visit] {
 		return ""
 	}
-	seen[class] = true
+	seen[visit] = true
+	fallback := ""
+	take := func(key string) bool {
+		if key == "" {
+			return false
+		}
+		if kind == facts.MemberMethod && r.isAbstract(key) {
+			if fallback == "" {
+				fallback = key
+			}
+			return false
+		}
+		return true
+	}
 	if key := facts.MemberKey(kind, class, name); r.isDeclared(key) {
+		if take(key) {
+			return key
+		}
+	}
+	if key := r.traitMember(class, kind, name, seen); take(key) {
 		return key
 	}
 	rels := r.rels(class)
-	for _, via := range []string{facts.RelTrait, facts.RelExtends, facts.RelImplements} {
+	for _, via := range []string{facts.RelExtends, facts.RelImplements} {
 		for _, rel := range rels {
 			if rel.Kind != via {
 				continue
 			}
-			if key := r.member(rel.Target, kind, name, seen); key != "" {
+			if key := r.member(rel.Target, kind, name, seen); take(key) {
 				return key
 			}
 		}
 	}
-	return ""
+	return fallback
+}
+
+// traitMember finds a member of kind with name supplied to class by its traits (honoring insteadof and as).
+// Concrete methods take precedence over abstract ones; returns "" when no trait supplies the member.
+func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) string {
+	rels := r.rels(class)
+	lname := strings.ToLower(name)
+	fallback := ""
+	take := func(key string) bool {
+		if key == "" {
+			return false
+		}
+		if kind == facts.MemberMethod && r.isAbstract(key) {
+			if fallback == "" {
+				fallback = key
+			}
+			return false
+		}
+		return true
+	}
+	if kind == facts.MemberMethod {
+		for _, rel := range rels {
+			if rel.Kind != facts.RelTraitAlias {
+				continue
+			}
+			alias, trait, orig := facts.ParseTraitAlias(rel.Target)
+			if alias != lname {
+				continue
+			}
+			if trait != "" {
+				if key := r.member(trait, kind, orig, seen); take(key) {
+					return key
+				}
+			} else if orig != lname {
+				if key := r.traitMember(class, kind, orig, seen); take(key) {
+					return key
+				}
+			}
+		}
+	}
+	var excluded map[string]bool
+	if kind == facts.MemberMethod {
+		for _, rel := range rels {
+			if rel.Kind != facts.RelTraitExclude {
+				continue
+			}
+			if _, tr, m := facts.SplitMemberKey(rel.Target); m == lname {
+				if excluded == nil {
+					excluded = map[string]bool{}
+				}
+				excluded[tr] = true
+			}
+		}
+	}
+	for _, rel := range rels {
+		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
+			continue
+		}
+		if key := r.member(rel.Target, kind, name, seen); take(key) {
+			return key
+		}
+	}
+	return fallback
 }
 
 // classes is the keys of the class-likes an encoded facts.Receiver names: its base class-likes or function return
-// type, followed through each step by the type of the member the step names.
+// type, followed through each step by the type of the member the step names. Every pass guard on the receiver must
+// hold; re-entry on the same receiver breaks recursion as unknown.
 func (r *resolver) classes(raw string) []string {
 	if cs, seen := r.receivers[raw]; seen {
 		return cs
 	}
+	if r.resolving[raw] {
+		return nil
+	}
+	r.resolving[raw] = true
+	defer delete(r.resolving, raw)
 	rec := facts.ParseReceiver(raw)
+	for _, g := range rec.Guards {
+		if !r.guardOK(g) {
+			r.receivers[raw] = nil
+			return nil
+		}
+	}
 	var cs []string
 	if rec.Func != "" {
 		fn := rec.Func
@@ -164,6 +270,41 @@ func (r *resolver) classes(raw string) []string {
 	return cs
 }
 
+// guardOK reports whether g's callee resolves to declared target(s) and none of them takes argument (ArgPos/ArgName)
+// by reference. A declared class with no __construct in its hierarchy has no constructor parameters.
+func (r *resolver) guardOK(g facts.Guard) bool {
+	if g.Callee.Method == "" {
+		if g.Callee.Func == "" {
+			return false
+		}
+		fn := g.Callee.Func
+		if !r.isDeclared(fn) {
+			if g.Callee.Fallback == "" || !r.isDeclared(g.Callee.Fallback) {
+				return false
+			}
+			fn = g.Callee.Fallback
+		}
+		return !r.paramMatches(fn, g.ArgPos, g.ArgName, func(p facts.Param) bool { return p.ByRef })
+	}
+	cs := r.classes(g.Callee.Receiver.String())
+	if len(cs) == 0 {
+		return false
+	}
+	for _, c := range cs {
+		key := r.member(c, facts.MemberMethod, g.Callee.Method, map[string]bool{})
+		if key == "" {
+			if g.Callee.Method == "__construct" && r.isDeclared(c) {
+				continue
+			}
+			return false
+		}
+		if r.paramMatches(key, g.ArgPos, g.ArgName, func(p facts.Param) bool { return p.ByRef }) {
+			return false
+		}
+	}
+	return true
+}
+
 // targets is the keys of the members an access of the kind with the name on the encoded receiver names; none when
 // the receiver is not known or no class-like of it has the member.
 func (r *resolver) targets(kind, name, receiver string) []string {
@@ -183,6 +324,7 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 // argName) accepts a callable.
 func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string) bool {
 	callee := facts.ParseCallee(rawCallee)
+	isCallable := func(p facts.Param) bool { return p.Callable }
 	if callee.Method == "" {
 		if callee.Func == "" {
 			return false
@@ -191,23 +333,26 @@ func (r *resolver) isCallableArg(rawCallee string, argPos int, argName string) b
 		if !r.isDeclared(fn) && callee.Fallback != "" {
 			fn = callee.Fallback
 		}
-		return r.hasCallableParam(fn, argPos, argName)
+		return r.paramMatches(fn, argPos, argName, isCallable)
 	}
 	for _, key := range r.targets(facts.MemberMethod, callee.Method, callee.Receiver.String()) {
-		if r.hasCallableParam(key, argPos, argName) {
+		if r.paramMatches(key, argPos, argName, isCallable) {
 			return true
 		}
 	}
 	return false
 }
 
-func (r *resolver) hasCallableParam(key string, argPos int, argName string) bool {
-	for _, p := range r.callableParams(key) {
+func (r *resolver) paramMatches(key string, argPos int, argName string, flag func(facts.Param) bool) bool {
+	for _, p := range r.declParams(key) {
+		if !flag(p) {
+			continue
+		}
 		if argName != "" {
 			if p.Name == argName {
 				return true
 			}
-		} else if p.Pos == argPos {
+		} else if p.Pos == argPos || p.Variadic && argPos >= p.Pos {
 			return true
 		}
 	}
@@ -222,8 +367,8 @@ func (r *resolver) subtypes(class string) []string {
 	for len(queue) > 0 && r.err == nil {
 		rows, err := r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
 			JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-			WHERE t.target = ?1 AND t.kind != ?2 AND x.salt = ?3 AND f.root IN (?4, ?5)`,
-			queue[0], facts.RelType, r.ix.salt, r.ix.root, r.ix.stubs)
+			WHERE t.target = ?1 AND t.kind IN (?2, ?3, ?4) AND x.salt = ?5 AND f.root IN (?6, ?7)`,
+			queue[0], facts.RelTrait, facts.RelExtends, facts.RelImplements, r.ix.salt, r.ix.root, r.ix.stubs)
 		queue = queue[1:]
 		r.fail(scanRows(rows, err, func() error {
 			var key string
@@ -239,20 +384,48 @@ func (r *resolver) subtypes(class string) []string {
 	return out
 }
 
+func (r *resolver) isTraitExcluded(class, memberKey string) bool {
+	for _, rel := range r.rels(class) {
+		if rel.Kind == facts.RelTraitExclude && rel.Target == memberKey {
+			return true
+		}
+	}
+	return false
+}
+
 // implementations is the declarations under the root that implement or override the symbol with the key: for a
 // class-like, the class-likes that extend, implement or use it, also through others; for a member, the members with
-// its name those class-likes declare.
+// its name those class-likes declare or bring in from traits.
 func (r *resolver) implementations(key string) []agentlsp.Location {
 	kind, class, name := "", key, ""
 	if facts.IsMemberKey(key) {
 		kind, class, name = facts.SplitMemberKey(key)
 	}
-	var out []agentlsp.Location
+	var implKeys []string
 	for _, sub := range r.subtypes(class) {
+		implKey := sub
 		if kind != "" {
-			sub = facts.MemberKey(kind, sub, name)
+			own := facts.MemberKey(kind, sub, name)
+			switch {
+			case r.isDeclared(own):
+				implKey = own
+			case !r.isTraitExcluded(sub, key):
+				tr := r.traitMember(sub, kind, name, map[string]bool{})
+				if tr == "" || kind == facts.MemberMethod && r.isAbstract(tr) {
+					continue
+				}
+				implKey = tr
+			default:
+				continue
+			}
 		}
-		syms, err := r.ix.symbols(`d.key = ?`, sub)
+		if implKey != key && !slices.Contains(implKeys, implKey) {
+			implKeys = append(implKeys, implKey)
+		}
+	}
+	var out []agentlsp.Location
+	for _, implKey := range implKeys {
+		syms, err := r.ix.symbols(`d.key = ?`, implKey)
 		r.fail(err)
 		for _, s := range syms {
 			if s.Origin != agentlsp.OriginStd {
@@ -263,28 +436,54 @@ func (r *resolver) implementations(key string) []agentlsp.Location {
 	return out
 }
 
+// methodNames is the lower-case names under which the method key may be called: its own name and any trait aliases
+// in subtypes of its class-like.
+func (r *resolver) methodNames(key string) []string {
+	_, class, name := facts.SplitMemberKey(key)
+	lname := strings.ToLower(name)
+	names := []string{lname}
+	for _, sub := range r.subtypes(class) {
+		for _, rel := range r.rels(sub) {
+			if rel.Kind != facts.RelTraitAlias {
+				continue
+			}
+			alias, _, orig := facts.ParseTraitAlias(rel.Target)
+			if orig == lname && alias != "" && !slices.Contains(names, alias) {
+				names = append(names, alias)
+			}
+		}
+	}
+	return names
+}
+
 // members adds to refs.Uses the accesses under the root that resolve to the member with key.
 func (r *resolver) members(key string, refs *agentlsp.References) {
 	kind, _, name := facts.SplitMemberKey(key)
-	rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php1_members m
-		JOIN php1_facts x ON x.id = m.facts JOIN php1_files f ON f.hash = x.hash
-		WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, strings.ToLower(name), r.ix.salt, r.ix.root)
+	lnames := []string{strings.ToLower(name)}
+	if kind == facts.MemberMethod {
+		lnames = r.methodNames(key)
+	}
 	type access struct {
 		kind, name, receiver string
 		at                   agentlsp.Location
 	}
 	var found []access
-	r.fail(scanRows(rows, err, func() error {
-		var a access
-		var p string
-		l := &a.at
-		if err := rows.Scan(&p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-			return err
-		}
-		l.File = r.ix.path(p)
-		found = append(found, a)
-		return nil
-	}))
+	for _, lname := range lnames {
+		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php1_members m
+			JOIN php1_facts x ON x.id = m.facts JOIN php1_files f ON f.hash = x.hash
+			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
+		r.fail(scanRows(rows, err, func() error {
+			var a access
+			var p string
+			l := &a.at
+			if err := rows.Scan(&p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+				return err
+			}
+			l.File = r.ix.path(p)
+			found = append(found, a)
+			return nil
+		}))
+	}
 	for _, a := range found {
 		if a.kind != kind || kind != facts.MemberMethod && a.name != name {
 			continue
@@ -350,67 +549,34 @@ func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, err
 
 // candidateUses adds to refs.Uses the callback arguments under the root that resolve to key.
 func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
+	var where, cols, kindArg string
+	var filters []string
+	checkTargets := false
+	switch {
+	case facts.IsFunctionKey(key):
+		where, cols, kindArg, filters = `t.target = ?1 AND t.kind = ?2`, `t.sl, t.sc, t.el, t.ec`, facts.CandFunc, []string{key}
+	case facts.IsClassKey(key):
+		where, cols, kindArg, filters = `t.target = ?1 AND t.kind = ?2`, `t.csl, t.csc, t.cel, t.cec`, facts.CandClassMethod, []string{key}
+	case facts.IsMemberKey(key):
+		kind, _, _ := facts.SplitMemberKey(key)
+		if kind != facts.MemberMethod {
+			return
+		}
+		where, cols, kindArg, filters = `t.lname = ?1 AND t.kind != ?2`, `t.sl, t.sc, t.el, t.ec`, facts.CandFunc, r.methodNames(key)
+		checkTargets = true
+	default:
+		return
+	}
 	type candUse struct {
 		callee, argName, name, receiver string
 		argPos                          int
 		at                              agentlsp.Location
 	}
-	switch {
-	case facts.IsFunctionKey(key):
-		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.sl, t.sc, t.el, t.ec
+	var found []candUse
+	for _, filter := range filters {
+		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.name, t.receiver, `+cols+`
 			FROM php1_candidates t JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-			WHERE t.target = ?1 AND t.target != '' AND t.kind = ?2 AND x.salt = ?3 AND f.root = ?4`,
-			key, facts.CandFunc, r.ix.salt, r.ix.root)
-		var found []candUse
-		r.fail(scanRows(rows, err, func() error {
-			var c candUse
-			var p string
-			l := &c.at
-			if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = r.ix.path(p)
-			found = append(found, c)
-			return nil
-		}))
-		for _, c := range found {
-			if r.isCallableArg(c.callee, c.argPos, c.argName) {
-				refs.Uses = append(refs.Uses, c.at)
-			}
-		}
-	case facts.IsClassKey(key):
-		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.csl, t.csc, t.cel, t.cec
-			FROM php1_candidates t JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-			WHERE t.target = ?1 AND t.target != '' AND t.kind = ?2 AND x.salt = ?3 AND f.root = ?4`,
-			key, facts.CandClassMethod, r.ix.salt, r.ix.root)
-		var found []candUse
-		r.fail(scanRows(rows, err, func() error {
-			var c candUse
-			var p string
-			l := &c.at
-			if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = r.ix.path(p)
-			found = append(found, c)
-			return nil
-		}))
-		for _, c := range found {
-			if r.isCallableArg(c.callee, c.argPos, c.argName) {
-				refs.Uses = append(refs.Uses, c.at)
-			}
-		}
-	case facts.IsMemberKey(key):
-		kind, _, name := facts.SplitMemberKey(key)
-		if kind != facts.MemberMethod {
-			return
-		}
-		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.name, t.receiver,
-			t.sl, t.sc, t.el, t.ec
-			FROM php1_candidates t JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
-			WHERE t.lname = ?1 AND t.kind != ?2 AND x.salt = ?3 AND f.root = ?4`,
-			strings.ToLower(name), facts.CandFunc, r.ix.salt, r.ix.root)
-		var found []candUse
+			WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, filter, kindArg, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var c candUse
 			var p string
@@ -423,11 +589,13 @@ func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
 			found = append(found, c)
 			return nil
 		}))
-		for _, c := range found {
-			if r.isCallableArg(c.callee, c.argPos, c.argName) &&
-				slices.Contains(r.targets(facts.MemberMethod, c.name, c.receiver), key) {
-				refs.Uses = append(refs.Uses, c.at)
-			}
+	}
+	for _, c := range found {
+		if !r.isCallableArg(c.callee, c.argPos, c.argName) {
+			continue
+		}
+		if !checkTargets || slices.Contains(r.targets(facts.MemberMethod, c.name, c.receiver), key) {
+			refs.Uses = append(refs.Uses, c.at)
 		}
 	}
 }
