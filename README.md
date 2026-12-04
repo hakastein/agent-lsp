@@ -185,8 +185,10 @@ With the edits of both renamings made, the module builds and passes `go vet ./..
 ## PHP
 
 Package `php` answers about the `.php` files of a root: a directory with `composer.json` or `.git` (a checkout or a
-worktree); `Open` does not look above it. Finding the root of a file — the nearest `composer.json` above it, without
-one the top of the git checkout — is left to the program, as the module root of Go is.
+worktree). Finding the root of a file — the nearest `composer.json` above it, without one the top of the git checkout —
+is left to the program, as the module root of Go is. `Open` checks `composer.json` or `.git` in `root` itself, and
+looks above the resolved path of `root` only to find its enclosing git repository (`.git`) and read `.gitignore` files
+from the repository top down to `root`.
 
 - `Definition`, `Symbols` and `Outline` know classes, interfaces, traits, enums, functions, constants (`const` and
   `define('NAME', …)` with a string literal), methods, properties (also promoted constructor parameters) and class
@@ -308,21 +310,25 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
 - Entries not used for 14 days are deleted along the way; damage of the cache file is handled as for Go (above).
 - The walk applies rules in order: git ignore rules, PHP's default rule for the Composer dependency directory, and
   extra `ignore` lines passed to `Open` (gitignore syntax relative to the root; `nil` adds none).
-  - For a root inside a git repository (nearest `.git` directory or worktree file upward), git rules come from
-    `core.excludesFile` (repository config, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` or `~/.config/git/config`,
-    defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`), `<commondir>/info/exclude`, and `.gitignore`
-    files from the repository top down to each walked directory (including levels above the root). A root outside any
-    git repository has no git rules.
+  - For a root inside a git repository — nearest `.git` upward from the resolved (canonical) path of `root`, matching
+    git's own check (a `.git` directory with `HEAD`, `objects/` and `refs/` or `reftable/`, or a `.git` file with
+    `gitdir:`) — git rules come from `core.excludesFile` (repository config, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`
+    or `~/.config/git/config`, defaulting to `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`),
+    `<commondir>/info/exclude`, and `.gitignore` files from the repository top down to each walked directory (including
+    levels above the root). A `.gitignore` that is itself a symlink is not read. If the root lies inside a directory
+    ignored by the enclosing repository, git rules of that repository do not apply (and `Open` logs a diagnostic line);
+    a root outside any git repository likewise has no git rules.
   - The Composer dependency directory of the root (`vendor/`, or a relative `config.vendor-dir` from `composer.json`)
     is walked by default even when excluded by git rules; git ignore rules and nested `.git` skipping do not apply
     inside it. Extra `ignore` rules passed to `Open` apply last and work inside the dependency directory too (for
     example, `/vendor/` or `/vendor/acme/big/` excludes dependencies, and `!` re-includes a git-ignored directory).
   - `.git` entries are never read or walked. Any subdirectory under the root (outside the Composer dependency
-    directory) that has its own `.git` directory or file — another repository, worktree or submodule — is skipped and
-    reported in diagnostics.
+    directory) that is a git repository of its own (by the same `.git` check as above — an empty `.git` directory or a
+    `.git` file without `gitdir:` does not stop the walk) is skipped and reported in diagnostics.
 - Symbolic links to files and directories are followed, also outside the root; a file is named by its path through
-  the link, ignore rules apply to that path, a symlink target directory outside the root does not contribute its own
-  `.gitignore`, and a directory already on the path from the root is not walked again. Only regular files are read.
+  the link, ignore rules apply to that path (a directory-only pattern such as `lnk/` does not exclude a symlink to a
+  directory, since git treats symlinks as files), a symlink target directory outside the root does not contribute its
+  own `.gitignore`, and a directory already on the path from the root is not walked again. Only regular files are read.
 - Skipped on purpose, and only these: ignored entries, `.git` entries, nested repositories, entries that are not
   regular files (named pipes, sockets, devices), directories already on the path from the root, and broken symlinks
   whose name does not end in `.php` (or that are ignored). A symlink is broken only when its target is missing or its
