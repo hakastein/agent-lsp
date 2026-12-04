@@ -337,6 +337,20 @@ func TestWalkIgnoreRules(t *testing.T) {
 			want: []string{"root src/Keep.php"},
 		},
 		{
+			name: "composer empty array config defaults to vendor",
+			arrange: func(t *testing.T, e env) (string, []string) {
+				initGitDir(t, e.root)
+				writeTree(t, e.root, map[string]string{
+					".gitignore":          "/vendor/\n",
+					"composer.json":       `{"config": []}`,
+					"src/Keep.php":        walkProbePHP,
+					"vendor/acme/Dep.php": walkProbePHP,
+				})
+				return e.root, nil
+			},
+			want: []string{"root src/Keep.php", "vendor vendor/acme/Dep.php"},
+		},
+		{
 			name: "caller ignore excludes entire vendor",
 			arrange: func(t *testing.T, e env) (string, []string) {
 				initGitDir(t, e.root)
@@ -777,6 +791,8 @@ func TestOpenFailsOnInvalidComposerJSON(t *testing.T) {
 		{"invalid JSON", "{not json"},
 		{"top-level array", "[]"},
 		{"non-object config", `{"config": 123}`},
+		{"non-empty array config", `{"config": ["vendor"]}`},
+		{"null config", `{"config": null}`},
 		{"non-string vendor-dir", `{"config": {"vendor-dir": 42}}`},
 		{"null vendor-dir", `{"config": {"vendor-dir": null}}`},
 	}

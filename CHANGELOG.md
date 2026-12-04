@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.10.2
+
+- PHP: `"config": []` в `composer.json` — пустой `config`, каталог зависимостей `vendor/`, как у Composer; раньше —
+  ошибка `Open`.
+
 ## v0.10.1
 
 - PHP: `Index.Origin(path)` — откуда путь, как у Go: стабы — `std`, каталог зависимостей Composer — `vendor`, корень —
