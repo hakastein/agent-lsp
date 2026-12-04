@@ -46,7 +46,8 @@ func TestOrigin(t *testing.T) {
 		{"sibling sharing vendor-dir prefix", customIx, filepath.Join(customRoot, "deps-extra", "App.php"), agentlsp.OriginRoot},
 		{"stub file from Symbols", ix, stubPath, agentlsp.OriginStd},
 		{"nonexistent file under stubs directory", ix, filepath.Join(filepath.Dir(stubPath), "Missing.php"), agentlsp.OriginStd},
-		{"file outside the root with vendor segment", ix, filepath.Join(root, "..", "vendor", "Lib.php"), agentlsp.OriginRoot},
+		{"file outside the root", ix, filepath.Join(root, "..", "other", "Lib.php"), agentlsp.OriginModule},
+		{"file outside the root with vendor segment", ix, filepath.Join(root, "..", "vendor", "Lib.php"), agentlsp.OriginModule},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

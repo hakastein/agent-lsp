@@ -220,8 +220,8 @@ from the repository top down to `root`.
   searches the code of the root only); the declarations of the root come first, then those of `vendor/`, then those
   of the stubs.
 - `Outline` lists the declarations of a file of the root in the order of their ranges.
-- `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration,
-  for the locations of `References` too. The file need not exist.
+- `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration
+  (`"module"` for a path outside the root and the stubs), for the locations of `References` too. The file need not exist.
 - `Rename` is not supported.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves

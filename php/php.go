@@ -741,16 +741,20 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 }
 
 // Origin says where the file at the absolute path lives, by the rule of the Origin of a Declaration: in the stubs,
-// under the Composer vendor directory of the root (vendor/ or config.vendor-dir) or a vendor path segment, or under
-// the root. The file need not exist.
+// under the Composer vendor directory of the root (vendor/ or config.vendor-dir) or a vendor path segment, under the
+// root, or elsewhere, as a dependency. The path is matched as given, without resolving symlinks; the file need not
+// exist.
 func (ix *Index) Origin(path string) agentlsp.Origin {
-	if ix.stubsDir != "" && withinDir(ix.stubsDir, path) {
+	if withinDir(ix.stubsDir, path) {
 		return agentlsp.OriginStd
 	}
-	if rel, err := filepath.Rel(ix.root, path); err == nil && filepath.IsLocal(rel) && ix.isVendor(filepath.ToSlash(rel)) {
-		return agentlsp.OriginVendor
+	if rel, err := filepath.Rel(ix.root, path); err == nil && filepath.IsLocal(rel) {
+		if ix.isVendor(filepath.ToSlash(rel)) {
+			return agentlsp.OriginVendor
+		}
+		return agentlsp.OriginRoot
 	}
-	return agentlsp.OriginRoot
+	return agentlsp.OriginModule
 }
 
 // path is the absolute path of the file p of the root.
