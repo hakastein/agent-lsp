@@ -38,6 +38,7 @@ ren, err := ix.Rename(pos, "Put")         // ren.Edits
 | `Rename(Position, name)` | the edits of every file; writes nothing |
 | `Symbols(name)` | the declarations with that qualified name |
 | `Outline(file)` | the symbols of a file |
+| `Origin(path)` | the `Origin` of the file at the absolute path; the file need not exist |
 
 - A `Declaration` is the location of the name, the `Range` of the whole declaration without its doc comment (to print
   its source), the `Signature` (the text without the body: the header of a function,
@@ -219,6 +220,8 @@ from the repository top down to `root`.
   searches the code of the root only); the declarations of the root come first, then those of `vendor/`, then those
   of the stubs.
 - `Outline` lists the declarations of a file of the root in the order of their ranges.
+- `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration,
+  for the locations of `References` too. The file need not exist.
 - `Rename` is not supported.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves

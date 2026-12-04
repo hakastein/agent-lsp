@@ -64,16 +64,21 @@ func (s stubSet) read(p string) ([]byte, bool, error) {
 	return src, err == nil, err
 }
 
-// stubFile is the path of the stub p on disk, <cache dir>/agent-lsp/php-stubs/<digest>/<p>, so that a declaration of
-// the standard library is in a file a person or a program can open. The file is written when it is missing.
-//
-// shortcut: directories of earlier stubs stay on disk; remove them by hand after an update of the stubs.
-func stubFile(digest, p string) (string, error) {
+// stubsDir is the directory of the stubs of digest on disk, <cache dir>/agent-lsp/php-stubs/<digest>.
+func stubsDir(digest string) (string, error) {
 	db, err := cachedb.Path()
 	if err != nil {
 		return "", err
 	}
-	file := filepath.Join(filepath.Dir(db), "php-stubs", digest, filepath.FromSlash(p))
+	return filepath.Join(filepath.Dir(db), "php-stubs", digest), nil
+}
+
+// stubFile is the path of the stub p on disk under dir, so that a declaration of the standard library is in a file a
+// person or a program can open. The file is written when it is missing.
+//
+// shortcut: directories of earlier stubs stay on disk; remove them by hand after an update of the stubs.
+func stubFile(dir, p string) (string, error) {
+	file := filepath.Join(dir, filepath.FromSlash(p))
 	if _, err := os.Stat(file); !errors.Is(err, fs.ErrNotExist) {
 		return file, err
 	}
