@@ -1,11 +1,13 @@
 // Package php answers questions about the .php files under a root: the declarations of classes, interfaces, traits,
-// enums, functions, constants, methods and class constants, and the places that name them. The facts of a file live
-// in the cache database of the user under the hash of its content, so roots and worktrees with the same files share
-// them; a root keeps only its map «path → hash». The standard library is the phpstorm-stubs the binary embeds
-// (stubs/STUBS.md). The rules are those of docs/adr/0001-workspace-index-on-disk.md.
+// enums, functions, constants, methods, properties and class constants, the places that name them, and the
+// class-likes and members that implement or override them. The facts of a file live in the cache database of the
+// user under the hash of its content, so roots and worktrees with the same files share them; a root keeps only its
+// map «path → hash». The standard library is the phpstorm-stubs the binary embeds (stubs/STUBS.md). The rules are
+// those of docs/adr/0001-workspace-index-on-disk.md.
 package php
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -31,7 +33,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php2_…).
-const rules = "php1 rules 2"
+const rules = "php1 rules 3"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -96,8 +98,8 @@ func executableSum() ([sha256.Size]byte, error) {
 //
 // php1_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
-// php1_facts names the facts of a content extracted by a salt; php1_decls and php1_links are those facts, deleted with
-// their row of php1_facts.
+// php1_facts names the facts of a content extracted by a salt; php1_decls, php1_relations, php1_params,
+// php1_links, php1_members and php1_candidates are those facts, deleted with their row of php1_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php1_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -123,6 +125,34 @@ CREATE TABLE IF NOT EXISTS php1_links (
 CREATE INDEX IF NOT EXISTS php1_links_facts ON php1_links (facts, sl);
 CREATE INDEX IF NOT EXISTS php1_links_key ON php1_links (key);
 CREATE INDEX IF NOT EXISTS php1_links_fallback ON php1_links (fallback) WHERE fallback != '';
+CREATE TABLE IF NOT EXISTS php1_relations (
+	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL,
+	key TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS php1_relations_facts ON php1_relations (facts, sl, sc);
+CREATE INDEX IF NOT EXISTS php1_relations_key ON php1_relations (key);
+CREATE INDEX IF NOT EXISTS php1_relations_target ON php1_relations (target);
+CREATE TABLE IF NOT EXISTS php1_members (
+	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	kind TEXT NOT NULL, lname TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT NOT NULL,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php1_members_facts ON php1_members (facts, sl);
+CREATE INDEX IF NOT EXISTS php1_members_lname ON php1_members (lname);
+CREATE TABLE IF NOT EXISTS php1_params (
+	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	key TEXT NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL,
+	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL, closure_this TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS php1_params_facts ON php1_params (facts);
+CREATE INDEX IF NOT EXISTS php1_params_key ON php1_params (key);
+CREATE TABLE IF NOT EXISTS php1_candidates (
+	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL, form INTEGER NOT NULL,
+	kind TEXT NOT NULL, target TEXT NOT NULL, lname TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT NOT NULL,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
+	csl INTEGER NOT NULL, csc INTEGER NOT NULL, cel INTEGER NOT NULL, cec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php1_candidates_facts ON php1_candidates (facts);
+CREATE INDEX IF NOT EXISTS php1_candidates_lname ON php1_candidates (lname);
+CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target);
 `
 
 // Index is the index of the .php files under one root and of the stubs.
@@ -388,20 +418,17 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 func (ix *Index) storedFiles(root string) (map[string]stored, error) {
 	rows, err := ix.db.Query(`SELECT f.path, f.size, f.mtime, f.hash, x.id IS NULL FROM php1_files f
 		LEFT JOIN php1_facts x ON x.hash = f.hash AND x.salt = ? WHERE f.root = ?`, ix.salt, root)
-	if err != nil {
-		return nil, err
-	}
 	out := map[string]stored{}
-	for rows.Next() {
+	err = scanRows(rows, err, func() error {
 		var p string
 		var r stored
 		if err := rows.Scan(&p, &r.size, &r.mtime, &r.hash, &r.missing); err != nil {
-			rows.Close()
-			return nil, err
+			return err
 		}
 		out[p] = r
-	}
-	return out, errors.Join(rows.Err(), rows.Close())
+		return nil
+	})
+	return out, err
 }
 
 // prepare fills e for the file p of s whose row is r: the hash from r when the size and the time are those of r and
@@ -456,11 +483,57 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		return err
 	}
 	defer decl.Close()
+	rel, err := tx.Prepare(`INSERT INTO php1_relations (facts, sl, sc, key, kind, target) VALUES (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer rel.Close()
+	param, err := tx.Prepare(`INSERT INTO php1_params (facts, key, pos, name, callable, byref, variadic, closure_this)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer param.Close()
 	for _, d := range f.Decls {
 		n, r := d.NameRange, d.Range
 		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container,
 			n.Start.Line, n.Start.Column, n.End.Line, n.End.Column, r.Start.Line, r.Start.Column, r.End.Line,
 			r.End.Column, d.Signature, d.Doc); err != nil {
+			return err
+		}
+		for _, t := range d.Relations {
+			if _, err := rel.Exec(id, n.Start.Line, n.Start.Column, d.Key, t.Kind, t.Target); err != nil {
+				return err
+			}
+		}
+		for _, p := range d.Params {
+			if _, err := param.Exec(id, d.Key, p.Pos, p.Name, p.Callable, p.ByRef, p.Variadic, p.ClosureThis); err != nil {
+				return err
+			}
+		}
+	}
+	member, err := tx.Prepare(`INSERT INTO php1_members (facts, kind, lname, name, receiver, sl, sc, el, ec)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer member.Close()
+	for _, m := range f.Members {
+		if _, err := member.Exec(id, m.Kind, strings.ToLower(m.Name), m.Name, m.Receiver.String(), m.Range.Start.Line,
+			m.Range.Start.Column, m.Range.End.Line, m.Range.End.Column); err != nil {
+			return err
+		}
+	}
+	cand, err := tx.Prepare(`INSERT INTO php1_candidates (facts, callee, arg_pos, arg_name, form, kind, target, lname, name,
+		receiver, sl, sc, el, ec, csl, csc, cel, cec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer cand.Close()
+	for _, c := range f.Candidates {
+		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Form, c.Kind, c.Target, strings.ToLower(c.Name),
+			c.Name, c.Receiver.String(), c.Range.Start.Line, c.Range.Start.Column, c.Range.End.Line, c.Range.End.Column,
+			c.ClassRange.Start.Line, c.ClassRange.Start.Column, c.ClassRange.End.Line, c.ClassRange.End.Column); err != nil {
 			return err
 		}
 	}
@@ -493,51 +566,72 @@ func (ix *Index) touch(tx *sql.Tx, root string, now int64) error {
 	return err
 }
 
-// Definition is the declarations of the symbol at pos: the one the name or the method call at pos names, or the
-// one declared at pos; they may be under the root, in its vendor directory or in the stubs. A place in a file of
-// the root that names nothing declared has none. A position that is not such a place is an error that repeats pos and
-// names the problem: a relative path, a file outside the root or one that does not exist, a line or a column
-// outside the file. The file is read as it is on disk; a column may stand right after the last byte of its line.
+// Definition is the declarations of the symbol at pos: the one the name at pos names, those the member access or
+// callback at pos names, or the one declared at pos; they may be under the root, in its vendor directory or in the
+// stubs. A place in a file of the root that names nothing declared has none. A position that is not such a place is
+// an error that repeats pos and names the problem: a relative path, a file outside the root or one that does not
+// exist, a line or a column outside the file. The file is read as it is on disk; a column may stand right after the
+// last byte of its line.
 func (ix *Index) Definition(pos agentlsp.Position) ([]agentlsp.Declaration, error) {
-	key, err := ix.symbolAt(pos)
-	if err != nil || key == "" {
-		return nil, err
-	}
-	syms, err := ix.symbols(`d.key = ?`, key)
+	keys, err := ix.symbolAt(pos, ix.resolver())
 	var out []agentlsp.Declaration
-	for _, s := range syms {
-		out = append(out, s.Declaration)
+	for _, key := range keys {
+		syms, err := ix.symbols(`d.key = ?`, key)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range syms {
+			out = append(out, s.Declaration)
+		}
 	}
 	return out, err
 }
 
-// References is every place under the root that names the symbol at pos, in Uses. There is no hierarchy, so
-// Implementations is empty, and calls whose receiver class is unknown are not collected, so Unresolved is empty
-// too. Its answer to a place where no symbol is and its errors on a position are those of Definition.
+// References is the places under the root that name the symbol at pos, in Uses; for a class-like or a member, the
+// declarations under the root that extend, implement or use the class-like, or override or implement the member, in
+// Implementations. Locations come in the order of files, lines and columns. Its answer to a place where no symbol is
+// and its errors on a position are those of Definition.
 func (ix *Index) References(pos agentlsp.Position) (agentlsp.References, error) {
-	key, err := ix.symbolAt(pos)
-	if err != nil || key == "" {
+	r := ix.resolver()
+	keys, err := ix.symbolAt(pos, r)
+	if err != nil {
 		return agentlsp.References{}, err
 	}
-	rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec FROM php1_links r
-		JOIN php1_facts x ON x.id = r.facts JOIN php1_files f ON f.hash = x.hash
-		WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)
-		ORDER BY f.path, r.sl, r.sc`, ix.salt, ix.root, key, ix.stubs)
-	if err != nil {
-		return agentlsp.References{}, ix.db.Err(err)
-	}
-	defer rows.Close()
-	var uses []agentlsp.Location
-	for rows.Next() {
-		var p string
-		var l agentlsp.Location
-		if err := rows.Scan(&p, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+	var refs agentlsp.References
+	for _, key := range keys {
+		rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec FROM php1_links r
+			JOIN php1_facts x ON x.id = r.facts JOIN php1_files f ON f.hash = x.hash
+			WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
+			ix.salt, ix.root, key, ix.stubs)
+		if err := scanRows(rows, err, func() error {
+			var p string
+			var l agentlsp.Location
+			if err := rows.Scan(&p, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+				return err
+			}
+			l.File = ix.path(p)
+			refs.Uses = append(refs.Uses, l)
+			return nil
+		}); err != nil {
 			return agentlsp.References{}, ix.db.Err(err)
 		}
-		l.File = filepath.Join(ix.root, filepath.FromSlash(p))
-		uses = append(uses, l)
+		if facts.IsMemberKey(key) {
+			r.members(key, &refs)
+		}
+		r.candidateUses(key, &refs)
+		if facts.IsMemberKey(key) || facts.IsClassKey(key) {
+			refs.Implementations = append(refs.Implementations, r.implementations(key)...)
+		}
 	}
-	return agentlsp.References{Uses: uses}, ix.db.Err(rows.Err())
+	for _, l := range []*[]agentlsp.Location{&refs.Uses, &refs.Implementations} {
+		slices.SortFunc(*l, compareLocations)
+		*l = slices.Compact(*l)
+	}
+	return refs, r.err
+}
+
+func compareLocations(a, b agentlsp.Location) int {
+	return cmp.Or(strings.Compare(a.File, b.File), a.Line-b.Line, a.Column-b.Column, a.EndLine-b.EndLine, a.EndColumn-b.EndColumn)
 }
 
 // declared is an SQL condition: a declaration with the key the expression key gives is in the root ?2 or in the
@@ -554,9 +648,9 @@ func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, 
 
 // Symbols is the declarations with the name: a bare name (Cart, add), a name in its class (Cart::add), a name in
 // its namespace (Shop\Cart, \Shop\Cart, Shop\Cart::add). A bare name matches the last segment of every qualified
-// name. Names compare as PHP compares them: case-insensitively, but for the names of constants and class constants.
-// Declarations of the root, its vendor directory and the stubs are searched; those of the root come first, then
-// those of its vendor directory, then those of the stubs, each in the order of their files and lines.
+// name. Names compare as PHP compares them: case-insensitively, but for the names of constants, class constants and
+// properties. Declarations of the root, its vendor directory and the stubs are searched; those of the root come
+// first, then those of its vendor directory, then those of the stubs, each in the order of their files and lines.
 func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
 	q := strings.TrimPrefix(name, `\`)
 	i := strings.LastIndexAny(q, `\:`) + 1
@@ -564,8 +658,8 @@ func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
 	syms, err := ix.symbols(`d.lname = ?`, lower[i:])
 	var out []agentlsp.Symbol
 	for _, s := range syms {
-		want, qualified := lower, facts.Qualified(s.key) // in lower case but for the names of constants
-		if s.Kind == agentlsp.KindConst || s.Kind == agentlsp.KindClassConst {
+		want, qualified := lower, facts.Qualified(s.key)
+		if s.Kind == agentlsp.KindConst || s.Kind == agentlsp.KindClassConst || s.Kind == agentlsp.KindProperty {
 			want = constant
 		}
 		if qualified == want || strings.HasSuffix(qualified, `\`+want) || strings.HasSuffix(qualified, "::"+want) {
@@ -576,8 +670,8 @@ func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
 }
 
 // Outline is the declarations of a .php file of the root in the order of their ranges: classes, interfaces, traits
-// and enums with their methods and constants, functions and constants. A file that is not a file of the root is an
-// error; a file of the root that is not indexed has none.
+// and enums with their methods, properties and constants, functions and constants. A file that is not a file of the
+// root is an error; a file of the root that is not indexed has none.
 func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	rel, err := ix.place(agentlsp.Position{File: file, Line: 1, Column: 1})
 	if err != nil {
@@ -618,84 +712,104 @@ func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
 var originOrder = map[agentlsp.Origin]int{agentlsp.OriginVendor: 1, agentlsp.OriginStd: 2}
 
 func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
-	if err != nil {
-		return nil, ix.db.Err(err)
-	}
-	defer rows.Close()
 	var out []keyedSymbol
-	for rows.Next() {
+	err = scanRows(rows, err, func() error {
 		var root, p string
 		var s keyedSymbol
 		n, r := &s.Location, &s.Range
 		if err := rows.Scan(&root, &p, &s.key, &s.Kind, &s.Name, &s.Container, &n.Line, &n.Column, &n.EndLine,
 			&n.EndColumn, &r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
-			return nil, ix.db.Err(err)
+			return err
 		}
 		switch {
 		case root == ix.stubs:
 			s.Origin = agentlsp.OriginStd
+			var err error
 			if n.File, err = stubFile(strings.TrimPrefix(ix.stubs, "stubs:"), p); err != nil {
-				return nil, fmt.Errorf("php: %w", err)
+				return fmt.Errorf("php: %w", err)
 			}
 		case slices.Contains(strings.Split(p, "/"), "vendor"):
 			s.Origin = agentlsp.OriginVendor
-			n.File = filepath.Join(ix.root, filepath.FromSlash(p))
+			n.File = ix.path(p)
 		default:
-			n.File = filepath.Join(ix.root, filepath.FromSlash(p))
+			n.File = ix.path(p)
 		}
 		r.File = n.File
 		out = append(out, s)
-	}
-	return out, ix.db.Err(rows.Err())
+		return nil
+	})
+	return out, ix.db.Err(err)
 }
 
-// symbolAt is the key of the declaration at pos: the one a link there names, or the one whose name is there;
-// "" when there is none. A link names its key when a declaration has it, otherwise its fallback when one has
-// that.
-func (ix *Index) symbolAt(pos agentlsp.Position) (string, error) {
+// symbolAt is the keys of the declarations at pos: the one a link there names, those a member access or callback
+// there names, or the one whose name is there; none when there is none. A link names its key when a declaration has
+// it, otherwise its fallback when one has that. A member access whose receiver has a union type may name several.
+func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
-		return "", fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
+		return nil, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
 	const file = `FROM php1_files f JOIN php1_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`
-	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php1_links t ON t.facts = x.id WHERE `+at,
-		ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column)
-	if err != nil {
-		return "", ix.db.Err(err)
-	}
-	var candidates []string
-	for rows.Next() {
+	args := []any{ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column}
+	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php1_links t ON t.facts = x.id WHERE `+at, args...)
+	var linkKeys []string
+	if err := scanRows(rows, err, func() error {
 		var key, fallback string
 		if err := rows.Scan(&key, &fallback); err != nil {
-			rows.Close()
-			return "", ix.db.Err(err)
+			return err
 		}
-		candidates = append(candidates, key, fallback)
+		linkKeys = append(linkKeys, key, fallback)
+		return nil
+	}); err != nil {
+		return nil, ix.db.Err(err)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return "", ix.db.Err(err)
+	for _, key := range linkKeys {
+		if key != "" && r.isDeclared(key) {
+			return []string{key}, r.err
+		}
 	}
-	for _, key := range candidates {
-		var ok bool
-		if key == "" {
-			continue
+	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php1_members t ON t.facts = x.id WHERE `+at,
+		args...)
+	type memberAccess struct {
+		kind, name, receiver string
+	}
+	var accesses []memberAccess
+	if err := scanRows(rows, err, func() error {
+		var a memberAccess
+		if err := rows.Scan(&a.kind, &a.name, &a.receiver); err != nil {
+			return err
 		}
-		if err := ix.db.QueryRow(`SELECT `+declared(`?3`), ix.salt, ix.root, key, ix.stubs).Scan(&ok); err != nil {
-			return "", ix.db.Err(err)
+		accesses = append(accesses, a)
+		return nil
+	}); err != nil {
+		return nil, ix.db.Err(err)
+	}
+	var keys []string
+	for _, a := range accesses {
+		for _, k := range r.targets(a.kind, a.name, a.receiver) {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
 		}
-		if ok {
-			return key, nil
-		}
+	}
+	if len(keys) > 0 || r.err != nil {
+		return keys, r.err
+	}
+	if keys, err := r.candidateAt(rel, pos); len(keys) > 0 || err != nil {
+		return keys, err
 	}
 	var key string
-	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php1_decls t ON t.facts = x.id WHERE `+at+` LIMIT 1`,
-		ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column).Scan(&key)
+	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php1_decls t ON t.facts = x.id WHERE `+at+` LIMIT 1`, args...).
+		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return nil, nil
 	}
-	return key, ix.db.Err(err)
+	return []string{key}, ix.db.Err(err)
 }
+
+// path is the absolute path of the file p of the root.
+func (ix *Index) path(p string) string { return filepath.Join(ix.root, filepath.FromSlash(p)) }
 
 // place is the path of the file of pos relative to the root, with forward slashes, or what makes pos no place in a
 // file of the root (position.Check).

@@ -34,7 +34,7 @@ func TestSyntaxDefinition(t *testing.T) {
 		want []place
 	}{
 		{"call on a class named Enum", enumCall, []place{enumLabel}},
-		{"call on a subclass of Enum that does not declare the method", methodCall, nil},
+		{"call on a subclass of Enum that inherits the method", methodCall, []place{enumLabel}},
 		{"call with a b string argument", bytesAddCalls[0], []place{syntaxAdd}},
 		{"call with an interpolated b string argument", bytesAddCalls[1], []place{syntaxAdd}},
 		{"method of a class with b strings", packCall, []place{bytesPack}},
@@ -57,7 +57,7 @@ func TestSyntaxReferences(t *testing.T) {
 		at   place
 		want []place
 	}{
-		{"method of a class named Enum", enumLabel, []place{enumCall}},
+		{"method of a class named Enum", enumLabel, []place{enumCall, methodCall}},
 		{"method called with b string arguments", syntaxAdd, bytesAddCalls},
 		{"method of a class with b strings", bytesPack, []place{packCall}},
 	}

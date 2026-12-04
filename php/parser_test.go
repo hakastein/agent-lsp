@@ -75,7 +75,7 @@ func TestIndexOfAnotherParserIsNotReused(t *testing.T) {
 		first, second usesOf
 		want          []place
 	}{
-		{"fork after upstream", upstream, fork, []place{enumCall}},
+		{"fork after upstream", upstream, fork, []place{enumCall, methodCall}},
 		{"upstream after fork, which loses the class named Enum", fork, upstream, nil},
 	}
 	for _, tt := range tests {

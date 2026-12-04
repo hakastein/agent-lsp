@@ -27,15 +27,15 @@ defer ix.Close()
 pos := agentlsp.Position{File: "/abs/path/cart/cart.go", Line: 12, Column: 9}
 decls, err := ix.Definition(pos)          // []agentlsp.Declaration
 syms, err := ix.Symbols("cart.Cart.Add")  // []agentlsp.Symbol
-refs, err := ix.References(pos)           // refs.Uses, refs.Implementations, refs.Unresolved
-ren, err := ix.Rename(pos, "Put")         // ren.Edits, ren.Unresolved
+refs, err := ix.References(pos)           // refs.Uses, refs.Implementations
+ren, err := ix.Rename(pos, "Put")         // ren.Edits
 ```
 
 | Method | Answer |
 |---|---|
 | `Definition(Position)` | the declarations of the symbol at the position |
-| `References(Position)` | its uses and implementations, in separate lists, and the places with its name that were not resolved |
-| `Rename(Position, name)` | the edits of every file and the places that were not resolved; writes nothing |
+| `References(Position)` | its uses and implementations, in separate lists |
+| `Rename(Position, name)` | the edits of every file; writes nothing |
 | `Symbols(name)` | the declarations with that qualified name |
 | `Outline(file)` | the symbols of a file |
 
@@ -45,11 +45,11 @@ ren, err := ix.Rename(pos, "Put")         // ren.Edits, ren.Unresolved
   stands in the file, comment markers included (its lines come right before `Range.Line`), and the `Origin`:
   `""` for the root, `"std"` for the standard library (the stubs in PHP), `"module"` for a dependency outside the root, `"vendor"` for
   a vendor directory of the root. A question on a declaration answers that declaration.
-- A `Symbol` is a declaration with its `Name`, `Kind` and `Container` (the type of a method or a field; `""` at the
-  top level). The kinds are constants shared by the languages: `agentlsp.KindFunc`, `KindMethod`, `KindType`,
-  `KindField`, `KindVar`, `KindConst`, `KindClass`, `KindInterface`, `KindTrait`, `KindEnum`, `KindClassConst`; a
-  kind prints as `func`, `method`, `type`, `field`, `var`, `const`, `class`, `interface`, `trait`, `enum`,
-  `classconst`.
+- A `Symbol` is a declaration with its `Name`, `Kind` and `Container` (the type of a method, a field or a property;
+  `""` at the top level). The kinds are constants shared by the languages: `agentlsp.KindFunc`, `KindMethod`,
+  `KindType`, `KindField`, `KindVar`, `KindConst`, `KindClass`, `KindInterface`, `KindTrait`, `KindEnum`,
+  `KindClassConst`, `KindProperty`; a kind prints as `func`, `method`, `type`, `field`, `var`, `const`, `class`,
+  `interface`, `trait`, `enum`, `classconst`, `property`.
 - The name for `Symbols` is qualified with dots: `Func`, `Type.Method`, `pkg.Func`, `pkg.Type.Method`; the package
   is its name or its path. A bare name matches the last segment of every qualified name. In PHP the segments are
   joined with `\` and `::`: `Cart::add`, `Shop\Cart`, `\Shop\Cart::add`.
@@ -96,7 +96,7 @@ internal packages of gopls directly, with no LSP server ([`internal/gopls/FORK.m
   of the three platforms are joined: a platform that builds the file of the question is asked there, another one at
   its own declaration of the symbol, matched by the package, the type it is declared in (for a method or a field) and
   the name; a place more than one of them sees is in the answer once. Locations come in the order of files, lines
-  and columns. `Unresolved` is empty: every identifier is resolved by types.
+  and columns.
 - A symbol declared for each platform apart (`f` in `f_unix.go` and in `f_windows.go`, a method or a field of such a
   type) is one symbol: a question on any of its declarations finds the uses of all of them, and `Rename` renames all
   of them. A field or method of a type without a name at the package level (`var cfg struct{ n int }` in `x_unix.go`
@@ -105,7 +105,7 @@ internal packages of gopls directly, with no LSP server ([`internal/gopls/FORK.m
   `References` joins its answers: an edit more than one platform makes is in the answer once. Edits come in the order
   of files, lines and columns and include the name in doc comments. Renaming a method of an interface renames the
   methods of the types the code converts to the interface, as gopls does; a type that implements the interface and is
-  never converted to it keeps its method. `Rename` writes nothing; `Unresolved` is empty.
+  never converted to it keeps its method. `Rename` writes nothing.
 - `Rename` refuses with an error that names the place: a new name that conflicts with another symbol (the places
   gopls reports, with full paths), a symbol declared outside the root (`std`, `module`, `vendor`; the place of the
   declaration), a method of a type the code converts to the interface whose method is renamed, declared in a package
@@ -189,52 +189,106 @@ worktree); `Open` does not look above it. Finding the root of a file — the nea
 one the top of the git checkout — is left to the program, as the module root of Go is.
 
 - `Definition`, `Symbols` and `Outline` know classes, interfaces, traits, enums, functions, constants (`const` and
-  `define('NAME', …)` with a string literal), methods and class constants (also enum cases): kinds `class`,
-  `interface`, `trait`, `enum`, `func`, `const`, `method`, `classconst`. The container of a method or a class
-  constant is its class without the namespace. Properties are not indexed.
+  `define('NAME', …)` with a string literal), methods, properties (also promoted constructor parameters) and class
+  constants (also enum cases): kinds `class`, `interface`, `trait`, `enum`, `func`, `const`, `method`, `property`,
+  `classconst`. The container of a member is its class without the namespace; a property is named without `$`.
 - A name of a class, a function or a constant resolves by the namespace and the `use` statements of its file, as in
   PHP: in `new`, `extends`, `implements`, trait `use`, `instanceof`, `catch`, static calls, class constants and
-  `::class`, types of parameters, returns, properties and class constants (also unions and intersections), attributes,
-  function calls, constants, and the names of `use` statements. An unqualified function or constant in a namespace that
-  no `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop` is
-  `Shop\strlen` when that is declared, `strlen` otherwise.
+  `::class`, types of parameters, returns, properties and class constants (also unions, intersections and DNF types),
+  attributes, function calls, constants, and the names of `use` statements. An unqualified function or constant in a
+  namespace that no `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop`
+  is `Shop\strlen` when that is declared, `strlen` otherwise.
 - Declarations come from the root, its `vendor/` directory and the stubs of the standard library (below); `Origin`
   is `""`, `"vendor"` or `"std"`. A declaration holds its range from its first attribute, modifier or keyword, its
   signature (the text up to the body of a class-like or a function, the whole text of a method without a body, the
-  first line of a constant) and its doc comment `/** … */` when it ends right before the declaration.
+  first line of a constant or property) and its doc comment `/** … */` when it ends right before the declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
-  above (also through the fallback) and the resolved method calls. `Implementations` and `Unresolved` are empty.
+  above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
+  resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that
+  resolve to it. For a class-like, `Implementations` holds the class-likes of the root (`vendor/` included) that
+  extend, implement or use it, also through others; for a member, the concrete (non-abstract) members of the same kind
+  and name through which those class-likes implement or override it (declared directly, brought in from traits or
+  inherited from a parent class). Places that cannot be resolved are not returned.
 - `Symbols` takes a bare name (`Cart`, `add`), a name in its class (`Cart::add`) or in its namespace (`Shop\Cart`,
   `\Shop\Cart::add`); a bare name matches the last segment of every qualified name. Names compare as PHP compares
-  them: case-insensitively but for constants. It searches the root, `vendor/` and the stubs (Go searches the code of
-  the root only); the declarations of the root come first, then those of `vendor/`, then those of the stubs.
+  them: case-insensitively but for constants and properties. It searches the root, `vendor/` and the stubs (Go
+  searches the code of the root only); the declarations of the root come first, then those of `vendor/`, then those
+  of the stubs.
 - `Outline` lists the declarations of a file of the root in the order of their ranges.
 - `Rename` is not supported.
 
-A method call is resolved when its receiver class is known from the code around it:
+An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
+through its receiver:
 
-- `(new Cart())->add()`, `new Cart()->add()` and `(new Cart())?->add()`, anywhere, also at the top level of a file;
-- `$cart->add()` inside a function, method or closure body where every assignment to `$cart` in that body is
-  `new Cart(...)` of one class, the first of them comes before the call and nothing can bind `$cart` to another
-  value. An arrow function sees the variables of its parent; a closure sees those it imports with `use` by value.
-  Such a variable is known when, following the chain of arrow functions and `use` captures outward, it comes from a
-  function, method or closure body where it is known; a chain that reaches the top level of the file gives an
-  unknown variable.
+- `new Cart()` and a class name before `::`; `self` and `static` name the class-like around the access, `parent` its
+  parent (with late static binding of `static` return types to the enclosing class-like); `$this` in a method or
+  property hook names the class-like around it, while in a non-static closure or arrow function passed as an argument
+  to a resolved callee (other than `Closure::bind`/`fromCallable`) it takes `@param-closure-this` when present or the
+  surrounding `$this` otherwise (`static` closures, closures stored in variables, closures rebound via
+  `Closure::bind`/`bindTo`/`call`/`fromCallable`, and unresolved callees leave `$this` unknown); `clone $c` takes the receiver
+  of `$c`; an anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
+- A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
+- A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
+  property, `::CASE` the type of the class constant or enum case (enums implicitly implement `UnitEnum` /
+  `BackedEnum`, so `Suit::from()` resolves through the stubs).
+- A variable inside a function, method or closure body where every write to it in that body gives the same receiver,
+  the first write comes before the access and nothing can bind the variable to another value. A write is an assignment
+  of an expression with a receiver, or of any expression right after `/** @var Cart $cart */`, or a by-value typed
+  parameter (also typed by compatible `@param`); a write that reads its own variable (`$q = $q->where()`) gives
+  nothing. Inside a `catch (A|B $e) { ... }` block, `$e` has that `catch`'s types for the block unless overwritten
+  inside it. An inline `/** @var Cart $z */` before any statement in a block gives `$z` that type in the block until a
+  later write. `catch` and inline `@var` bindings do not apply to a variable bound by reference anywhere in the scope
+  (`&`, `global`, `static`, `use (&...)`, `foreach (... as &...)`, `&$param`). An arrow function sees the variables of
+  its parent; a closure sees those it imports with `use` by value. Such a variable is known when, following the chain
+  of arrow functions and `use` captures outward, it comes from a function, method or closure body where it is known; a
+  chain that reaches the top level of the file or a class-like body gives an unknown variable.
 - A variable at the top level of a file or in a class-like body outside a method, function or closure (such as a
-  property hook) is never known, also inside an arrow function or a closure that takes it from there; a class-like body
-  (from `{` to `}`, including an anonymous class) does not see or spoil variables of an enclosing function or method,
-  while arguments of `new class($x)` stay in the enclosing scope. A superglobal (`$GLOBALS`, `$_SERVER`, `$_GET`,
-  `$_POST`, `$_FILES`, `$_COOKIE`, `$_SESSION`, `$_REQUEST`, `$_ENV`, case-sensitive) is never known in any scope.
-- Any other write makes the variable unknown: another assignment, a compound assignment, `++`/`--`, a parameter,
-  `foreach` (also by reference), `list(...)` and `[...]` destructuring (also with keys), `catch`, `global`,
-  `static`, `unset`, a reference (`$y = &$x`, `use (&$x)`), and passing it as an argument (the parameter may be by
-  reference). A method call on the variable itself does not.
-- Every variable of the body is unknown when the body has `$$name` or `${...}` (also in `global $$name`),
-  `extract`, `eval`, `include`, `include_once`, `require`, `require_once`, or `parse_str` or `mb_parse_str` with one
-  argument.
-- `new self`, `new static`, `new parent`, an anonymous class and a dynamic class name give no receiver class.
-- The call names the method declared in that class only: there is no inheritance, interfaces, traits, `$this`,
-  `self`, `static`, parameters, properties, return types or PHPDoc yet.
+  property hook or promoted property hook) is never known, also inside an arrow function or a closure that takes it
+  from there; a class-like body (from `{` to `}`, including an anonymous class) does not see or spoil variables of an
+  enclosing function or method, while arguments of `new class($x)` stay in the enclosing scope. A superglobal
+  (`$GLOBALS`, `$_SERVER`, `$_GET`, `$_POST`, `$_FILES`, `$_COOKIE`, `$_SESSION`, `$_REQUEST`, `$_ENV`,
+  case-sensitive) is never known in any scope.
+- Any other write makes the variable unknown: an assignment of an expression without a receiver, a compound
+  assignment, `++`/`--`, an untyped or by-reference (`Cart &$x`) parameter, `foreach` (also by reference), `list(...)`
+  and `[...]` destructuring (also with keys), `global`, `static`, `unset`, a reference (`$y = &$x`, `use (&$x)`).
+- Passing a plain variable `$x` (not `...$x`, `$x->p`, `$x[0]`) as a call argument attaches a guard checked at query
+  time against the callee's declarations (root, `vendor/` and stubs): `$x` keeps its type only if the callee resolves
+  (or is a declared class with no `__construct`) and the matching parameter (including `&...$a`) is not by-reference;
+  an unresolved callee (`$f($x)`, `__call`, undeclared function) or a by-reference parameter makes `$x` unknown (typed
+  parameters included). A method call on the variable itself and passing it inside an array literal without `&`
+  (`[$x, 'm']`) do not.
+- Every variable of the body is unknown when the body has `$$name` or `${...}` (also in `global $$name`), `extract`,
+  `eval`, `include`, `include_once`, `require`, `require_once`, or `parse_str` or `mb_parse_str` with one argument.
+- A type is the classes of the native type (`?Cart`, unions, intersections, DNF) and of PHPDoc (`@return`, `@var`,
+  `@param`): PHPDoc classes are used when every union branch of PHPDoc is compatible with at least one branch of the
+  native type (untyped, `mixed` or `object` accepts any class; a native class `X` accepts `X` and its subtypes; an
+  intersection `A&B` requires a subtype of every member; `iterable` accepts `Traversable` subtypes; `callable` accepts
+  `\Closure` and classes with `__invoke`; `static`/`$this`/`self` require a compatible native type), and the native
+  type otherwise; hierarchy compatibility is checked at query time. A generic
+  class in PHPDoc counts without its parameters; arrays and scalars are no classes. `static` and `$this` are the class
+  of the receiver (or the enclosing class for `parent::`); `self` in a trait is the class-like that uses the trait.
+- The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
+  parents and its interfaces. For `->`/`?->` accesses inside an ancestor class that declares a private method or
+  property with that name, PHP binds directly to that ancestor's private member (`::` accesses look up on the receiver
+  class first); a private member reached while climbing
+  `extends` is visible only inside its declaring class-like (private trait members are visible in the class that uses
+  the trait), otherwise lookup skips it and continues. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
+  inherited concrete method, and a class's own abstract method is not hidden by an interface method). When a key has
+  several declarations across the root, `vendor/` and stubs whose return/member types or hierarchies differ, the
+  receiver is unknown; identical declarations resolve as one. The lookup runs at the question over the declarations of
+  the root, `vendor/` and the stubs, so an edit of a parent changes the answer without parsing its subclasses.
+- String literals are resolved only as callbacks or in `method_exists`/`property_exists`:
+  - an argument of a call whose resolved parameter accepts a callable of that form (string or array) without accepting
+    plain `string` (for strings) or `array`/`iterable` (for arrays) outside `callable` (native `callable`, `?callable`,
+    variadic `callable ...$cbs`, or PHPDoc `@param` `callable`, `callable(…): …`, `callable-string`; `\Closure` is not
+    counted), matched by position (before any `...$args`) or case-sensitive argument name: `'func'` (function),
+    `'Foo::m'` and `['Foo', 'm']` (class and method), `[Foo::class, 'm']` and `[$obj, 'm']` (method). String names
+    ignore `namespace` and `use` (leading `\` is stripped); `Foo::class` resolves by `use`.
+  - unqualified or global `method_exists(X, 'm')` and `property_exists(X, 'p')`, where `X` is an expression,
+    `Foo::class` or a class-name string.
+- Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
+  `instanceof`, `$this` rebinding via `Closure::bind`/`bindTo`/`call`/`fromCallable`, `new Cart()` as a use of
+  `Cart::__construct`, and strings outside callbacks.
 
 These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md) (in Russian).
 

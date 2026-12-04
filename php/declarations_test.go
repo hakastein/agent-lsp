@@ -285,12 +285,16 @@ func TestOutline(t *testing.T) {
 			"class Coupon: root src/Shop/Coupon.php:6:7 Coupon",
 			"classconst Coupon::LIMIT: root src/Shop/Coupon.php:8:22 LIMIT",
 			"classconst Coupon::ZERO: root src/Shop/Coupon.php:9:26 ZERO",
+			"property Coupon::code: root src/Shop/Coupon.php:11:33 code",
+			"property Coupon::percent: root src/Shop/Coupon.php:18:17 percent",
 			"method Coupon::__construct: root src/Shop/Coupon.php:25:21 __construct",
+			"property Coupon::tag: root src/Shop/Coupon.php:26:24 tag",
 			"method Coupon::format: root src/Shop/Coupon.php:30:21 format",
 		}},
 		{"src/Shop/Pricing.php", []string{
 			"class Pricing: root src/Shop/Pricing.php:5:7 Pricing",
 			"classconst Pricing::EMPTY: root src/Shop/Pricing.php:7:43 EMPTY",
+			"property Pricing::current: root src/Shop/Pricing.php:9:38 current",
 			"method Pricing::apply: root src/Shop/Pricing.php:11:21 apply",
 			"method Pricing::reset: root src/Shop/Pricing.php:17:21 reset",
 		}},
@@ -315,31 +319,33 @@ func TestReferencesOfNames(t *testing.T) {
 	ix, _ := open(t, root)
 
 	tests := []struct {
-		name string
-		at   place
-		want []place
+		name  string
+		at    place
+		want  []place
+		impls []place
 	}{
 		{"class", place{"src/Shop/Cart.php", "Cart implements"},
-			[]place{{"src/app.php", `Shop\Cart;`}, {"src/app.php", "Cart())"}}},
+			[]place{{"src/app.php", `Shop\Cart;`}, {"src/app.php", "Cart())"}}, nil},
 		{"interface", place{"src/Shop/Contracts/Priced.php", "Priced"},
-			[]place{{"src/Shop/Cart.php", `Shop\Contracts\Priced;`}, {"src/Shop/Cart.php", "Priced, "}}},
+			[]place{{"src/Shop/Cart.php", `Shop\Contracts\Priced;`}, {"src/Shop/Cart.php", "Priced, "}},
+			[]place{{"src/Shop/Cart.php", "Cart implements"}}},
 		{"function", place{"src/Shop/Util/functions.php", "money(int"}, []place{
 			{"src/Shop/Cart.php", `Shop\Util\money;`}, {"src/Shop/Cart.php", "money(1)"},
 			{"src/app.php", `\Shop\Util\money(2)`}, {"src/app.php", `Shop\Util\money(3)`},
-		}},
+		}, nil},
 		{"constant of define, through the fallback", place{"src/Shop/Util/functions.php", "LOCAL'"},
-			[]place{{"src/Shop/Cart.php", "LOCAL;"}}},
+			[]place{{"src/Shop/Cart.php", "LOCAL;"}}, nil},
 		{"class inside DNF type groups", place{"src/Shop/Amount.php", "Amount"}, []place{
 			{"src/Shop/Coupon.php", "Amount ZERO"},
 			{"src/Shop/Pricing.php", `Amount&\Countable)|null EMPTY`},
 			{"src/Shop/Pricing.php", `Amount&\Countable)|null $current`},
 			{"src/Shop/Pricing.php", `Amount&\Countable)|null $base`},
 			{"src/Shop/Pricing.php", "Amount&\\Countable)|null\n"},
-		}},
+		}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.ElementsMatch(t, locations(t, root, tt.want), uses(t, ix, root, tt.at))
+			assert.ElementsMatch(t, locations(t, root, tt.want), uses(t, ix, root, tt.at, tt.impls...))
 		})
 	}
 }

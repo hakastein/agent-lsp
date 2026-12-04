@@ -367,8 +367,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 // References is the uses of the symbol at pos in the packages of the root and, for an interface type or a method of
 // one, the types and methods that implement it, joined over the platforms as targets says. A place seen under more
 // than one platform is in the answer once. Locations come in the order of files, lines and columns. The declaration
-// itself is not a use. Unresolved is empty: gopls resolves every identifier of the packages by types. Its answer to a
-// place where no symbol is and its errors on a position are those of Definition.
+// itself is not a use. Its answer to a place where no symbol is and its errors on a position are those of Definition.
 func (ix *Index) References(pos agentlsp.Position) (agentlsp.References, error) {
 	ctx := context.Background()
 	q, err := ix.ask(ctx, pos)
@@ -624,9 +623,8 @@ func compareLocations(a, b agentlsp.Location) int {
 // the root (the standard library, a dependency, a vendored copy), a method coupled to the renamed one in a package that
 // does not import the package of the declaration, a method fmt finds through any (String, Error, Format), the old name
 // in a file no platform builds (see unbuilt), and, asked from a file not every platform builds, a field or method of a
-// type without a name at the package level; a package is not supported.
-// Unresolved is empty, as in References. Its answer to a place where no symbol is and its errors on a position are
-// those of Definition.
+// type without a name at the package level; a package is not supported. Its answer to a place where no symbol is and
+// its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
 	ctx := context.Background()
 	q, err := ix.ask(ctx, pos)

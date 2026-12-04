@@ -26,12 +26,11 @@ type Location struct {
 	EndColumn int
 }
 
-// References is the answer of References: the places that use the symbol, the declarations that implement or
-// override it, and the places with the symbol's name the analysis could not resolve.
+// References is the answer of References: the places that use the symbol and the declarations that implement or
+// override it.
 type References struct {
 	Uses            []Location
 	Implementations []Location
-	Unresolved      []Location
 }
 
 // Edit replaces the text at Location with NewText.
@@ -40,11 +39,9 @@ type Edit struct {
 	NewText string
 }
 
-// Renaming is the answer of Rename: the edits of every file and the places with the symbol's name the analysis
-// could not resolve. Rename writes nothing.
+// Renaming is the answer of Rename: the edits of every file. Rename writes nothing.
 type Renaming struct {
-	Edits      []Edit
-	Unresolved []Location
+	Edits []Edit
 }
 
 // Origin says where a declaration lives: under the root, or outside the code of the root (the standard library,
@@ -103,6 +100,8 @@ const (
 	KindEnum Kind = "enum"
 	// KindClassConst is a constant of a class, an interface or an enum, also a case of an enum.
 	KindClassConst Kind = "classconst"
+	// KindProperty is a property of a class or a trait, also a promoted constructor parameter.
+	KindProperty Kind = "property"
 )
 
 // Symbol is a named declaration: its name, its kind and the declaration that contains it (Container: the type of a
