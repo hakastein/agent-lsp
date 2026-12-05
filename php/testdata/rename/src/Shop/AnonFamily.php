@@ -43,5 +43,19 @@ function makeAnons(AnonBase $b, AnonContract $c): array
     };
     $b->run(a: 2);
     $c->act(x: 3);
+    $o1->run(anonA: 4);
+    $o2->act(anonX: 5);
+    (new class extends AnonBase {
+        public function run(int $inlineA): int
+        {
+            return $inlineA;
+        }
+    })->run(inlineA: 6);
+    (new class implements AnonContract {
+        public function act(int $inlineX): int
+        {
+            return $inlineX;
+        }
+    })->act(inlineX: 7);
     return [$o1, $o2];
 }

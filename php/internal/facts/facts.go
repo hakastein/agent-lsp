@@ -596,6 +596,12 @@ func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 func (c *collector) StmtClass(n *ast.StmtClass) {
 	if len(n.Args) > 0 {
 		c.callGuards(rawCallee{}, false, n.Args)
+		if n.Name == nil && n.Position != nil {
+			cls := anonClassKey(c.fileTag, n.Position.StartPos)
+			caller := c.classKeyAt(n.Position.StartPos)
+			callee := rawCallee{r: recv{classes: []string{cls}, caller: caller}, method: "__construct", static: true}
+			c.recordNamedArgs(callee, caller, n.Args)
+		}
 	}
 	var extends []ast.Vertex
 	if n.Extends != nil {

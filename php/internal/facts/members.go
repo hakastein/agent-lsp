@@ -574,7 +574,13 @@ func (c *collector) recv(e ast.Vertex) recv {
 		if n.Position != nil {
 			caller = c.classKeyAt(n.Position.StartPos)
 		}
-		return recv{classes: classList(c.classKeyOf(n.Class, n.Position)), caller: caller}
+		cls := c.classKeyOf(n.Class, n.Position)
+		if cls == "" {
+			if sc, ok := n.Class.(*ast.StmtClass); ok && sc.Name == nil && sc.Position != nil {
+				cls = anonClassKey(c.fileTag, sc.Position.StartPos)
+			}
+		}
+		return recv{classes: classList(cls), caller: caller}
 	case *ast.ExprClone:
 		return c.recv(n.Expr)
 	case *ast.ExprVariable:

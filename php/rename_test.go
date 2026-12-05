@@ -961,6 +961,17 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{renAnon, "run(a: $anonA)"},
 		{renAnon, "run(anonA: 1)"},
 		{renAnon, "run(a: 2);"},
+		{renAnon, "run(anonA: 4);"},
+		{renAnon, "run(int $inlineA): int"},
+		{renAnon, "run(inlineA: 6);"},
+	}
+	anonActMethodEdits := []place{
+		{renAnon, "act(int $x): int;"},
+		{renAnon, "act(int $anonX): int"},
+		{renAnon, "act(x: 3);"},
+		{renAnon, "act(anonX: 5);"},
+		{renAnon, "act(int $inlineX): int"},
+		{renAnon, "act(inlineX: 7);"},
 	}
 	anonRunParamEdits := []place{
 		{renAnon, "a): int\n    {\n        return $a;"},
@@ -970,12 +981,20 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{renAnon, "anonA) + $this"},
 		{renAnon, "anonA: 1)"},
 		{renAnon, "a: 2);"},
+		{renAnon, "anonA: 4);"},
+		{renAnon, "inlineA): int"},
+		{renAnon, "inlineA;\n        }"},
+		{renAnon, "inlineA: 6);"},
 	}
 	anonActParamEdits := []place{
 		{renAnon, "x): int;"},
 		{renAnon, "anonX): int"},
 		{renAnon, "anonX;\n        }"},
 		{renAnon, "x: 3);"},
+		{renAnon, "anonX: 5);"},
+		{renAnon, "inlineX): int"},
+		{renAnon, "inlineX;\n        }"},
+		{renAnon, "inlineX: 7);"},
 	}
 
 	tests := []struct {
@@ -1215,14 +1234,22 @@ func TestRenameVarsAndParams(t *testing.T) {
 			edits: anonRunMethodEdits,
 		},
 		{
-			name: "interface method rename includes implementing method in anonymous class implements Iface",
-			at:   place{renAnon, "act(int $x): int;"},
-			to:   "perform",
-			edits: []place{
-				{renAnon, "act(int $x): int;"},
-				{renAnon, "act(int $anonX): int"},
-				{renAnon, "act(x: 3);"},
-			},
+			name:  "interface method rename includes implementing method in anonymous class implements Iface",
+			at:    place{renAnon, "act(int $x): int;"},
+			to:    "perform",
+			edits: anonActMethodEdits,
+		},
+		{
+			name:  "method rename from call on anonymous class object variable",
+			at:    place{renAnon, "run(anonA: 4);"},
+			to:    "exec",
+			edits: anonRunMethodEdits,
+		},
+		{
+			name:  "method rename from call on inline anonymous class expression",
+			at:    place{renAnon, "act(inlineX: 7);"},
+			to:    "perform",
+			edits: anonActMethodEdits,
 		},
 		{
 			name: "base property rename includes property in anonymous class extends Base",
@@ -1263,6 +1290,18 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{
 			name:  "anonymous class implements Iface parameter rename includes interface and named call",
 			at:    place{renAnon, "anonX): int"},
+			to:    "val",
+			edits: anonActParamEdits,
+		},
+		{
+			name:  "parameter rename from named argument on anonymous class object variable",
+			at:    place{renAnon, "anonA: 4);"},
+			to:    "num",
+			edits: anonRunParamEdits,
+		},
+		{
+			name:  "parameter rename from named argument on inline anonymous class expression",
+			at:    place{renAnon, "inlineX: 7);"},
 			to:    "val",
 			edits: anonActParamEdits,
 		},
@@ -1385,6 +1424,22 @@ func TestAnonClassSyntheticKeysNotLeaked(t *testing.T) {
 	anonDefs, err := ix.Definition(startPos(identLocation(t, root, place{renAnon, "run(int $anonA): int"})))
 	require.NoError(t, err)
 	assert.Empty(t, anonDefs)
+
+	for _, call := range []place{
+		{renAnon, "run(anonA: 4);"},
+		{renAnon, "act(anonX: 5);"},
+		{renAnon, "run(inlineA: 6);"},
+		{renAnon, "act(inlineX: 7);"},
+	} {
+		callPos := startPos(identLocation(t, root, call))
+		defs, err := ix.Definition(callPos)
+		require.NoError(t, err)
+		assert.Empty(t, defs, "Definition on %s", call.needle)
+		refs, err := ix.References(callPos)
+		require.NoError(t, err)
+		assert.Empty(t, refs.Uses, "References.Uses on %s", call.needle)
+		assert.Empty(t, refs.Implementations, "References.Implementations on %s", call.needle)
+	}
 }
 
 func TestRenameVarParseErrorPosition(t *testing.T) {
