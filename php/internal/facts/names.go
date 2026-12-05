@@ -2,6 +2,7 @@ package facts
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
 
 	"github.com/VKCOM/php-parser/pkg/ast"
@@ -34,6 +35,27 @@ var reserved = map[string]map[string]bool{
 
 func classKey(fqn string) string    { return "c:" + strings.ToLower(fqn) }
 func functionKey(fqn string) string { return "f:" + strings.ToLower(fqn) }
+
+// anonClassKey is the synthetic key of an anonymous class at byte offset in a file tagged by fileTag. The leading
+// `~` cannot start a PHP identifier and is not a separator in receiver or member encodings.
+func anonClassKey(fileTag string, offset int) string {
+	return "c:~" + fileTag + "~" + strconv.Itoa(offset)
+}
+
+// IsAnonClassKey reports whether key is the synthetic key of an anonymous class.
+func IsAnonClassKey(key string) bool { return strings.HasPrefix(key, "c:~") }
+
+// IsAnonKey reports whether key names an anonymous class or a member of one.
+func IsAnonKey(key string) bool {
+	if IsAnonClassKey(key) {
+		return true
+	}
+	if IsMemberKey(key) {
+		_, cls, _ := SplitMemberKey(key)
+		return IsAnonClassKey(cls)
+	}
+	return false
+}
 
 func constKey(fqn string) string {
 	i := strings.LastIndex(fqn, `\`)

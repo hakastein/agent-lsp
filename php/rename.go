@@ -2,6 +2,7 @@ package php
 
 import (
 	"cmp"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -12,11 +13,13 @@ import (
 	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
-// Rename is the edits that rename the symbol at pos to name in the files under the root. Rename writes nothing.
-// Edits come in the order of files, lines and columns, with duplicates merged. It refuses declarations outside the
-// root (vendor or stubs), magic methods (`__*`), invalid or reserved names, and name conflicts, each with the
-// conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
-// where no symbol is and its errors on a position are those of Definition.
+// Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
+// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. It refuses
+// declarations outside the root (vendor or stubs), magic methods (`__*`), invalid or reserved names, top-level
+// variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`, `${…}`, `extract`,
+// `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name conflicts, each with
+// the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
+// where no symbol, variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
@@ -39,7 +42,7 @@ func (ix *Index) rename(rel string, pos agentlsp.Position, name string) ([]agent
 		return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name)
 	}
 
-	keys, err := ix.symbolAt(pos, r)
+	keys, err := ix.symbolAt(pos, r, true)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +54,10 @@ func (ix *Index) rename(rel string, pos agentlsp.Position, name string) ([]agent
 		if ns {
 			return nil, fmt.Errorf("namespace: %w", agentlsp.ErrNotSupported)
 		}
-		return nil, nil
+		if edits, handled, err := ix.renameNamedArgAt(r, rel, pos, name); handled || err != nil {
+			return edits, err
+		}
+		return ix.renameVarAt(r, rel, pos, name)
 	}
 
 	// If pos stands on a member access or callback calling a method via a trait alias, rename the alias.
@@ -85,7 +91,7 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 	var symKind agentlsp.Kind
 	var oldName string
 	for _, k := range keys {
-		syms, err := ix.symbols(`d.key = ?`, k)
+		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
 			return nil, err
 		}
@@ -95,12 +101,6 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 		if symKind == "" {
 			symKind = syms[0].Kind
 			oldName = syms[0].Name
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					s.Name, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 		declsByKey[k] = syms
 	}
@@ -350,28 +350,15 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
-		syms, err := ix.symbols(`d.key = ?`, k)
+		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
 			return nil, err
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					s.Name, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 		declsByKey[k] = syms
 	}
 	for _, owner := range aliasOwners {
-		syms, err := ix.symbols(`d.key = ?`, owner)
-		if err != nil {
+		if _, err := ix.rootSymbols(owner, oldName); err != nil {
 			return nil, err
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					oldName, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 	}
 
@@ -406,11 +393,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 				}
 				ranges, err := facts.PromotedParamEdits(src, facts.Position{Line: s.Line, Column: s.Column}, name)
 				if err != nil {
-					var issue *facts.RenameIssueError
-					if errors.As(err, &issue) {
-						return nil, fmt.Errorf("%s at %s:%d:%d", issue.Msg, s.File, issue.Pos.Line, issue.Pos.Column)
-					}
-					return nil, err
+					return nil, formatRenameIssue(s.File, err)
 				}
 				for _, rng := range ranges {
 					if err := add(agentlsp.Location{
@@ -467,42 +450,22 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	// Named arguments on resolved constructor calls for promoted properties.
 	if len(ctorKeys) > 0 {
-		type namedRow struct {
-			callee string
-			at     agentlsp.Location
-		}
-		var named []namedRow
-		nRows, err := ix.db.Query(`SELECT f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
-			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
-			WHERE t.name = ?1 AND x.salt = ?2 AND f.root = ?3`, oldName, ix.salt, ix.root)
-		if err := scanRows(nRows, err, func() error {
-			var nr namedRow
-			var p string
-			l := &nr.at
-			if err := nRows.Scan(&p, &nr.callee, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = ix.path(p)
-			named = append(named, nr)
-			return nil
-		}); err != nil {
-			return nil, ix.db.Err(err)
-		}
-		for _, nr := range named {
-			callee := facts.ParseCallee(nr.callee)
+		var err error
+		edits, err = ix.appendNamedArgEdits(edits, []string{oldName}, name, oldName, func(callee facts.Callee, _ string) bool {
 			if callee.Method != "__construct" {
-				continue
+				return false
 			}
 			rec := callee.Receiver
 			rec.StaticAccess = callee.Static
 			for _, t := range r.targets(facts.MemberMethod, "__construct", rec.String()) {
 				if ctorKeys[t] {
-					if err := add(nr.at); err != nil {
-						return nil, err
-					}
-					break
+					return true
 				}
 			}
+			return false
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -967,4 +930,460 @@ func sortCompactEdits(edits []agentlsp.Edit) []agentlsp.Edit {
 		return cmp.Or(compareLocations(a.Location, b.Location), strings.Compare(a.NewText, b.NewText))
 	})
 	return slices.Compact(edits)
+}
+
+func formatRenameIssue(file string, err error) error {
+	var issue *facts.RenameIssueError
+	if errors.As(err, &issue) {
+		return fmt.Errorf("%s at %s:%d:%d", issue.Msg, file, issue.Pos.Line, issue.Pos.Column)
+	}
+	return err
+}
+
+func varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, error) {
+	if vf, ok := cache[file]; ok {
+		return vf, nil
+	}
+	src, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	vf, err := facts.ParseVarFile(src)
+	if err != nil {
+		return nil, formatRenameIssue(file, err)
+	}
+	cache[file] = vf
+	return vf, nil
+}
+
+// rootSymbols returns all declarations of key, or an error with location if any declaration lies outside the root.
+func (ix *Index) rootSymbols(key, label string) ([]keyedSymbol, error) {
+	syms, err := ix.symbols(`d.key = ?`, key)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range syms {
+		if s.Origin != agentlsp.OriginRoot {
+			who := label
+			if who == "" {
+				who = s.Name
+			}
+			return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
+				who, s.Origin, s.File, s.Line, s.Column)
+		}
+	}
+	return syms, nil
+}
+
+// appendNamedArgEdits finds all named argument locations under the root matching names and match, rejects any outside
+// the root, and appends their rename edits.
+func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newName, label string, match func(callee facts.Callee, name string) bool) ([]agentlsp.Edit, error) {
+	for _, argName := range names {
+		type namedRow struct {
+			callee string
+			at     agentlsp.Location
+		}
+		var rowsData []namedRow
+		rows, err := ix.db.Query(`SELECT f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
+			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
+			WHERE t.name = ?1 AND x.salt = ?2 AND f.root = ?3`, argName, ix.salt, ix.root)
+		if err := scanRows(rows, err, func() error {
+			var nr namedRow
+			var p string
+			l := &nr.at
+			if err := rows.Scan(&p, &nr.callee, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+				return err
+			}
+			l.File = ix.path(p)
+			rowsData = append(rowsData, nr)
+			return nil
+		}); err != nil {
+			return nil, ix.db.Err(err)
+		}
+		for _, nr := range rowsData {
+			if !match(facts.ParseCallee(nr.callee), argName) {
+				continue
+			}
+			if origin := ix.Origin(nr.at.File); origin != agentlsp.OriginRoot {
+				return nil, fmt.Errorf("%s is used outside the root (%s) at %s:%d:%d",
+					label, origin, nr.at.File, nr.at.Line, nr.at.Column)
+			}
+			edits = append(edits, agentlsp.Edit{Location: nr.at, NewText: newName})
+		}
+	}
+	return edits, nil
+}
+
+func (ix *Index) declKeyAt(rel string, pos facts.Position) (string, error) {
+	var key string
+	err := ix.db.QueryRow(`SELECT d.key FROM php2_files f
+		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
+		JOIN php2_decls d ON d.facts = x.id
+		WHERE f.root = ?2 AND f.path = ?3 AND d.sl = ?4 AND d.sc = ?5 AND substr(d.key, 1, 3) != 'c:~' LIMIT 1`,
+		ix.salt, ix.root, rel, pos.Line, pos.Column).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return key, ix.db.Err(err)
+}
+
+func (ix *Index) renamePromotedAt(r *resolver, file string, propPos facts.Position, oldName, newName string) ([]agentlsp.Edit, error) {
+	propKeys, err := ix.symbolAt(agentlsp.Position{File: file, Line: propPos.Line, Column: propPos.Column}, r, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(propKeys) == 0 {
+		return nil, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d", file, propPos.Line, propPos.Column)
+	}
+	return ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, oldName, newName)
+}
+
+// renameNamedArgAt handles Rename when pos stands on a named call argument (`f(x: 1)`, `$o->m(x: 1)`,
+// `new C(x: 1)`, `#[Attr(x: 1)]`).
+func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position, name string) ([]agentlsp.Edit, bool, error) {
+	type argRow struct {
+		callee, name string
+	}
+	var found []argRow
+	rows, err := ix.db.Query(`SELECT t.callee, t.name FROM php2_files f
+		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
+		JOIN php2_named_args t ON t.facts = x.id
+		WHERE f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec)`,
+		ix.salt, ix.root, rel, pos.Line, pos.Column)
+	if err := scanRows(rows, err, func() error {
+		var a argRow
+		if err := rows.Scan(&a.callee, &a.name); err != nil {
+			return err
+		}
+		found = append(found, a)
+		return nil
+	}); err != nil {
+		return nil, false, ix.db.Err(err)
+	}
+	if len(found) == 0 {
+		return nil, false, nil
+	}
+
+	varFiles := map[string]*facts.VarFile{}
+	for _, a := range found {
+		callee := facts.ParseCallee(a.callee)
+		var targetKeys []string
+		isMethod := callee.Method != ""
+		if !isMethod {
+			if callee.Func == "" {
+				continue
+			}
+			fn := callee.Func
+			if !r.isDeclared(fn) && callee.Fallback != "" {
+				fn = callee.Fallback
+			}
+			targetKeys = []string{fn}
+		} else {
+			rec := callee.Receiver
+			rec.StaticAccess = callee.Static
+			targetKeys = r.targets(facts.MemberMethod, callee.Method, rec.String())
+		}
+		if r.err != nil {
+			return nil, true, r.err
+		}
+		if len(targetKeys) == 0 {
+			continue
+		}
+
+		var merged []agentlsp.Edit
+		resolved := false
+		for _, key := range targetKeys {
+			syms, err := ix.symbols(`d.key = ?`, key)
+			if err != nil {
+				return nil, true, err
+			}
+			if len(syms) == 0 {
+				continue
+			}
+			resolved = true
+			if !facts.ValidIdent(name) {
+				return nil, true, fmt.Errorf("invalid PHP identifier %q", name)
+			}
+			if _, err := ix.rootSymbols(key, ""); err != nil {
+				return nil, true, err
+			}
+			vf, err := varFileFor(varFiles, syms[0].File)
+			if err != nil {
+				return nil, true, err
+			}
+			pd, ok := vf.ParamByName(facts.Position{Line: syms[0].Line, Column: syms[0].Column}, a.name)
+			if !ok || pd.Variadic {
+				continue
+			}
+			var edits []agentlsp.Edit
+			switch {
+			case pd.Promoted:
+				edits, err = ix.renamePromotedAt(r, syms[0].File, pd.PropPos, pd.Name, name)
+			case isMethod:
+				edits, err = ix.renameMethodParam(r, key, pd.Pos, name, varFiles)
+			default:
+				edits, err = ix.renameFuncParam(r, key, pd.Pos, name, varFiles)
+			}
+			if err != nil {
+				return nil, true, err
+			}
+			merged = append(merged, edits...)
+		}
+		if resolved {
+			return sortCompactEdits(merged), true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// renameVarAt parses the file at pos on demand (writing nothing to the cache) and renames the local variable or
+// parameter standing at pos.
+func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, name string) ([]agentlsp.Edit, error) {
+	var indexed bool
+	if err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_files WHERE root = ?1 AND path = ?2)`,
+		ix.root, rel).Scan(&indexed); err != nil {
+		return nil, ix.db.Err(err)
+	}
+	if !indexed {
+		return nil, nil
+	}
+	varFiles := map[string]*facts.VarFile{}
+	vf, err := varFileFor(varFiles, pos.File)
+	if err != nil {
+		return nil, err
+	}
+	target, err := vf.VarAt(facts.Position{Line: pos.Line, Column: pos.Column})
+	if err != nil {
+		return nil, formatRenameIssue(pos.File, err)
+	}
+	if target.Kind == facts.VarNone {
+		return nil, nil
+	}
+	if !facts.ValidIdent(name) {
+		return nil, fmt.Errorf("invalid PHP identifier %q", name)
+	}
+	if origin := ix.Origin(pos.File); origin != agentlsp.OriginRoot {
+		return nil, fmt.Errorf("$%s is declared outside the root (%s) at %s:%d:%d",
+			target.Name, origin, pos.File, target.Pos.Line, target.Pos.Column)
+	}
+
+	switch target.Kind {
+	case facts.VarPromotedParam:
+		return ix.renamePromotedAt(r, pos.File, target.PropPos, target.Name, name)
+
+	case facts.VarLocal, facts.VarClosureParam:
+		ranges, err := target.Edits(name)
+		if err != nil {
+			return nil, formatRenameIssue(pos.File, err)
+		}
+		return sortCompactEdits(appendRangeEdits(nil, pos.File, ranges, name)), nil
+
+	case facts.VarFuncParam:
+		funcKey, err := ix.declKeyAt(rel, target.DeclPos)
+		if err != nil {
+			return nil, err
+		}
+		if funcKey == "" {
+			return nil, fmt.Errorf("function declaration not found (file changed since Open) at %s:%d:%d",
+				pos.File, target.DeclPos.Line, target.DeclPos.Column)
+		}
+		return ix.renameFuncParam(r, funcKey, target.ParamPos, name, varFiles)
+
+	case facts.VarMethodParam:
+		mKey, err := ix.declKeyAt(rel, target.DeclPos)
+		if err != nil {
+			return nil, err
+		}
+		if mKey == "" {
+			return nil, fmt.Errorf("method declaration not found (file changed since Open) at %s:%d:%d",
+				pos.File, target.DeclPos.Line, target.DeclPos.Column)
+		}
+		return ix.renameMethodParam(r, mKey, target.ParamPos, name, varFiles)
+	}
+	return nil, nil
+}
+
+func appendRangeEdits(edits []agentlsp.Edit, file string, ranges []facts.Range, newName string) []agentlsp.Edit {
+	for _, rng := range ranges {
+		edits = append(edits, agentlsp.Edit{
+			Location: agentlsp.Location{
+				File: file, Line: rng.Start.Line, Column: rng.Start.Column,
+				EndLine: rng.End.Line, EndColumn: rng.End.Column,
+			},
+			NewText: newName,
+		})
+	}
+	return edits
+}
+
+func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name string, varFiles map[string]*facts.VarFile) ([]agentlsp.Edit, error) {
+	syms, err := ix.rootSymbols(funcKey, "")
+	if err != nil {
+		return nil, err
+	}
+	if len(syms) == 0 {
+		return nil, nil
+	}
+
+	var edits []agentlsp.Edit
+	var oldNames []string
+	for _, s := range syms {
+		vf, err := varFileFor(varFiles, s.File)
+		if err != nil {
+			return nil, err
+		}
+		oldName, variadic, ranges, err := vf.DeclParamEdits(facts.Position{Line: s.Line, Column: s.Column}, paramPos, name)
+		if err != nil {
+			return nil, formatRenameIssue(s.File, err)
+		}
+		edits = appendRangeEdits(edits, s.File, ranges, name)
+		if oldName != "" && !variadic && !slices.Contains(oldNames, oldName) {
+			oldNames = append(oldNames, oldName)
+		}
+	}
+
+	if len(oldNames) > 0 {
+		edits, err = ix.appendNamedArgEdits(edits, oldNames, name, "parameter", func(callee facts.Callee, _ string) bool {
+			if callee.Method != "" || callee.Func == "" {
+				return false
+			}
+			fn := callee.Func
+			if !r.isDeclared(fn) && callee.Fallback != "" {
+				fn = callee.Fallback
+			}
+			return fn == funcKey
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sortCompactEdits(edits), r.err
+}
+
+func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name string, varFiles map[string]*facts.VarFile) ([]agentlsp.Edit, error) {
+	_, _, methodName := facts.SplitMemberKey(mKey)
+	var familyKeys []string
+	if strings.EqualFold(methodName, "__construct") {
+		familyKeys = r.ctorFamily(mKey)
+	} else {
+		familyKeys, _ = r.memberFamily([]string{mKey}, nil, facts.MemberMethod, methodName)
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+
+	declsByKey := map[string][]keyedSymbol{}
+	for _, k := range familyKeys {
+		syms, err := ix.rootSymbols(k, "")
+		if err != nil {
+			return nil, err
+		}
+		declsByKey[k] = syms
+	}
+
+	var edits []agentlsp.Edit
+	oldNamesByKey := map[string][]string{}
+	var allOldNames []string
+	for _, k := range familyKeys {
+		for _, s := range declsByKey[k] {
+			vf, err := varFileFor(varFiles, s.File)
+			if err != nil {
+				return nil, err
+			}
+			oldName, variadic, ranges, err := vf.DeclParamEdits(facts.Position{Line: s.Line, Column: s.Column}, paramPos, name)
+			if err != nil {
+				return nil, formatRenameIssue(s.File, err)
+			}
+			edits = appendRangeEdits(edits, s.File, ranges, name)
+			if oldName != "" && !variadic {
+				if !slices.Contains(oldNamesByKey[k], oldName) {
+					oldNamesByKey[k] = append(oldNamesByKey[k], oldName)
+				}
+				if !slices.Contains(allOldNames, oldName) {
+					allOldNames = append(allOldNames, oldName)
+				}
+			}
+		}
+	}
+
+	if len(allOldNames) > 0 {
+		var err error
+		edits, err = ix.appendNamedArgEdits(edits, allOldNames, name, "parameter", func(callee facts.Callee, argName string) bool {
+			if callee.Method == "" {
+				return false
+			}
+			rec := callee.Receiver
+			rec.StaticAccess = callee.Static
+			for _, t := range r.targets(facts.MemberMethod, callee.Method, rec.String()) {
+				if slices.Contains(oldNamesByKey[t], argName) {
+					return true
+				}
+			}
+			return false
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sortCompactEdits(edits), r.err
+}
+
+// ctorFamily computes the connected component of non-private __construct declarations linked by an abstract
+// (interface or abstract class) __construct contract. Concrete constructors without an abstract __construct
+// contract are exempt from LSP signature compatibility in PHP and stay alone.
+func (r *resolver) ctorFamily(seedKey string) []string {
+	if r.isPrivate(seedKey) {
+		return []string{seedKey}
+	}
+	_, seedCls, _ := facts.SplitMemberKey(seedKey)
+	inFamily := map[string]bool{seedKey: true}
+	family := []string{seedKey}
+	expanded := map[string]bool{}
+	var queue []string
+
+	enqueueAbstract := func(cls string) {
+		if !expanded[cls] {
+			expanded[cls] = true
+			queue = append(queue, cls)
+		}
+	}
+	addMember := func(cls string) string {
+		k := facts.MemberKey(facts.MemberMethod, cls, "__construct")
+		if !r.isDeclared(k) || r.isPrivate(k) {
+			return ""
+		}
+		if !inFamily[k] {
+			inFamily[k] = true
+			family = append(family, k)
+		}
+		return k
+	}
+
+	if r.isAbstract(seedKey) {
+		enqueueAbstract(seedCls)
+	}
+	for _, anc := range r.ancestors(seedCls) {
+		k := facts.MemberKey(facts.MemberMethod, anc, "__construct")
+		if r.isDeclared(k) && !r.isPrivate(k) && r.isAbstract(k) {
+			addMember(anc)
+			enqueueAbstract(anc)
+		}
+	}
+	for len(queue) > 0 && r.err == nil {
+		absCls := queue[0]
+		queue = queue[1:]
+		for _, sub := range r.subtypes(absCls, "", false) {
+			if k := addMember(sub); k != "" && r.isAbstract(k) {
+				enqueueAbstract(sub)
+			}
+			for _, anc := range r.ancestors(sub) {
+				k := facts.MemberKey(facts.MemberMethod, anc, "__construct")
+				if r.isDeclared(k) && !r.isPrivate(k) && r.isAbstract(k) {
+					addMember(anc)
+					enqueueAbstract(anc)
+				}
+			}
+		}
+	}
+	return family
 }

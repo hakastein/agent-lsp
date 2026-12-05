@@ -7,6 +7,7 @@ import (
 
 	"github.com/VKCOM/php-parser/pkg/ast"
 	phperrors "github.com/VKCOM/php-parser/pkg/errors"
+	"github.com/VKCOM/php-parser/pkg/token"
 	"github.com/VKCOM/php-parser/pkg/visitor"
 	"github.com/VKCOM/php-parser/pkg/visitor/traverser"
 
@@ -75,104 +76,357 @@ type RenameIssueError struct {
 
 func (e *RenameIssueError) Error() string { return e.Msg }
 
+// VarTargetKind classifies what variable or parameter stands at a position in a PHP file.
+type VarTargetKind int
+
+const (
+	VarNone          VarTargetKind = iota
+	VarLocal                       // local variable in a function, method, closure, or arrow function
+	VarFuncParam                   // parameter of a StmtFunction
+	VarMethodParam                 // parameter of a StmtClassMethod
+	VarClosureParam                // parameter of an ExprClosure or ExprArrowFunction
+	VarPromotedParam               // promoted constructor parameter (property)
+)
+
+// VarFile is the scope tree and variable occurrences of one PHP file built by paramBodyWalker.
+type VarFile struct {
+	lines  lines
+	scopes []*varScope
+	occs   []varOcc
+}
+
+// VarTarget describes the variable or parameter found at a position in a VarFile.
+type VarTarget struct {
+	Kind     VarTargetKind
+	Name     string   // variable or parameter name without "$"
+	Pos      Position // position of the hit name (for error reporting)
+	DeclPos  Position // start of function/method name identifier (VarFuncParam, VarMethodParam)
+	PropPos  Position // start of promoted property name without "$" (VarPromotedParam)
+	ParamPos int      // 0-based parameter index (VarFuncParam, VarMethodParam, VarClosureParam)
+	Variadic bool
+	file     *VarFile
+	scope    *varScope
+}
+
+// ParamDecl describes one parameter of a function or method declaration.
+type ParamDecl struct {
+	Pos      int
+	Name     string
+	PropPos  Position
+	Promoted bool
+	Variadic bool
+}
+
+// ParseVarFile parses src and builds its variable scope tree in a single paramBodyWalker pass.
+// Syntax errors return a *RenameIssueError at the first parse error position.
+func ParseVarFile(src []byte) (*VarFile, error) {
+	var parseErrs []*phperrors.Error
+	root, err := parsePHP(src, func(e *phperrors.Error) { parseErrs = append(parseErrs, e) })
+	ls := newLines(src)
+	if err != nil || root == nil || len(parseErrs) > 0 {
+		pos := Position{Line: 1, Column: 1}
+		if len(parseErrs) > 0 && parseErrs[0].Pos != nil {
+			pos = ls.at(parseErrs[0].Pos.StartPos)
+		}
+		return nil, &RenameIssueError{Pos: pos, Msg: "cannot parse file for variable rename"}
+	}
+	w := &paramBodyWalker{
+		lines:   ls,
+		skipVar: map[ast.Vertex]bool{},
+		seenDoc: map[int]bool{},
+	}
+	traverser.NewTraverser(w).Traverse(root)
+
+	top := &varScope{start: 0, end: len(src) + 1, kind: varScopeTop}
+	scopes := append([]*varScope{top}, w.scopes...)
+	slices.SortStableFunc(scopes, func(a, b *varScope) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return b.end - a.end
+	})
+	for i, s := range scopes[1:] {
+		s.parent = innermostVarScope(scopes[:i+1], s.start)
+	}
+	return &VarFile{lines: ls, scopes: scopes, occs: w.occs}, nil
+}
+
 // PromotedParamEdits finds all edits inside the constructor body and docblock for renaming the promoted constructor
 // parameter whose property name starts at propPos to newName. It returns a *RenameIssueError on conflict, parse
 // failure, missing constructor (e.g. file changed since Open), or dynamic scope constructs.
 func PromotedParamEdits(src []byte, propPos Position, newName string) ([]Range, error) {
-	var parseErrs []string
-	root, err := parsePHP(src, func(e *phperrors.Error) { parseErrs = append(parseErrs, e.String()) })
-	if err != nil || root == nil || len(parseErrs) > 0 {
+	vf, err := ParseVarFile(src)
+	if err != nil {
 		return nil, &RenameIssueError{Pos: propPos, Msg: "cannot parse constructor file for promoted parameter"}
 	}
-	ls := newLines(src)
-	finder := &ctorFinder{lines: ls, want: propPos}
-	traverser.NewTraverser(finder).Traverse(root)
-	if finder.ctor == nil || finder.param == nil {
+	var ctor *varScope
+	var param paramInfo
+	found := false
+	for _, s := range vf.scopes {
+		if s.kind != varScopeMethod || !strings.EqualFold(s.declName, "__construct") {
+			continue
+		}
+		for _, p := range s.params {
+			if p.promoted && p.r.Start == propPos {
+				ctor, param, found = s, p, true
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
 		return nil, &RenameIssueError{Pos: propPos, Msg: "promoted constructor parameter not found (file changed since Open)"}
 	}
-	oldName := finder.oldName
-	if newName == "this" {
-		return nil, &RenameIssueError{Pos: propPos, Msg: "cannot rename promoted parameter to $this"}
+	if err := checkVarTargetName(newName, propPos, "promoted parameter"); err != nil {
+		return nil, err
 	}
-	if newName != oldName {
-		for _, p := range finder.ctor.Params {
-			param, ok := p.(*ast.Parameter)
-			if !ok || param == finder.param {
+	return vf.resolve(ctor, param.name, newName, true, param.pos, "promoted parameter in constructor")
+}
+
+// VarAt finds the variable or parameter standing at pos in vf. It returns a *RenameIssueError for `$this`,
+// superglobals, variable variables, top-level variables, or variables in opaque scopes (such as class bodies outside
+// methods).
+func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
+	// 1. Parameter declarations on any function, method, closure, or arrow function.
+	for _, s := range vf.scopes[1:] {
+		for _, p := range s.params {
+			if !rangeContains(p.full, pos) {
 				continue
 			}
-			if variable(param.Var) == newName {
-				return nil, &RenameIssueError{
-					Pos: varNameRange(ls, param.Var).Start,
-					Msg: fmt.Sprintf("would conflict with parameter $%s", newName),
-				}
+			if p.name == "this" {
+				return VarTarget{}, &RenameIssueError{Pos: p.r.Start, Msg: "cannot rename $this"}
 			}
+			if superglobals[p.name] {
+				return VarTarget{}, &RenameIssueError{Pos: p.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", p.name)}
+			}
+			return vf.targetForScope(s, p.name, p.r.Start), nil
 		}
 	}
 
-	var edits []Range
-	// Constructor docblock `@param ... $oldName`.
-	if t := docToken(firstToken(finder.ctor)); t != nil {
-		doc := string(t.Value)
-		open := t.Position.StartPos
-		forEachBlockTag(doc, func(tag docTag) bool {
-			if (tag.kind == "param" || tag.kind == "param-out" || tag.kind == "param-closure-this") &&
-				tag.varName == oldName && tag.varStart < tag.varEnd {
-				edits = append(edits, Range{Start: ls.at(open + tag.varStart), End: ls.at(open + tag.varEnd)})
+	// 2. Docblock `@param` / `@param-out` / `@param-closure-this` tags on any function, method, closure, or arrow.
+	for _, s := range vf.scopes[1:] {
+		if s.doc == nil || s.doc.Position == nil {
+			continue
+		}
+		open := s.doc.Position.StartPos
+		var hit paramInfo
+		found := false
+		forEachBlockTag(string(s.doc.Value), func(tag docTag) bool {
+			if (tag.kind != "param" && tag.kind != "param-out" && tag.kind != "param-closure-this") ||
+				tag.varName == "" || tag.varStart >= tag.varEnd {
+				return true
+			}
+			full := Range{Start: vf.lines.at(open + tag.varStart - 1), End: vf.lines.at(open + tag.varEnd)}
+			if !rangeContains(full, pos) {
+				return true
+			}
+			if p, ok := s.paramByName[tag.varName]; ok {
+				hit, found = p, true
+				return false
 			}
 			return true
 		})
+		if found {
+			return vf.targetForScope(s, hit.name, hit.r.Start), nil
+		}
 	}
 
-	if finder.ctor.Stmt == nil {
-		return nil, &RenameIssueError{Pos: propPos, Msg: "constructor body not found for promoted parameter"}
-	}
-	stmtPos := finder.ctor.Stmt.GetPosition()
-	if stmtPos == nil {
-		return nil, &RenameIssueError{Pos: propPos, Msg: "constructor body position unavailable for promoted parameter"}
-	}
-
-	w := &paramBodyWalker{
-		lines:   ls,
-		oldName: oldName,
-		newName: newName,
-		skipVar: map[ast.Vertex]bool{},
-		seenDoc: map[int]bool{},
-	}
-	traverser.NewTraverser(w).Traverse(finder.ctor.Stmt)
-
-	bodyEdits, err := w.resolve(stmtPos.StartPos, stmtPos.EndPos)
-	if err != nil {
-		return nil, err
-	}
-	return append(edits, bodyEdits...), nil
-}
-
-type ctorFinder struct {
-	visitor.Null
-	lines   lines
-	want    Position
-	ctor    *ast.StmtClassMethod
-	param   *ast.Parameter
-	oldName string
-}
-
-func (f *ctorFinder) StmtClassMethod(n *ast.StmtClassMethod) {
-	if f.ctor != nil || !strings.EqualFold(identName(n.Name), "__construct") {
-		return
-	}
-	for _, p := range n.Params {
-		param, ok := p.(*ast.Parameter)
-		if !ok || len(param.Modifiers) == 0 {
+	// 3. Closure `use ($x)` captures: walk upward from the closure's parent scope.
+	for _, s := range vf.scopes[1:] {
+		if s.kind != varScopeClosure {
 			continue
 		}
-		r := varNameRange(f.lines, param.Var)
-		if r.Start == f.want {
-			f.ctor = n
-			f.param = param
-			f.oldName = variable(param.Var)
-			return
+		for name, u := range s.uses {
+			if !rangeContains(u.full, pos) {
+				continue
+			}
+			if superglobals[name] {
+				return VarTarget{}, &RenameIssueError{Pos: u.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", name)}
+			}
+			return vf.resolveVarTarget(s.parent, name, u.r.Start)
 		}
 	}
+
+	// 4. Body occurrences (prefer non-dynamic over outer dynamic spans such as `$$x`).
+	var dynHit *varOcc
+	for i := range vf.occs {
+		occ := &vf.occs[i]
+		if !rangeContains(occ.full, pos) {
+			continue
+		}
+		switch occ.kind {
+		case "dynamic":
+			if dynHit == nil {
+				dynHit = occ
+			}
+		case "this":
+			return VarTarget{}, &RenameIssueError{Pos: occ.r.Start, Msg: "cannot rename $this"}
+		case "var", "global", "compact", "docvar":
+			if superglobals[occ.name] {
+				return VarTarget{}, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", occ.name)}
+			}
+			s := innermostVarScope(vf.scopes, occ.at)
+			return vf.resolveVarTarget(s, occ.name, occ.r.Start)
+		}
+	}
+	if dynHit != nil {
+		return VarTarget{}, &RenameIssueError{Pos: dynHit.r.Start, Msg: fmt.Sprintf("cannot rename variable with %s", dynHit.msg)}
+	}
+	return VarTarget{Kind: VarNone}, nil
+}
+
+func (vf *VarFile) resolveVarTarget(start *varScope, name string, hitPos Position) (VarTarget, error) {
+	owner := ownerScope(start, name)
+	switch owner.kind {
+	case varScopeTop:
+		return VarTarget{}, &RenameIssueError{Pos: hitPos, Msg: fmt.Sprintf("cannot rename top-level variable $%s", name)}
+	case varScopeOpaque:
+		return VarTarget{}, &RenameIssueError{Pos: hitPos, Msg: fmt.Sprintf("cannot rename variable $%s outside function or method scope", name)}
+	}
+	return vf.targetForScope(owner, name, hitPos), nil
+}
+
+func ownerScope(s *varScope, name string) *varScope {
+	for s != nil {
+		if _, isParam := s.paramByName[name]; isParam {
+			return s
+		}
+		switch s.kind {
+		case varScopeArrow:
+			s = s.parent
+		case varScopeClosure:
+			if _, used := s.uses[name]; used {
+				s = s.parent
+			} else {
+				return s
+			}
+		default:
+			return s
+		}
+	}
+	return nil
+}
+
+func (vf *VarFile) targetForScope(s *varScope, name string, hitPos Position) VarTarget {
+	if p, ok := s.paramByName[name]; ok {
+		if p.promoted {
+			return VarTarget{Kind: VarPromotedParam, Name: name, Pos: hitPos, PropPos: p.r.Start}
+		}
+		t := VarTarget{
+			Name:     name,
+			Pos:      hitPos,
+			DeclPos:  s.declNamePos,
+			ParamPos: p.pos,
+			Variadic: p.variadic,
+			file:     vf,
+			scope:    s,
+		}
+		switch s.kind {
+		case varScopeFunc:
+			t.Kind = VarFuncParam
+		case varScopeMethod:
+			t.Kind = VarMethodParam
+		default:
+			t.Kind = VarClosureParam
+		}
+		return t
+	}
+	return VarTarget{Kind: VarLocal, Name: name, Pos: hitPos, file: vf, scope: s}
+}
+
+// Edits returns the single-file edits for renaming a local variable or closure/arrow/anonymous-method parameter.
+func (t VarTarget) Edits(newName string) ([]Range, error) {
+	subject := "variable"
+	isParam := false
+	paramIdx := -1
+	if t.Kind != VarLocal {
+		subject = "parameter"
+		isParam = true
+		paramIdx = t.ParamPos
+	}
+	if err := checkVarTargetName(newName, t.Pos, subject); err != nil {
+		return nil, err
+	}
+	return t.file.resolve(t.scope, t.Name, newName, isParam, paramIdx, subject)
+}
+
+// ParamByName finds the parameter named name on the function or method whose name starts at declPos.
+func (vf *VarFile) ParamByName(declPos Position, name string) (ParamDecl, bool) {
+	s := vf.declScopeAt(declPos)
+	if s == nil {
+		return ParamDecl{}, false
+	}
+	p, ok := s.paramByName[name]
+	if !ok {
+		return ParamDecl{}, false
+	}
+	return ParamDecl{Pos: p.pos, Name: p.name, PropPos: p.r.Start, Promoted: p.promoted, Variadic: p.variadic}, true
+}
+
+// DeclParamEdits computes the edits in vf for renaming the parameter at 0-based position paramPos of the function
+// or method whose name starts at declPos to newName. If the declaration has fewer than paramPos+1 parameters, it
+// still checks for a parameter name conflict with newName and returns an empty oldName and no edits.
+func (vf *VarFile) DeclParamEdits(declPos Position, paramPos int, newName string) (oldName string, variadic bool, edits []Range, err error) {
+	s := vf.declScopeAt(declPos)
+	if s == nil {
+		return "", false, nil, &RenameIssueError{Pos: declPos, Msg: "declaration not found (file changed since Open)"}
+	}
+	if err := checkVarTargetName(newName, declPos, "parameter"); err != nil {
+		return "", false, nil, err
+	}
+	if paramPos >= len(s.params) {
+		if p, exists := s.paramByName[newName]; exists {
+			return "", false, nil, &RenameIssueError{
+				Pos: p.r.Start,
+				Msg: fmt.Sprintf("would conflict with parameter $%s", newName),
+			}
+		}
+		return "", false, nil, nil
+	}
+	p := s.params[paramPos]
+	if p.promoted {
+		return "", false, nil, &RenameIssueError{
+			Pos: p.r.Start,
+			Msg: fmt.Sprintf("parameter $%s is a promoted property", p.name),
+		}
+	}
+	edits, err = vf.resolve(s, p.name, newName, true, paramPos, "parameter")
+	if err != nil {
+		return "", false, nil, err
+	}
+	return p.name, p.variadic, edits, nil
+}
+
+func (vf *VarFile) declScopeAt(declPos Position) *varScope {
+	for _, s := range vf.scopes[1:] {
+		if (s.kind == varScopeFunc || s.kind == varScopeMethod) && s.declNamePos == declPos {
+			return s
+		}
+	}
+	return nil
+}
+
+func checkVarTargetName(newName string, at Position, subject string) error {
+	if newName == "this" {
+		return &RenameIssueError{Pos: at, Msg: fmt.Sprintf("cannot rename %s to $this", subject)}
+	}
+	if superglobals[newName] {
+		return &RenameIssueError{Pos: at, Msg: fmt.Sprintf("cannot rename %s to superglobal $%s", subject, newName)}
+	}
+	return nil
+}
+
+func rangeContains(r Range, pos Position) bool {
+	if r.Start.Line == 0 {
+		return false
+	}
+	return posLessEq(r.Start, pos) && posLessEq(pos, r.End)
+}
+
+func posLessEq(a, b Position) bool {
+	return a.Line < b.Line || a.Line == b.Line && a.Column <= b.Column
 }
 
 func varNameRange(ls lines, v ast.Vertex) Range {
@@ -187,38 +441,79 @@ func varNameRange(ls lines, v ast.Vertex) Range {
 	return Range{Start: ls.at(id.Position.StartPos + 1), End: ls.at(id.Position.EndPos)}
 }
 
+func varFullRange(ls lines, v ast.Vertex) Range {
+	ev, ok := v.(*ast.ExprVariable)
+	if !ok {
+		return Range{}
+	}
+	id, ok := ev.Name.(*ast.Identifier)
+	if !ok || id.Position == nil {
+		return Range{}
+	}
+	return ls.span(id.Position)
+}
+
+func varRawName(v ast.Vertex) string {
+	ev, ok := v.(*ast.ExprVariable)
+	if !ok {
+		return ""
+	}
+	id, ok := ev.Name.(*ast.Identifier)
+	if !ok {
+		return ""
+	}
+	return strings.TrimPrefix(string(id.Value), "$")
+}
+
 type varScopeKind int
 
 const (
-	varScopeRoot varScopeKind = iota
-	varScopeArrow
-	varScopeClosure
+	varScopeTop varScopeKind = iota
 	varScopeOpaque
+	varScopeFunc
+	varScopeMethod
+	varScopeClosure
+	varScopeArrow
 )
 
+type paramInfo struct {
+	pos      int
+	name     string
+	r        Range // identifier without "$"
+	full     Range // "$name"
+	promoted bool
+	variadic bool
+}
+
+type varRange struct {
+	r    Range // identifier without "$"
+	full Range // "$name"
+}
+
 type varScope struct {
-	start, end int
-	kind       varScopeKind
-	parent     *varScope
-	params     map[string]Range
-	uses       map[string]Range
-	captures   bool
-	usesOld    bool
+	start, end  int
+	kind        varScopeKind
+	parent      *varScope
+	declName    string               // function or method name
+	declNamePos Position             // start of function or method name identifier
+	doc         *token.Token         // docblock directly preceding function/method/closure/arrow
+	params      []paramInfo          // ordered parameters
+	paramByName map[string]paramInfo // parameter name -> paramInfo
+	uses        map[string]varRange  // closure `use ($x)` variables
 }
 
 type varOcc struct {
 	at   int
 	name string
-	r    Range
-	kind string // "var", "global", "compact", "docvar", "dynamic"
+	r    Range  // editable identifier range without "$"
+	full Range  // hit-test range (includes "$" for variables and docblock tags)
+	kind string // "var", "this", "global", "compact", "docvar", "dynamic"
 	msg  string
 }
 
 type paramBodyWalker struct {
 	visitor.Null
 	lines   lines
-	oldName string
-	newName string
 	skipVar map[ast.Vertex]bool
 	seenDoc map[int]bool
 	scopes  []*varScope
@@ -229,10 +524,42 @@ func (w *paramBodyWalker) addScope(s *varScope) {
 	w.scopes = append(w.scopes, s)
 }
 
-func (w *paramBodyWalker) StmtFunction(n *ast.StmtFunction) {
-	if p := n.GetPosition(); p != nil {
-		w.addScope(&varScope{start: p.StartPos, end: p.EndPos, kind: varScopeOpaque})
+func (w *paramBodyWalker) collectParams(params []ast.Vertex) ([]paramInfo, map[string]paramInfo) {
+	if len(params) == 0 {
+		return nil, nil
 	}
+	out := make([]paramInfo, 0, len(params))
+	byName := make(map[string]paramInfo, len(params))
+	for i, pv := range params {
+		param, ok := pv.(*ast.Parameter)
+		if !ok {
+			continue
+		}
+		w.skipVar[param.Var] = true
+		tail := param.Var
+		if param.DefaultValue != nil {
+			tail = param.DefaultValue
+		}
+		if p := param.GetPosition(); p != nil && tail != nil {
+			if tp := tail.GetPosition(); tp != nil && p.EndPos > tp.EndPos {
+				w.addScope(&varScope{start: tp.EndPos, end: p.EndPos, kind: varScopeOpaque})
+			}
+		}
+		name := varRawName(param.Var)
+		info := paramInfo{
+			pos:      i,
+			name:     name,
+			r:        varNameRange(w.lines, param.Var),
+			full:     varFullRange(w.lines, param.Var),
+			promoted: len(param.Modifiers) > 0,
+			variadic: param.VariadicTkn != nil,
+		}
+		out = append(out, info)
+		if name != "" {
+			byName[name] = info
+		}
+	}
+	return out, byName
 }
 
 func (w *paramBodyWalker) StmtClass(n *ast.StmtClass) {
@@ -243,21 +570,96 @@ func (w *paramBodyWalker) StmtClass(n *ast.StmtClass) {
 	}
 }
 
+func (w *paramBodyWalker) StmtInterface(n *ast.StmtInterface) {
+	if p := n.GetPosition(); p != nil {
+		if body := startOf(n.OpenCurlyBracketTkn); body >= 0 {
+			w.addScope(&varScope{start: body, end: p.EndPos, kind: varScopeOpaque})
+		}
+	}
+}
+
+func (w *paramBodyWalker) StmtTrait(n *ast.StmtTrait) {
+	if p := n.GetPosition(); p != nil {
+		if body := startOf(n.OpenCurlyBracketTkn); body >= 0 {
+			w.addScope(&varScope{start: body, end: p.EndPos, kind: varScopeOpaque})
+		}
+	}
+}
+
+func (w *paramBodyWalker) StmtEnum(n *ast.StmtEnum) {
+	if p := n.GetPosition(); p != nil {
+		if body := startOf(n.OpenCurlyBracketTkn); body >= 0 {
+			w.addScope(&varScope{start: body, end: p.EndPos, kind: varScopeOpaque})
+		}
+	}
+}
+
+func (w *paramBodyWalker) StmtProperty(n *ast.StmtProperty) {
+	w.skipVar[n.Var] = true
+}
+
+func (w *paramBodyWalker) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
+	w.skipVar[n.Prop] = true
+}
+
+func (w *paramBodyWalker) StmtFunction(n *ast.StmtFunction) {
+	p := n.GetPosition()
+	if p == nil {
+		return
+	}
+	params, byName := w.collectParams(n.Params)
+	var declPos Position
+	if id, ok := n.Name.(*ast.Identifier); ok && id.Position != nil {
+		declPos = w.lines.at(id.Position.StartPos)
+	}
+	w.addScope(&varScope{
+		start:       p.StartPos,
+		end:         p.EndPos,
+		kind:        varScopeFunc,
+		declName:    identName(n.Name),
+		declNamePos: declPos,
+		doc:         docToken(firstToken(n)),
+		params:      params,
+		paramByName: byName,
+	})
+}
+
+func (w *paramBodyWalker) StmtClassMethod(n *ast.StmtClassMethod) {
+	p := n.GetPosition()
+	if p == nil {
+		return
+	}
+	params, byName := w.collectParams(n.Params)
+	var declPos Position
+	if id, ok := n.Name.(*ast.Identifier); ok && id.Position != nil {
+		declPos = w.lines.at(id.Position.StartPos)
+	}
+	w.addScope(&varScope{
+		start:       p.StartPos,
+		end:         p.EndPos,
+		kind:        varScopeMethod,
+		declName:    identName(n.Name),
+		declNamePos: declPos,
+		doc:         docToken(firstToken(n)),
+		params:      params,
+		paramByName: byName,
+	})
+}
+
 func (w *paramBodyWalker) ExprArrowFunction(n *ast.ExprArrowFunction) {
 	p := n.GetPosition()
 	if p == nil {
 		return
 	}
-	params := map[string]Range{}
-	for _, pv := range n.Params {
-		if param, ok := pv.(*ast.Parameter); ok {
-			w.skipVar[param.Var] = true
-			if name := variable(param.Var); name != "" {
-				params[name] = varNameRange(w.lines, param.Var)
-			}
-		}
-	}
-	w.addScope(&varScope{start: p.StartPos, end: p.EndPos, kind: varScopeArrow, params: params})
+	params, byName := w.collectParams(n.Params)
+	w.addScope(&varScope{
+		start:       p.StartPos,
+		end:         p.EndPos,
+		kind:        varScopeArrow,
+		doc:         docToken(firstToken(n)),
+		params:      params,
+		paramByName: byName,
+	})
 }
 
 func (w *paramBodyWalker) ExprClosure(n *ast.ExprClosure) {
@@ -265,46 +667,67 @@ func (w *paramBodyWalker) ExprClosure(n *ast.ExprClosure) {
 	if p == nil {
 		return
 	}
-	params := map[string]Range{}
-	for _, pv := range n.Params {
-		if param, ok := pv.(*ast.Parameter); ok {
-			w.skipVar[param.Var] = true
-			if name := variable(param.Var); name != "" {
-				params[name] = varNameRange(w.lines, param.Var)
-			}
-		}
-	}
-	uses := map[string]Range{}
+	params, byName := w.collectParams(n.Params)
+	uses := map[string]varRange{}
 	for _, uv := range n.Uses {
 		if use, ok := uv.(*ast.ExprClosureUse); ok {
 			w.skipVar[use.Var] = true
 			if name := variable(use.Var); name != "" {
-				uses[name] = varNameRange(w.lines, use.Var)
+				uses[name] = varRange{r: varNameRange(w.lines, use.Var), full: varFullRange(w.lines, use.Var)}
 			}
 		}
 	}
-	w.addScope(&varScope{start: p.StartPos, end: p.EndPos, kind: varScopeClosure, params: params, uses: uses})
-}
-
-func (w *paramBodyWalker) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
-	w.skipVar[n.Prop] = true
+	w.addScope(&varScope{
+		start:       p.StartPos,
+		end:         p.EndPos,
+		kind:        varScopeClosure,
+		doc:         docToken(firstToken(n)),
+		params:      params,
+		paramByName: byName,
+		uses:        uses,
+	})
 }
 
 func (w *paramBodyWalker) ExprVariable(n *ast.ExprVariable) {
 	if w.skipVar[n] || n.Position == nil {
 		return
 	}
-	if _, ok := n.Name.(*ast.Identifier); !ok {
-		w.occs = append(w.occs, varOcc{
-			at: n.Position.StartPos, kind: "dynamic", r: w.lines.span(n.Position),
-			msg: "cannot rename promoted parameter in constructor with variable variables",
-		})
+	id, ok := n.Name.(*ast.Identifier)
+	if !ok {
+		r := w.lines.span(n.Position)
+		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, kind: "dynamic", r: r, full: r, msg: "variable variables"})
 		return
 	}
-	name := variable(n)
-	if name == w.oldName || name == w.newName {
-		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: name, kind: "var", r: varNameRange(w.lines, n)})
+	name := strings.TrimPrefix(string(id.Value), "$")
+	if name == "" {
+		return
 	}
+	r, full := varNameRange(w.lines, n), varFullRange(w.lines, n)
+	if name == "this" {
+		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: "this", kind: "this", r: r, full: full})
+		return
+	}
+	w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: name, kind: "var", r: r, full: full})
+}
+
+func (w *paramBodyWalker) ScalarEncapsedStringVar(n *ast.ScalarEncapsedStringVar) {
+	if n.Position == nil {
+		return
+	}
+	id, ok := n.Name.(*ast.Identifier)
+	if !ok || id.Position == nil {
+		r := w.lines.span(n.Position)
+		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, kind: "dynamic", r: r, full: r, msg: "variable variables"})
+		return
+	}
+	name := string(id.Value)
+	r := w.lines.span(id.Position)
+	full := Range{Start: w.lines.at(n.Position.StartPos), End: r.End}
+	if name == "this" {
+		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: "this", kind: "this", r: r, full: full})
+		return
+	}
+	w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: name, kind: "var", r: r, full: full})
 }
 
 func (w *paramBodyWalker) StmtGlobal(n *ast.StmtGlobal) {
@@ -315,39 +738,35 @@ func (w *paramBodyWalker) StmtGlobal(n *ast.StmtGlobal) {
 		if p == nil {
 			continue
 		}
-		if name := variable(v); name == w.oldName || name == w.newName {
-			w.occs = append(w.occs, varOcc{at: p.StartPos, name: name, kind: "global", r: varNameRange(w.lines, v)})
+		if name := varRawName(v); name == "this" {
+			w.occs = append(w.occs, varOcc{
+				at: p.StartPos, name: "this", kind: "this",
+				r: varNameRange(w.lines, v), full: varFullRange(w.lines, v),
+			})
+		} else if name != "" {
+			w.occs = append(w.occs, varOcc{
+				at: p.StartPos, name: name, kind: "global",
+				r: varNameRange(w.lines, v), full: varFullRange(w.lines, v),
+			})
 		} else if ev, ok := v.(*ast.ExprVariable); ok {
 			if _, id := ev.Name.(*ast.Identifier); !id {
-				w.occs = append(w.occs, varOcc{
-					at: p.StartPos, kind: "dynamic", r: w.lines.span(p),
-					msg: "cannot rename promoted parameter in constructor with dynamic global",
-				})
+				r := w.lines.span(p)
+				w.occs = append(w.occs, varOcc{at: p.StartPos, kind: "dynamic", r: r, full: r, msg: "dynamic global"})
 			}
 		}
 	}
 }
 
-func (w *paramBodyWalker) ExprEval(n *ast.ExprEval) { w.addDynamic(n, "eval") }
-func (w *paramBodyWalker) ExprInclude(n *ast.ExprInclude) {
-	w.addDynamic(n, "include")
-}
-func (w *paramBodyWalker) ExprIncludeOnce(n *ast.ExprIncludeOnce) {
-	w.addDynamic(n, "include_once")
-}
-func (w *paramBodyWalker) ExprRequire(n *ast.ExprRequire) {
-	w.addDynamic(n, "require")
-}
-func (w *paramBodyWalker) ExprRequireOnce(n *ast.ExprRequireOnce) {
-	w.addDynamic(n, "require_once")
-}
+func (w *paramBodyWalker) ExprEval(n *ast.ExprEval)               { w.addDynamic(n, "eval") }
+func (w *paramBodyWalker) ExprInclude(n *ast.ExprInclude)         { w.addDynamic(n, "include") }
+func (w *paramBodyWalker) ExprIncludeOnce(n *ast.ExprIncludeOnce) { w.addDynamic(n, "include_once") }
+func (w *paramBodyWalker) ExprRequire(n *ast.ExprRequire)         { w.addDynamic(n, "require") }
+func (w *paramBodyWalker) ExprRequireOnce(n *ast.ExprRequireOnce) { w.addDynamic(n, "require_once") }
 
 func (w *paramBodyWalker) addDynamic(n ast.Vertex, what string) {
 	if p := n.GetPosition(); p != nil {
-		w.occs = append(w.occs, varOcc{
-			at: p.StartPos, kind: "dynamic", r: w.lines.span(p),
-			msg: fmt.Sprintf("cannot rename promoted parameter in constructor with %s", what),
-		})
+		r := w.lines.span(p)
+		w.occs = append(w.occs, varOcc{at: p.StartPos, kind: "dynamic", r: r, full: r, msg: what})
 	}
 }
 
@@ -380,9 +799,15 @@ func (w *paramBodyWalker) ExprFunctionCall(n *ast.ExprFunctionCall) {
 		}
 	case "compact":
 		for _, a := range n.Args {
-			if arg, ok := a.(*ast.Argument); ok {
-				w.walkCompact(arg.Expr)
+			arg, ok := a.(*ast.Argument)
+			if !ok {
+				continue
 			}
+			if arg.VariadicTkn != nil {
+				w.addDynamic(arg, "dynamic compact")
+				continue
+			}
+			w.walkCompact(arg.Expr)
 		}
 	}
 }
@@ -399,18 +824,25 @@ func (w *paramBodyWalker) walkCompact(e ast.Vertex) {
 			return
 		}
 		raw := text[open+1 : len(text)-1]
-		if raw == w.oldName || raw == w.newName {
-			w.occs = append(w.occs, varOcc{
-				at: n.Position.StartPos, name: raw, kind: "compact",
-				r: Range{Start: w.lines.at(n.Position.StartPos + open + 1), End: w.lines.at(n.Position.EndPos - 1)},
-			})
+		if !ValidIdent(raw) || raw == "this" {
+			return
 		}
+		r := Range{Start: w.lines.at(n.Position.StartPos + open + 1), End: w.lines.at(n.Position.EndPos - 1)}
+		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: raw, kind: "compact", r: r, full: r})
 	case *ast.ExprArray:
 		for _, item := range n.Items {
-			if it, ok := item.(*ast.ExprArrayItem); ok {
-				w.walkCompact(it.Val)
+			it, ok := item.(*ast.ExprArrayItem)
+			if !ok {
+				continue
 			}
+			if it.EllipsisTkn != nil {
+				w.addDynamic(it, "dynamic compact")
+				continue
+			}
+			w.walkCompact(it.Val)
 		}
+	default:
+		w.addDynamic(e, "dynamic compact")
 	}
 }
 
@@ -427,11 +859,10 @@ func (w *paramBodyWalker) checkInlineDoc(n ast.Vertex) {
 	doc := string(t.Value)
 	open := t.Position.StartPos
 	forEachBlockTag(doc, func(tag docTag) bool {
-		if tag.kind == "var" && tag.varName == w.oldName && tag.varStart < tag.varEnd {
-			w.occs = append(w.occs, varOcc{
-				at: p.StartPos, name: w.oldName, kind: "docvar",
-				r: Range{Start: w.lines.at(open + tag.varStart), End: w.lines.at(open + tag.varEnd)},
-			})
+		if tag.kind == "var" && tag.varName != "" && tag.varStart < tag.varEnd {
+			r := Range{Start: w.lines.at(open + tag.varStart), End: w.lines.at(open + tag.varEnd)}
+			full := Range{Start: w.lines.at(open + tag.varStart - 1), End: r.End}
+			w.occs = append(w.occs, varOcc{at: p.StartPos, name: tag.varName, kind: "docvar", r: r, full: full})
 		}
 		return true
 	})
@@ -449,11 +880,16 @@ func (w *paramBodyWalker) StmtForeach(n *ast.StmtForeach)       { w.checkInlineD
 func (w *paramBodyWalker) StmtWhile(n *ast.StmtWhile)           { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtDo(n *ast.StmtDo)                 { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtSwitch(n *ast.StmtSwitch)         { w.checkInlineDoc(n) }
+func (w *paramBodyWalker) StmtCase(n *ast.StmtCase)             { w.checkInlineDoc(n) }
+func (w *paramBodyWalker) StmtDefault(n *ast.StmtDefault)       { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtTry(n *ast.StmtTry)               { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtCatch(n *ast.StmtCatch)           { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtFinally(n *ast.StmtFinally)       { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtStatic(n *ast.StmtStatic)         { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) StmtUnset(n *ast.StmtUnset)           { w.checkInlineDoc(n) }
+func (w *paramBodyWalker) StmtBreak(n *ast.StmtBreak)           { w.checkInlineDoc(n) }
+func (w *paramBodyWalker) StmtContinue(n *ast.StmtContinue)     { w.checkInlineDoc(n) }
+func (w *paramBodyWalker) StmtGoto(n *ast.StmtGoto)             { w.checkInlineDoc(n) }
 func (w *paramBodyWalker) ExprAssign(n *ast.ExprAssign)         { w.checkInlineDoc(n) }
 
 func innermostVarScope(scopes []*varScope, at int) *varScope {
@@ -465,95 +901,150 @@ func innermostVarScope(scopes []*varScope, at int) *varScope {
 	return scopes[0]
 }
 
-func (w *paramBodyWalker) resolve(start, end int) ([]Range, error) {
-	root := &varScope{start: start, end: end + 1, kind: varScopeRoot, captures: true, usesOld: true}
-	scopes := append([]*varScope{root}, w.scopes...)
-	slices.SortStableFunc(scopes, func(a, b *varScope) int {
-		if a.start != b.start {
-			return a.start - b.start
-		}
-		return b.end - a.end
-	})
-	for i, s := range scopes[1:] {
-		s.parent = innermostVarScope(scopes[:i+1], s.start)
-		switch s.kind {
-		case varScopeArrow:
-			_, shadowed := s.params[w.oldName]
-			s.captures = s.parent.captures && !shadowed
-		case varScopeClosure:
-			_, used := s.uses[w.oldName]
-			_, shadowed := s.params[w.oldName]
-			s.captures = s.parent.captures && used && !shadowed
-			if s.captures {
-				s.usesOld = true
-			}
-		case varScopeOpaque:
-			s.captures = false
-		}
-	}
-	// Mark arrow functions that actually reference oldName (directly or via a capturing descendant).
-	for _, occ := range w.occs {
-		if occ.name != w.oldName || occ.kind == "dynamic" {
+func (vf *VarFile) resolve(root *varScope, oldName, newName string, isParam bool, paramIdx int, subject string) ([]Range, error) {
+	capturesOld := map[*varScope]bool{root: true}
+	usesOld := map[*varScope]bool{root: true}
+	capturesNew := map[*varScope]bool{root: true}
+
+	for _, s := range vf.scopes[1:] {
+		if s == root || s.start < root.start || s.end > root.end {
 			continue
 		}
-		for s := innermostVarScope(scopes, occ.at); s != nil && s.captures; s = s.parent {
-			s.usesOld = true
+		if capturesOld[s.parent] {
+			switch s.kind {
+			case varScopeArrow:
+				if _, shadowed := s.paramByName[oldName]; !shadowed {
+					capturesOld[s] = true
+				}
+			case varScopeClosure:
+				_, used := s.uses[oldName]
+				_, shadowed := s.paramByName[oldName]
+				if used && !shadowed {
+					capturesOld[s] = true
+					usesOld[s] = true
+					for p := s.parent; p != nil && capturesOld[p]; p = p.parent {
+						usesOld[p] = true
+					}
+				}
+			}
 		}
-	}
-	for _, s := range scopes[1:] {
-		if s.kind == varScopeClosure && s.captures {
-			for p := s.parent; p != nil && p.captures; p = p.parent {
-				p.usesOld = true
+		if newName != oldName && capturesNew[s.parent] {
+			switch s.kind {
+			case varScopeArrow:
+				if _, shadowed := s.paramByName[newName]; !shadowed {
+					capturesNew[s] = true
+				}
+			case varScopeClosure:
+				_, used := s.uses[newName]
+				_, shadowed := s.paramByName[newName]
+				if used && !shadowed {
+					capturesNew[s] = true
+				}
 			}
 		}
 	}
 
-	var edits []Range
-	// Check closure/arrow captures and parameter conflicts on active scopes.
-	for _, s := range scopes[1:] {
-		if !s.captures || !s.usesOld {
+	// Mark arrow functions that actually reference oldName (directly or via a capturing descendant).
+	for _, occ := range vf.occs {
+		if occ.at < root.start || occ.at >= root.end {
 			continue
 		}
-		if s.kind == varScopeClosure {
-			if r, ok := s.uses[w.oldName]; ok {
-				edits = append(edits, r)
-			}
-			if w.newName != w.oldName {
-				if r, ok := s.uses[w.newName]; ok {
-					return nil, &RenameIssueError{Pos: r.Start, Msg: fmt.Sprintf("would conflict with captured variable $%s", w.newName)}
-				}
-			}
+		if occ.name != oldName || occ.kind == "dynamic" {
+			continue
 		}
-		if w.newName != w.oldName {
-			if r, ok := s.params[w.newName]; ok {
-				return nil, &RenameIssueError{Pos: r.Start, Msg: fmt.Sprintf("would conflict with parameter $%s", w.newName)}
+		for s := innermostVarScope(vf.scopes, occ.at); s != nil && capturesOld[s]; s = s.parent {
+			usesOld[s] = true
+		}
+	}
+
+	var edits []Range
+	if newName != oldName {
+		if p, ok := root.paramByName[newName]; ok && (!isParam || p.pos != paramIdx) {
+			return nil, &RenameIssueError{Pos: p.r.Start, Msg: fmt.Sprintf("would conflict with parameter $%s", newName)}
+		}
+		if root.kind == varScopeClosure {
+			if u, ok := root.uses[newName]; ok {
+				return nil, &RenameIssueError{Pos: u.r.Start, Msg: fmt.Sprintf("would conflict with captured variable $%s", newName)}
 			}
 		}
 	}
-	for _, occ := range w.occs {
-		s := innermostVarScope(scopes, occ.at)
-		if !s.captures || !s.usesOld {
+	if isParam {
+		if paramIdx >= 0 && paramIdx < len(root.params) && root.params[paramIdx].r.Start.Line > 0 {
+			edits = append(edits, root.params[paramIdx].r)
+		}
+		if root.doc != nil && root.doc.Position != nil {
+			open := root.doc.Position.StartPos
+			forEachBlockTag(string(root.doc.Value), func(tag docTag) bool {
+				if (tag.kind == "param" || tag.kind == "param-out" || tag.kind == "param-closure-this") &&
+					tag.varName == oldName && tag.varStart < tag.varEnd {
+					edits = append(edits, Range{Start: vf.lines.at(open + tag.varStart), End: vf.lines.at(open + tag.varEnd)})
+				}
+				return true
+			})
+		}
+	}
+
+	// Check closure/arrow captures and parameter conflicts on descendant scopes inside root.
+	for _, s := range vf.scopes[1:] {
+		if s == root || s.start < root.start || s.end > root.end {
 			continue
 		}
-		switch occ.kind {
-		case "dynamic":
-			return nil, &RenameIssueError{Pos: occ.r.Start, Msg: occ.msg}
-		case "global":
-			if occ.name == w.oldName {
-				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename promoted parameter bound with global $%s", w.oldName)}
+		if usesOld[s] {
+			if s.kind == varScopeClosure {
+				if u, ok := s.uses[oldName]; ok {
+					edits = append(edits, u.r)
+				}
+				if newName != oldName {
+					if u, ok := s.uses[newName]; ok {
+						return nil, &RenameIssueError{Pos: u.r.Start, Msg: fmt.Sprintf("would conflict with captured variable $%s", newName)}
+					}
+				}
 			}
-			if w.newName != w.oldName && occ.name == w.newName {
-				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with global $%s", w.newName)}
+			if newName != oldName {
+				if p, ok := s.paramByName[newName]; ok {
+					return nil, &RenameIssueError{Pos: p.r.Start, Msg: fmt.Sprintf("would conflict with parameter $%s", newName)}
+				}
 			}
-		case "var", "compact":
-			if occ.name == w.oldName {
-				edits = append(edits, occ.r)
-			} else if w.newName != w.oldName && occ.name == w.newName {
-				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with variable $%s", w.newName)}
+		} else if newName != oldName && capturesNew[s] && s.kind == varScopeClosure {
+			if u, ok := s.uses[newName]; ok {
+				return nil, &RenameIssueError{Pos: u.r.Start, Msg: fmt.Sprintf("would conflict with captured variable $%s", newName)}
 			}
-		case "docvar":
-			if occ.name == w.oldName {
-				edits = append(edits, occ.r)
+		}
+	}
+
+	for _, occ := range vf.occs {
+		if occ.at < root.start || occ.at >= root.end {
+			continue
+		}
+		s := innermostVarScope(vf.scopes, occ.at)
+		if usesOld[s] {
+			switch occ.kind {
+			case "dynamic":
+				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename %s with %s", subject, occ.msg)}
+			case "global":
+				if occ.name == oldName {
+					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename %s bound with global $%s", subject, oldName)}
+				}
+				if newName != oldName && occ.name == newName {
+					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with global $%s", newName)}
+				}
+			case "var", "compact":
+				if occ.name == oldName {
+					edits = append(edits, occ.r)
+				} else if newName != oldName && occ.name == newName {
+					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with variable $%s", newName)}
+				}
+			case "docvar":
+				if occ.name == oldName {
+					edits = append(edits, occ.r)
+				}
+			}
+		} else if newName != oldName && capturesNew[s] && occ.name == newName {
+			switch occ.kind {
+			case "global":
+				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with global $%s", newName)}
+			case "var", "compact":
+				return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with variable $%s", newName)}
 			}
 		}
 	}
