@@ -13,17 +13,21 @@ import (
 )
 
 const (
-	renAliased   = "src/App/Aliased.php"
-	renConflicts = "src/App/Conflicts.php"
-	renUsage     = "src/App/Usage.php"
-	renCart      = "src/Shop/Cart.php"
-	renPriced    = "src/Shop/Contracts/Priced.php"
-	renOrder     = "src/Shop/Order.php"
-	renStrings   = "src/Shop/Strings.php"
-	renAuditable = "src/Shop/Traits/Auditable.php"
-	renTraits    = "src/Shop/TraitsAdapt.php"
-	renHelpers   = "src/Shop/Util/helpers.php"
-	renGlobal    = "src/global.php"
+	renAliased      = "src/App/Aliased.php"
+	renConflicts    = "src/App/Conflicts.php"
+	renUsage        = "src/App/Usage.php"
+	renCart         = "src/Shop/Cart.php"
+	renPriced       = "src/Shop/Contracts/Priced.php"
+	renOrder        = "src/Shop/Order.php"
+	renParams       = "src/Shop/Params.php"
+	renCaller       = "src/Shop/ParamsCaller.php"
+	renStrings      = "src/Shop/Strings.php"
+	renAuditable    = "src/Shop/Traits/Auditable.php"
+	renTraits       = "src/Shop/TraitsAdapt.php"
+	renHelpers      = "src/Shop/Util/helpers.php"
+	renVars         = "src/Shop/Vars.php"
+	renGlobal       = "src/global.php"
+	renGlobalParams = "src/global_params.php"
 )
 
 // identLocation is the location of the leading PHP identifier (without backslashes) of p.needle in p.file.
@@ -806,11 +810,16 @@ func TestRenameCoversReferences(t *testing.T) {
 
 	files := []string{
 		renAliased, renConflicts, renUsage, renCart, renPriced,
-		renOrder, renStrings, renAuditable, renTraits, renHelpers, renGlobal,
+		renOrder, renParams, renCaller, renStrings, renAuditable, renTraits, renHelpers, renVars, renGlobal, renGlobalParams,
 	}
 	aliasedPath := filepath.Join(root, filepath.FromSlash(renAliased))
 	traitsPath := filepath.Join(root, filepath.FromSlash(renTraits))
+	callerPath := filepath.Join(root, filepath.FromSlash(renCaller))
 	cartLabelUse := identLocation(t, root, place{renCart, "Label\n{"})
+	callerAliasedUses := map[agentlsp.Location]bool{
+		identLocation(t, root, place{renCaller, "fee(units: 7"}):      true,
+		identLocation(t, root, place{renCaller, "sayHi(who: 'world"}): true,
+	}
 	traitAliasUseLines := map[int]bool{
 		identLocation(t, root, place{renTraits, "bping();\n        $this->quiet"}).Line: true,
 		identLocation(t, root, place{renTraits, "bping();\n    }\n}"}).Line:             true,
@@ -832,7 +841,7 @@ func TestRenameCoversReferences(t *testing.T) {
 			for _, u := range refs.Uses {
 				// Explicit `use ... as` alias uses and trait alias calls are kept unchanged when renaming the
 				// underlying symbol.
-				if (u.File == aliasedPath && u.Line > 8) || u == cartLabelUse {
+				if (u.File == aliasedPath && u.Line > 8) || u == cartLabelUse || (u.File == callerPath && callerAliasedUses[u]) {
 					continue
 				}
 				if u.File == traitsPath && traitAliasUseLines[u.Line] {
@@ -878,6 +887,414 @@ func TestRenamePromotedParamFileChanged(t *testing.T) {
 			_, err := ix.Rename(at, "partNo")
 			assert.ErrorContains(t, err, tt.want)
 			assert.ErrorContains(t, err, orderPath)
+		})
+	}
+}
+
+// TestRenameVarsAndParams verifies PHP Rename for local variables, capture chains in both directions, compact,
+// inline @var, function/closure/arrow parameters, method parameter families across interfaces/traits/subclasses,
+// named arguments, variadics, constructors, and promoted parameters from body/named-arg positions.
+func TestRenameVarsAndParams(t *testing.T) {
+	localValEdits := []place{
+		{renVars, "val */\n"},
+		{renVars, "val = $raw;"},
+		{renVars, "val->measure();"},
+		{renVars, "val:{$val}"},
+		{renVars, "val}:${val}"},
+		{renVars, "val}\";"},
+		{renVars, "val) {\n        $inner"},
+		{renVars, "val;\n        return $inner"},
+		{renVars, "val) {\n        $val = new Box"},
+		{renVars, "val = new Box();"},
+		{renVars, "val;\n    $shadowArrow"},
+		{renVars, "val) {\n        public function run"},
+		{renVars, "val', ['m']);"},
+	}
+	computeFeeUnitsEdits := []place{
+		{renParams, "units\n * @phpstan-param"},
+		{renParams, "units\n */"},
+		{renParams, "units, int $rate"},
+		{renParams, "units');"},
+		{renParams, "units * $rate"},
+		{renParams, "units: 3"},
+		{renCaller, "units: 7"},
+	}
+	quoteParam0Edits := []place{
+		{renParams, "amount\n     */\n    public function quote(int $amount, int $tax = 0): int;"},
+		{renParams, "amount, int $tax = 0): int;"},
+		{renParams, "amount\n     */\n    public function quote(int $amount, int $tax = 0): int\n    {"},
+		{renParams, "amount, int $tax = 0): int\n    {"},
+		{renParams, "amount + $tax;"},
+		{renParams, "subtotal\n     */"},
+		{renParams, "subtotal, int $tax = 0, int $bonus"},
+		{renParams, "amount: $subtotal"},
+		{renParams, "subtotal, tax: $tax"},
+		{renParams, "amount: 100"},
+		{renParams, "subtotal: 200"},
+		{renParams, "subtotal: 300"},
+		{renParams, "amount: 50"},
+		{renCaller, "amount: 42"},
+	}
+	promotedSkuEdits := []place{
+		{renOrder, "sku\n     */"},
+		{renOrder, "sku,\n"},
+		{renOrder, "sku;\n        $arrow"},
+		{renOrder, "sku;\n        $shadow"},
+		{renOrder, "sku) {\n            return"},
+		{renOrder, "sku;\n        };\n        $isolated"},
+		{renOrder, "sku) {\n            public function inside"},
+		{renOrder, "sku');\n        $this->sku"},
+		{renOrder, "sku = $copy;"},
+		{renOrder, "sku;\n    }\n}\n\nclass SubOrder"},
+		{renOrder, "sku: $s);"},
+		{renOrder, "sku: 'A1'"},
+		{renOrder, "sku;\n    $sub"},
+		{renOrder, "sku: 'B2'"},
+		{renOrder, "sku;\n    new OtherBox"},
+		{renOrder, "sku');\n}"},
+	}
+
+	tests := []struct {
+		name      string
+		at        place
+		onDollar  bool // position directly on leading "$" of variable/parameter
+		to        string
+		edits     []place
+		checkDecl place // optional symbol decl whose use at checkUse must still resolve after edits + reopen
+		checkUse  place
+	}{
+		{
+			name:  "local variable across inline @var, interpolation, closures by val and ref, arrows, new class and compact",
+			at:    place{renVars, "val = $raw;"},
+			to:    "item",
+			edits: localValEdits,
+		},
+		{
+			name:      "typed local variable with inline @var preserves method Definition and References after reopen",
+			at:        place{renVars, "typed = $raw;"},
+			onDollar:  true,
+			to:        "boxItem",
+			edits:     []place{{renVars, "typed */\n"}, {renVars, "typed = $raw;"}, {renVars, "typed->measure();"}},
+			checkDecl: place{renVars, "measure(): int"},
+			checkUse:  place{renVars, "measure();\n}\n\nfunction twoArgParseStr"},
+		},
+		{
+			name:  "local variable renamed from nested arrow inside closure walks capture chain both ways",
+			at:    place{renVars, "val;\n        return $inner"},
+			to:    "item",
+			edits: localValEdits,
+		},
+		{
+			name:  "local variable renamed from closure use (&$val) walks capture chain both ways",
+			at:    place{renVars, "val) {\n        $val = new Box"},
+			to:    "item",
+			edits: localValEdits,
+		},
+		{
+			name: "local variable in function with two-arg parse_str",
+			at:   place{renVars, "out = [];"},
+			to:   "parsed",
+			edits: []place{
+				{renVars, "out = [];"},
+				{renVars, "out);\n    return $out"},
+				{renVars, "out;\n}\n\nfunction localWithUnrelatedGlobal"},
+			},
+		},
+		{
+			name: "local variable in function with unrelated global",
+			at:   place{renVars, "kept = 1;"},
+			to:   "stay",
+			edits: []place{
+				{renVars, "kept = 1;"},
+				{renVars, "kept + (int)"},
+			},
+		},
+		{
+			name: "lowercase pseudo-superglobal $_session is an ordinary local variable",
+			at:   place{renVars, "_session = 1;"},
+			to:   "sess",
+			edits: []place{
+				{renVars, "_session = 1;"},
+				{renVars, "_session;\n}"},
+			},
+		},
+		{
+			name: "top-level closure own parameter",
+			at:   place{renVars, "cParam) {"},
+			to:   "arg",
+			edits: []place{
+				{renVars, "cParam) {"},
+				{renVars, "cParam + 1;"},
+			},
+		},
+		{
+			name: "top-level closure own local variable",
+			at:   place{renVars, "cLocal = $cParam"},
+			to:   "res",
+			edits: []place{
+				{renVars, "cLocal = $cParam"},
+				{renVars, "cLocal;\n};"},
+			},
+		},
+		{
+			name: "top-level arrow function own parameter",
+			at:   place{renVars, "aParam) =>"},
+			to:   "num",
+			edits: []place{
+				{renVars, "aParam) =>"},
+				{renVars, "aParam * 2;"},
+			},
+		},
+		{
+			name: "anonymous class method parameter does not touch outer variable",
+			at:   place{renVars, "val): mixed"},
+			to:   "input",
+			edits: []place{
+				{renVars, "val): mixed"},
+				{renVars, "val;\n            return $localAnon"},
+			},
+		},
+		{
+			name:  "function parameter across @param, @phpstan-param, compact, direct and aliased cross-file named args",
+			at:    place{renParams, "units, int $rate"},
+			to:    "qty",
+			edits: computeFeeUnitsEdits,
+		},
+		{
+			name:  "function parameter renamed from cross-file named argument",
+			at:    place{renCaller, "units: 7"},
+			to:    "qty",
+			edits: computeFeeUnitsEdits,
+		},
+		{
+			name:  "function parameter renamed from @param docblock tag",
+			at:    place{renParams, "units\n * @phpstan-param"},
+			to:    "qty",
+			edits: computeFeeUnitsEdits,
+		},
+		{
+			name: "global function parameter called via namespace fallback",
+			at:   place{renGlobalParams, "gVal): int"},
+			to:   "num",
+			edits: []place{
+				{renParams, "gVal: 4"},
+				{renGlobalParams, "gVal): int"},
+				{renGlobalParams, "gVal + 1"},
+			},
+		},
+		{
+			name: "variadic function parameter skips named argument that becomes array key",
+			at:   place{renParams, "items): int"},
+			to:   "values",
+			edits: []place{
+				{renParams, "items\n */"},
+				{renParams, "items): int"},
+				{renParams, "items as $it"},
+			},
+		},
+		{
+			name:      "method parameter across interface, trait, subclass with different name and all resolved named args",
+			at:        place{renParams, "amount, int $tax = 0): int;"},
+			to:        "price",
+			edits:     quoteParam0Edits,
+			checkDecl: place{renParams, "quote(int $price, int $tax = 0): int;"},
+			checkUse:  place{renCaller, "quote(price: 42"},
+		},
+		{
+			name:  "method parameter family renamed from interface call named argument across files",
+			at:    place{renCaller, "amount: 42"},
+			to:    "price",
+			edits: quoteParam0Edits,
+		},
+		{
+			name: "variadic method parameter on same position across family",
+			at:   place{renParams, "rest): array;"},
+			to:   "more",
+			edits: []place{
+				{renParams, "rest): array;"},
+				{renParams, "rest): array\n    {"},
+				{renParams, "rest];"},
+				{renParams, "tail): array"},
+				{renParams, "tail];"},
+			},
+		},
+		{
+			name: "subclass extra optional method parameter with inheriting subclass named arg",
+			at:   place{renParams, "bonus = 0): int"},
+			to:   "extra",
+			edits: []place{
+				{renParams, "bonus = 0): int"},
+				{renParams, "bonus;\n    }"},
+				{renParams, "bonus: 5"},
+				{renParams, "bonus: 15"},
+			},
+		},
+		{
+			name: "private method parameter has no family",
+			at:   place{renParams, "privVal): int\n    {\n        return $privVal * 2"},
+			to:   "secret",
+			edits: []place{
+				{renParams, "privVal): int\n    {\n        return $privVal * 2"},
+				{renParams, "privVal * 2;"},
+				{renParams, "privVal: 5"},
+			},
+		},
+		{
+			name: "method parameter called through trait alias",
+			at:   place{renCaller, "who): string"},
+			to:   "person",
+			edits: []place{
+				{renCaller, "who): string"},
+				{renCaller, "who;\n    }"},
+				{renCaller, "who: 'world'"},
+			},
+		},
+		{
+			name: "concrete constructor extending stdlib RuntimeException is exempt from LSP family",
+			at:   place{renParams, "reason)\n    {"},
+			to:   "detail",
+			edits: []place{
+				{renParams, "reason)\n    {"},
+				{renParams, "reason);\n    }"},
+				{renParams, "reason: 'bad'"},
+			},
+		},
+		{
+			name: "interface constructor contract renames across implementors and subclasses",
+			at:   place{renParams, "port);\n}"},
+			to:   "listenPort",
+			edits: []place{
+				{renParams, "port);\n}"},
+				{renParams, "port)\n    {\n        echo"},
+				{renParams, "port;\n    }\n}\n\nclass ServiceB"},
+				{renParams, "port)\n    {\n        parent::__construct"},
+				{renParams, "port: $port"},
+				{renParams, "port);\n    }\n}\n\nclass DomainError"},
+				{renParams, "port: 8080"},
+				{renParams, "port: 9090"},
+			},
+		},
+		{
+			name:      "promoted constructor parameter renamed from constructor body delegates to property rename",
+			at:        place{renOrder, "sku;\n        $arrow"},
+			to:        "partNo",
+			edits:     promotedSkuEdits,
+			checkDecl: place{renOrder, "partNo,\n"},
+			checkUse:  place{renOrder, "partNo;\n    $sub"},
+		},
+		{
+			name:      "promoted constructor parameter renamed from named argument delegates to property rename",
+			at:        place{renOrder, "sku: 'A1'"},
+			to:        "partNo",
+			edits:     promotedSkuEdits,
+			checkDecl: place{renOrder, "partNo,\n"},
+			checkUse:  place{renOrder, "partNo;\n    $sub"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "rename")
+			ix, _ := open(t, root)
+
+			atPos := startPos(identLocation(t, root, tt.at))
+			if tt.onDollar {
+				atPos.Column--
+			}
+			got, err := ix.Rename(atPos, tt.to)
+			require.NoError(t, err)
+			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
+			require.NoError(t, ix.Close())
+
+			applyEdits(t, got.Edits)
+			for _, e := range got.Edits {
+				src, err := os.ReadFile(e.File)
+				require.NoError(t, err)
+				shifted := shiftLocation(e.Location, got.Edits)
+				off := byteOffset(string(src), shifted.Line, shifted.Column)
+				assert.Equal(t, e.NewText, string(src[off:off+len(e.NewText)]), "at %s:%d:%d", e.File, shifted.Line, shifted.Column)
+			}
+
+			ix2, logs := open(t, root)
+			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
+			// Renaming again on the new name after reopen must produce the exact same number of edits.
+			afterAt := shiftPos(atPos, got.Edits)
+			again, err := ix2.Rename(afterAt, "roundTripName")
+			require.NoError(t, err)
+			assert.Len(t, again.Edits, len(got.Edits))
+			if tt.checkDecl.file != "" && tt.checkUse.file != "" {
+				declLoc := tt.checkDecl.location(t, root)
+				usePos := startPos(identLocation(t, root, tt.checkUse))
+				defs, err := ix2.Definition(usePos)
+				require.NoError(t, err)
+				var gotDefs []agentlsp.Location
+				for _, d := range defs {
+					gotDefs = append(gotDefs, d.Location)
+				}
+				assert.Contains(t, gotDefs, declLoc)
+				refs, err := ix2.References(startPos(declLoc))
+				require.NoError(t, err)
+				useLoc := identLocation(t, root, tt.checkUse)
+				assert.Contains(t, refs.Uses, useLoc)
+			}
+		})
+	}
+}
+
+func TestRenameVarAndParamRefusals(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "rename")
+	ix, _ := open(t, root)
+
+	tests := []struct {
+		name string
+		at   place
+		to   string
+		want string
+	}{
+		{"top-level variable directly", place{renVars, "topVar = 10;"}, "renamed", "cannot rename top-level variable $topVar"},
+		{"top-level variable from closure use", place{renVars, "topVar) {"}, "renamed", "cannot rename top-level variable $topVar"},
+		{"top-level variable from closure body", place{renVars, "topVar;\n};"}, "renamed", "cannot rename top-level variable $topVar"},
+		{"top-level variable from arrow function", place{renVars, "topVar + 1;"}, "renamed", "cannot rename top-level variable $topVar"},
+		{"$this", place{renVars, "this->measure();"}, "selfObj", "cannot rename $this"},
+		{"superglobal $_GET", place{renVars, "_GET['k']"}, "query", "cannot rename superglobal $_GET"},
+		{"variable variables $$", place{renVars, "dynTarget = 'a'"}, "other", "variable variables"},
+		{"brace variable ${...}", place{renVars, "braceTarget = 1"}, "other", "variable variables"},
+		{"extract in scope", place{renVars, "extVar = 1"}, "other", "with extract"},
+		{"eval in scope", place{renVars, "evalVar = 1"}, "other", "with eval"},
+		{"include in scope", place{renVars, "incVar = 1"}, "other", "with include"},
+		{"get_defined_vars in scope", place{renVars, "defVar = 1"}, "other", "with get_defined_vars"},
+		{"one-arg parse_str in scope", place{renVars, "psVar = 1"}, "other", "with parse_str"},
+		{"global $globVar on declaration", place{renVars, "globVar;\n    return"}, "other", "bound with global $globVar"},
+		{"global $globVar on use", place{renVars, "globVar;\n}\n\nfunction usesSuperglobal"}, "other", "bound with global $globVar"},
+		{"conflict with local variable", place{renVars, "srcVar = 1;"}, "takenLocal", "would conflict with variable $takenLocal"},
+		{"conflict with parameter", place{renVars, "srcVar = 1;"}, "existingParam", "would conflict with parameter $existingParam"},
+		{"conflict with closure parameter in capture chain", place{renVars, "srcVar = 1;"}, "closureParam", "would conflict with parameter $closureParam"},
+		{"conflict with closure local in capture chain", place{renVars, "srcVar = 1;"}, "closureLocal", "would conflict with variable $closureLocal"},
+		{"closure local conflict with captured use", place{renVars, "closureLocal = $srcVar"}, "existingParam", "would conflict with captured variable $existingParam"},
+		{"arrow parameter hijacking outer variable capture", place{renVars, "arrowX) =>"}, "outerY", "would conflict with variable $outerY"},
+		{"renaming variable to this", place{renVars, "kept = 1;"}, "this", "cannot rename variable to $this"},
+		{"renaming variable to superglobal", place{renVars, "kept = 1;"}, "_GET", "cannot rename variable to superglobal $_GET"},
+		{"dollar prefix rejected for variable", place{renVars, "kept = 1;"}, "$stay", `invalid PHP identifier "$stay"`},
+		{"function parameter conflict with sibling parameter", place{renParams, "units, int $rate"}, "rate", "would conflict with parameter $rate"},
+		{"method parameter implementing vendor interface", place{renParams, "limit): void"}, "max",
+			"apply is declared outside the root (vendor) at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorParams.php")},
+		{"method parameter implementing stdlib interface", place{renParams, "offset): mixed"}, "key",
+			"offsetGet is declared outside the root (std) at "},
+		{"named argument of stdlib function", place{renParams, "class: PricingPolicy"}, "cls",
+			"class_exists is declared outside the root (std) at "},
+		{"method parameter conflict with parameter on subclass", place{renParams, "first, int $second"}, "other",
+			"would conflict with parameter $other at " + filepath.Join(root, "src", "Shop", "Params.php")},
+		{"method parameter conflict with local variable on subclass", place{renParams, "first, int $second"}, "bodyTaken",
+			"would conflict with variable $bodyTaken at " + filepath.Join(root, "src", "Shop", "Params.php")},
+		{"subclass extra parameter conflict with parameter on interface", place{renParams, "bonus = 0): int"}, "amount",
+			"would conflict with parameter $amount at " + filepath.Join(root, "src", "Shop", "Params.php")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			assert.ErrorContains(t, err, tt.want)
 		})
 	}
 }
