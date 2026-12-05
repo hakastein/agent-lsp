@@ -2,10 +2,13 @@
 
 namespace Shop;
 
-class OtherBox
+class StaticBox
 {
     public static string $sku = 'static-other';
+}
 
+class OtherBox
+{
     public function __construct(public string $sku = '')
     {
     }
@@ -37,7 +40,7 @@ class Order
                 return $sku;
             }
         };
-        $otherStatic = OtherBox::$sku;
+        $otherStatic = StaticBox::$sku;
         $packed = compact('sku');
         $this->sku = $copy;
     }
