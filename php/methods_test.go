@@ -4,8 +4,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-
-	agentlsp "github.com/hakastein/agent-lsp"
 )
 
 var (
@@ -79,14 +77,4 @@ func TestMethodReferences(t *testing.T) {
 			assert.ElementsMatch(t, locations(t, root, tt.want), uses(t, ix, root, tt.at))
 		})
 	}
-}
-
-// A caller tells an operation PHP does not answer yet from a failed one by agentlsp.ErrNotSupported.
-func TestRenameIsNotSupported(t *testing.T) {
-	cache(t)
-	root := newRoot(t, "methods")
-	ix, _ := open(t, root)
-	_, err := ix.Rename(cartAdd.position(t, root), "put")
-
-	assert.ErrorIs(t, err, agentlsp.ErrNotSupported)
 }

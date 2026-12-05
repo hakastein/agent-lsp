@@ -17,6 +17,7 @@ type keyInfo struct {
 	ambigHier bool               // two or more declarations disagree on extends/implements/trait/adaptation
 	abstract  bool               // declared and every declaration has RelAbstract
 	private   bool               // any declaration has RelPrivate
+	promoted  bool               // any declaration has RelPromoted
 }
 
 // resolver answers which class-likes a receiver names, which member an access names, and which call arguments are
@@ -63,9 +64,9 @@ func (r *resolver) loadKey(key string) keyInfo {
 		return info
 	}
 	rows, err := r.ix.db.Query(`SELECT DISTINCT d.facts, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
-		FROM php1_decls d
-		JOIN php1_facts x ON x.id = d.facts JOIN php1_files f ON f.hash = x.hash
-		LEFT JOIN php1_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
+		FROM php2_decls d
+		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
+		LEFT JOIN php2_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
 		WHERE d.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	type declID struct {
 		facts  int64
@@ -103,6 +104,9 @@ func (r *resolver) loadKey(key string) keyInfo {
 				}
 				if rel.Kind == facts.RelPrivate {
 					info.private = true
+				}
+				if rel.Kind == facts.RelPromoted {
+					info.promoted = true
 				}
 			}
 			if !hasAbs {
@@ -146,6 +150,7 @@ func (r *resolver) rels(key string) []facts.Relation {
 
 func (r *resolver) isAbstract(key string) bool { return r.loadKey(key).abstract }
 func (r *resolver) isPrivate(key string) bool  { return r.loadKey(key).private }
+func (r *resolver) isPromoted(key string) bool { return r.loadKey(key).promoted }
 
 // effectiveTypes is the resolved type targets (class keys, facts.Static or facts.Self) of the declaration(s) with key,
 // checking PHPDoc compatibility against the native type for each declaration and verifying that multiple declarations
@@ -311,8 +316,8 @@ func (r *resolver) declParams(key string) []facts.Param {
 	if ps, seen := r.params[key]; seen || r.err != nil {
 		return ps
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php1_params t
-		JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php2_params t
+		JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	var ps []facts.Param
 	r.fail(scanRows(rows, err, func() error {
@@ -789,13 +794,13 @@ func (r *resolver) subtypes(class, memberKey string, traitOnly bool) []string {
 		var rows *sql.Rows
 		var err error
 		if traitOnly {
-			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
-				JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php2_relations t
+				JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 				WHERE t.target = ?1 AND t.kind = ?2 AND x.salt = ?3 AND f.root IN (?4, ?5)`,
 				queue[0], facts.RelTrait, r.ix.salt, r.ix.root, r.ix.stubs)
 		} else {
-			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php1_relations t
-				JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php2_relations t
+				JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 				WHERE t.target = ?1 AND t.kind IN (?2, ?3, ?4) AND x.salt = ?5 AND f.root IN (?6, ?7)`,
 				queue[0], facts.RelTrait, facts.RelExtends, facts.RelImplements, r.ix.salt, r.ix.root, r.ix.stubs)
 		}
@@ -896,8 +901,8 @@ func (r *resolver) members(key string, refs *agentlsp.References) {
 	}
 	var found []access
 	for _, lname := range lnames {
-		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php1_members m
-			JOIN php1_facts x ON x.id = m.facts JOIN php1_files f ON f.hash = x.hash
+		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
+			JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var a access
@@ -925,8 +930,8 @@ func (r *resolver) members(key string, refs *agentlsp.References) {
 func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, error) {
 	rows, err := r.ix.db.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.kind, t.target, t.name, t.receiver,
 		t.sl, t.sc, t.el, t.ec, t.csl, t.csc, t.cel, t.cec
-		FROM php1_files f JOIN php1_facts x ON x.hash = f.hash AND x.salt = ?1
-		JOIN php1_candidates t ON t.facts = x.id
+		FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
+		JOIN php2_candidates t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3
 		AND (((t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec))
 			OR (t.csl > 0 AND (t.csl, t.csc) <= (?4, ?5) AND (?4, ?5) <= (t.cel, t.cec)))`,
@@ -1002,7 +1007,7 @@ func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
 	var found []candUse
 	for _, filter := range filters {
 		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver, `+cols+`
-			FROM php1_candidates t JOIN php1_facts x ON x.id = t.facts JOIN php1_files f ON f.hash = x.hash
+			FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, filter, kindArg, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var c candUse

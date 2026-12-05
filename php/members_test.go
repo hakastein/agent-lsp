@@ -397,10 +397,10 @@ func TestMemberReferences(t *testing.T) {
 			uses: []string{"root src/callbacks.php:70:37 tag"}}},
 		{"dynamic member names do not match method m", place{"src/Store/Sorter.php", "m(): void"}, shownRefs{}},
 		{"dynamic member names do not match const n", place{"src/Store/Sorter.php", "n = 'x'"}, shownRefs{}},
-		{"trait insteadof winner includes call", place{"src/traits.php", "foo(): void\n    {\n    }\n\n    public function bar"}, shownRefs{
-			uses: []string{"root src/traits.php:33:16 foo"}}},
-		{"trait aliased method includes alias call only", place{"src/traits.php", "foo(): void\n    {\n    }\n}\n\nclass Adapted"}, shownRefs{
-			uses: []string{"root src/traits.php:34:16 bfoo"}}},
+		{"trait insteadof winner includes call and adaptation", place{"src/traits.php", "foo(): void\n    {\n    }\n\n    public function bar"}, shownRefs{
+			uses: []string{"root src/traits.php:26:13 foo", "root src/traits.php:33:16 foo"}}},
+		{"trait aliased method includes alias call and adaptation", place{"src/traits.php", "foo(): void\n    {\n    }\n}\n\nclass Adapted"}, shownRefs{
+			uses: []string{"root src/traits.php:27:13 foo", "root src/traits.php:34:16 bfoo"}}},
 		{"interface method implemented via trait", place{"src/traits.php", "greet(): string;"}, shownRefs{
 			impls: []string{"root src/traits.php:46:21 greet"}}},
 		{"base method overridden via trait", place{"src/traits.php", "greet(): string\n    {\n        return 'base';"}, shownRefs{

@@ -31,6 +31,7 @@ type Decl struct {
 	Kind      agentlsp.Kind
 	Name      string
 	Container string
+	NS        int
 	NameRange Range
 	Range     Range
 	Signature string
@@ -41,19 +42,53 @@ type Decl struct {
 
 // Link is a place that names a declaration by its key: a name of a class, a function or a constant. An unqualified
 // name of a function or a constant in a namespace has a Fallback: the global name PHP takes when the namespace does
-// not declare Key. A link whose Key and Fallback are declared nowhere names nothing.
+// not declare Key. Edit is the range of the last segment to replace on Rename, or zero when the link goes through an
+// explicit `use ... as` alias and must not be edited.
 type Link struct {
 	Key      string
 	Fallback string
 	Name     Range
+	Edit     Range
+	Unqual   bool
+	NS       int
+}
+
+// Import is one entry of a `use` statement in namespace block NS.
+type Import struct {
+	NS       int
+	Kind     string // "", "function" or "const"
+	Alias    string // lower case for class and function, exact case for const
+	Target   string // key of imported name
+	Explicit bool   // true when written with `as Alias`
+	Range    Range
+}
+
+// TraitAliasDecl is the alias name in a trait adaptation (`foo as bar` or `T::foo as bar`).
+type TraitAliasDecl struct {
+	Class  string   // class-like key containing the trait use
+	Alias  string   // alias name as written
+	Traits []string // explicit trait key, or all traits of the `use` statement
+	Orig   string   // original method name as written
+	Range  Range
+}
+
+// NamedArg is a named call argument `name: expr` whose callee is statically known.
+type NamedArg struct {
+	Callee Callee
+	Name   string
+	Range  Range
 }
 
 // Facts is what one file contributes to the index.
 type Facts struct {
-	Decls      []Decl
-	Links      []Link
-	Members    []Member
-	Candidates []Candidate
+	Decls        []Decl
+	Links        []Link
+	Members      []Member
+	Candidates   []Candidate
+	Imports      []Import
+	Namespaces   []Range
+	TraitAliases []TraitAliasDecl
+	NamedArgs    []NamedArg
 }
 
 // Parse reads src. A file with syntax errors yields the facts of the tree the parser recovered; the errors are
@@ -72,13 +107,14 @@ func Parse(src []byte) (Facts, []string) {
 	}
 
 	c := &collector{
-		lines:       newLines(src),
-		ns:          nsresolver.NewNamespace(""),
-		skip:        map[ast.Vertex]bool{},
-		kinds:       map[ast.Vertex]string{},
-		paramDoc:    map[ast.Vertex]*parsedDoc{},
-		closureCall: map[ast.Vertex]rawGuard{},
-		docs:        map[int]*parsedDoc{},
+		lines:           newLines(src),
+		ns:              nsresolver.NewNamespace(""),
+		explicitAliases: map[string]map[string]bool{},
+		skip:            map[ast.Vertex]bool{},
+		kinds:           map[ast.Vertex]string{},
+		paramDoc:        map[ast.Vertex]*parsedDoc{},
+		closureCall:     map[ast.Vertex]rawGuard{},
+		docs:            map[int]*parsedDoc{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
 	return c.facts(), syntax
@@ -89,24 +125,37 @@ func Parse(src []byte) (Facts, []string) {
 // is the nesting of the source.
 type collector struct {
 	visitor.Null
-	lines       lines
-	ns          *nsresolver.Namespace     // the namespace and the use statements in effect where the traversal is
-	skip        map[ast.Vertex]bool       // names that name no declaration: namespace names, names of use statements
-	kinds       map[ast.Vertex]string     // names of functions and constants; any other name is of a class
-	paramDoc    map[ast.Vertex]*parsedDoc // parsed doc comment of the enclosing function/method for each Parameter node
-	closureCall map[ast.Vertex]rawGuard   // call and argument position receiving a closure or arrow function
-	docs        map[int]*parsedDoc        // parsed docblocks keyed by the byte offset of `/**`
+	lines           lines
+	ns              *nsresolver.Namespace      // the namespace and the use statements in effect where the traversal is
+	nsID            int                        // namespace block index within the file
+	explicitAliases map[string]map[string]bool // explicit `use ... as Alias` aliases in the current namespace block
+	skip            map[ast.Vertex]bool        // names that name no declaration: namespace names, names of use statements
+	kinds           map[ast.Vertex]string      // names of functions and constants; any other name is of a class
+	paramDoc        map[ast.Vertex]*parsedDoc  // parsed doc comment of the enclosing function/method for each Parameter node
+	closureCall     map[ast.Vertex]rawGuard    // call and argument position receiving a closure or arrow function
+	docs            map[int]*parsedDoc         // parsed docblocks keyed by the byte offset of `/**`
 
 	classes        []classDecl
 	templateScopes []templateScope
 	decls          []Decl
 	members        []member
 	links          []Link
+	imports        []Import
+	namespaces     []Range
+	traitAliases   []TraitAliasDecl
+	namedArgs      []rawNamedArg
 	scopes         []*scope
 	events         []event
 	sites          []site
 	cands          []rawCandidate
 	noPosition     bool // a scope or an event has no position: no variable is known
+}
+
+type rawNamedArg struct {
+	callee rawCallee
+	caller string
+	name   string
+	at     Range
 }
 
 type classDecl struct {
@@ -154,7 +203,13 @@ const (
 )
 
 func (c *collector) facts() Facts {
-	f := Facts{Decls: c.decls, Links: c.links}
+	f := Facts{
+		Decls:        c.decls,
+		Links:        c.links,
+		Imports:      c.imports,
+		Namespaces:   c.namespaces,
+		TraitAliases: c.traitAliases,
+	}
 	for _, m := range c.members {
 		k := c.classDeclAt(m.at)
 		if k == nil || k.name == "" {
@@ -199,8 +254,18 @@ func (c *collector) facts() Facts {
 		f.Candidates = append(f.Candidates, Candidate{
 			Callee: callee, ArgPos: rc.argPos, ArgName: rc.argName, Form: rc.form,
 			Kind: rc.kind, Target: rc.target, Name: rc.name,
-			Receiver: rec, Range: rc.at, ClassRange: rc.classRange,
+			Receiver: rec, Range: rc.at, Edit: rc.edit, ClassRange: rc.classRange, ClassEdit: rc.classEdit,
 		})
+	}
+	for _, na := range c.namedArgs {
+		callee, ok := fl.callee(na.callee)
+		if !ok {
+			continue
+		}
+		if callee.Method != "" && callee.Receiver.Caller == "" {
+			callee.Receiver.Caller = na.caller
+		}
+		f.NamedArgs = append(f.NamedArgs, NamedArg{Callee: callee, Name: na.name, Range: na.at})
 	}
 	return f
 }
@@ -504,8 +569,13 @@ func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 	if nm, ok := n.Name.(*ast.Name); ok {
 		name = joinParts(nm.Parts)
 		c.skip[nm] = true
+		if nm.Position != nil {
+			c.namespaces = append(c.namespaces, c.lines.span(nm.Position))
+		}
 	}
+	c.nsID++
 	c.ns = nsresolver.NewNamespace(name)
+	c.explicitAliases = map[string]map[string]bool{}
 }
 
 func (c *collector) StmtClass(n *ast.StmtClass) {
@@ -900,6 +970,51 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 				c.memberExists(MemberProperty, n.Args)
 				skipCandidates = true
 			}
+		case "defined":
+			if unqualOrGlobal {
+				c.constStringArg(n.Args, "constant_name")
+				skipCandidates = true
+			}
+		case "constant":
+			if unqualOrGlobal {
+				c.constStringArg(n.Args, "name")
+				skipCandidates = true
+			}
+		case "class_exists":
+			if unqualOrGlobal {
+				c.classStringArg(n.Args, 0, "class")
+				skipCandidates = true
+			}
+		case "interface_exists":
+			if unqualOrGlobal {
+				c.classStringArg(n.Args, 0, "interface")
+				skipCandidates = true
+			}
+		case "trait_exists":
+			if unqualOrGlobal {
+				c.classStringArg(n.Args, 0, "trait")
+				skipCandidates = true
+			}
+		case "enum_exists":
+			if unqualOrGlobal {
+				c.classStringArg(n.Args, 0, "enum")
+				skipCandidates = true
+			}
+		case "function_exists":
+			if unqualOrGlobal {
+				c.funcStringArg(n.Args, 0, "function")
+				skipCandidates = true
+			}
+		case "is_a":
+			if unqualOrGlobal {
+				c.isAClassArgs(n.Args, false)
+				skipCandidates = true
+			}
+		case "is_subclass_of":
+			if unqualOrGlobal {
+				c.isAClassArgs(n.Args, true)
+				skipCandidates = true
+			}
 		}
 	}
 	if len(n.Args) == 0 {
@@ -912,6 +1027,7 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	}
 	callee := rawCallee{fn: key, fallback: fallback}
 	c.callGuards(callee, true, n.Args)
+	c.recordNamedArgs(callee, "", n.Args)
 	if !skipCandidates {
 		c.callCandidates(callee, n.Args)
 	}
@@ -928,6 +1044,7 @@ func (c *collector) ExprNew(n *ast.ExprNew) {
 		}
 		callee := rawCallee{r: recv{classes: []string{cls}, caller: caller}, method: "__construct", static: true}
 		c.callGuards(callee, true, n.Args)
+		c.recordNamedArgs(callee, caller, n.Args)
 		c.callCandidates(callee, n.Args)
 		return
 	}

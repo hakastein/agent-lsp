@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/VKCOM/php-parser/pkg/ast"
+	"github.com/VKCOM/php-parser/pkg/position"
 	"github.com/VKCOM/php-parser/pkg/token"
 
 	agentlsp "github.com/hakastein/agent-lsp"
@@ -49,6 +50,54 @@ func IsClassKey(key string) bool { return strings.HasPrefix(key, "c:") }
 // IsFunctionKey reports whether key is the key of a function.
 func IsFunctionKey(key string) bool { return strings.HasPrefix(key, "f:") }
 
+// IsConstKey reports whether key is the key of a top-level constant.
+func IsConstKey(key string) bool { return strings.HasPrefix(key, "k:") }
+
+// ReplaceKeyName returns key with its final symbol segment replaced by newName, applying PHP's case rules.
+func ReplaceKeyName(key, newName string) string {
+	if IsMemberKey(key) {
+		kind, class, _ := SplitMemberKey(key)
+		return MemberKey(kind, class, newName)
+	}
+	prefix := key[:2]
+	q := key[2:]
+	ns := ""
+	if i := strings.LastIndex(q, `\`); i >= 0 {
+		ns = q[:i+1]
+	}
+	if prefix == "k:" {
+		return prefix + ns + newName
+	}
+	return prefix + ns + strings.ToLower(newName)
+}
+
+// ImportKindForKey returns the `use` import kind ("", "function", "const") for a non-member key.
+func ImportKindForKey(key string) string {
+	switch {
+	case IsFunctionKey(key):
+		return functionRef
+	case IsConstKey(key):
+		return constRef
+	default:
+		return classRef
+	}
+}
+
+// ImportAliasForKey normalizes alias according to PHP's case sensitivity for the key's kind.
+func ImportAliasForKey(key, alias string) string {
+	if IsConstKey(key) {
+		return alias
+	}
+	return strings.ToLower(alias)
+}
+
+func aliasNorm(kind, alias string) string {
+	if kind == constRef {
+		return alias
+	}
+	return strings.ToLower(alias)
+}
+
 func keyOf(kind, fqn string) string {
 	switch kind {
 	case functionRef:
@@ -75,7 +124,7 @@ func (c *collector) declaration(kind agentlsp.Kind, name, node ast.Vertex, body 
 	if !ok || p == nil || id.Position == nil {
 		return Decl{}, false
 	}
-	return Decl{Kind: kind, Name: string(id.Value), NameRange: c.lines.span(id.Position), Range: c.lines.span(p),
+	return Decl{Kind: kind, Name: string(id.Value), NS: c.nsID, NameRange: c.lines.span(id.Position), Range: c.lines.span(p),
 		Signature: c.signature(p.StartPos, p.EndPos, body), Doc: c.doc(node)}, true
 }
 
@@ -580,14 +629,14 @@ func (c *collector) EnumCase(n *ast.EnumCase) {
 
 // define declares the constant its first argument names when that is a string literal.
 func (c *collector) define(n *ast.ExprFunctionCall) {
-	if len(n.Args) == 0 || n.Position == nil {
+	if n.Position == nil {
 		return
 	}
-	arg, ok := n.Args[0].(*ast.Argument)
-	if !ok {
+	arg := callArg(n.Args, 0, "constant_name")
+	if arg == nil {
 		return
 	}
-	s, ok := arg.Expr.(*ast.ScalarString)
+	s, ok := unbracket(arg.Expr).(*ast.ScalarString)
 	if !ok || s.Position == nil {
 		return
 	}
@@ -599,7 +648,7 @@ func (c *collector) define(n *ast.ExprFunctionCall) {
 	fqn := strings.TrimPrefix(strings.ReplaceAll(text[open+1:len(text)-1], `\\`, `\`), `\`)
 	p := n.Position
 	c.decls = append(c.decls, Decl{
-		Key: constKey(fqn), Kind: agentlsp.KindConst, Name: fqn[strings.LastIndex(fqn, `\`)+1:],
+		Key: constKey(fqn), Kind: agentlsp.KindConst, Name: fqn[strings.LastIndex(fqn, `\`)+1:], NS: c.nsID,
 		NameRange: Range{Start: c.lines.at(s.Position.StartPos + open + 1), End: c.lines.at(s.Position.EndPos - 1)},
 		Range:     c.lines.span(p), Signature: c.signature(p.StartPos, p.EndPos, -1), Doc: c.doc(n),
 	})
@@ -614,6 +663,9 @@ func (c *collector) StmtGroupUse(n *ast.StmtGroupUseList) {
 		return
 	}
 	c.skip[prefix] = true
+	if prefix.Position != nil {
+		c.namespaces = append(c.namespaces, c.lines.span(prefix.Position))
+	}
 	c.use(n.Type, prefix.Parts, n.Uses)
 }
 
@@ -635,14 +687,59 @@ func (c *collector) use(typ ast.Vertex, prefix []ast.Vertex, uses []ast.Vertex) 
 		}
 		fqn := joinParts(append(prefix[:len(prefix):len(prefix)], name.Parts...))
 		alias := fqn[strings.LastIndex(fqn, `\`)+1:]
+		explicit := false
+		var importRange Range
+		if name.Position != nil {
+			importRange = c.lastPartRange(name.Parts, name.Position)
+		}
 		if id, ok := use.Alias.(*ast.Identifier); ok {
 			alias = string(id.Value)
+			explicit = true
+			if id.Position != nil {
+				importRange = c.lines.span(id.Position)
+			}
 		}
 		c.ns.AddAlias(kind, fqn, alias)
+		if explicit {
+			if c.explicitAliases[kind] == nil {
+				c.explicitAliases[kind] = map[string]bool{}
+			}
+			c.explicitAliases[kind][aliasNorm(kind, alias)] = true
+		}
+		key := keyOf(kind, fqn)
+		if importRange.Start.Line > 0 {
+			c.imports = append(c.imports, Import{
+				NS: c.nsID, Kind: kind, Alias: aliasNorm(kind, alias),
+				Target: key, Explicit: explicit, Range: importRange,
+			})
+		}
 		if name.Position != nil {
-			c.links = append(c.links, Link{Key: keyOf(kind, fqn), Name: c.lines.span(name.Position)})
+			c.links = append(c.links, Link{
+				Key:    key,
+				Name:   c.lines.span(name.Position),
+				Edit:   c.lastPartRange(name.Parts, name.Position),
+				Unqual: !explicit,
+				NS:     c.nsID,
+			})
 		}
 	}
+}
+
+func (c *collector) lastPartRange(parts []ast.Vertex, full *position.Position) Range {
+	if len(parts) > 0 {
+		if lp, ok := parts[len(parts)-1].(*ast.NamePart); ok {
+			if lp.Position != nil {
+				return c.lines.span(lp.Position)
+			}
+			if full != nil && len(lp.Value) > 0 && full.EndPos >= len(lp.Value) {
+				return Range{Start: c.lines.at(full.EndPos - len(lp.Value)), End: c.lines.at(full.EndPos)}
+			}
+		}
+	}
+	if full != nil {
+		return c.lines.span(full)
+	}
+	return Range{}
 }
 
 // useKind is the kind of names a use statement of type typ imports: `use function`, `use const` or classes.
@@ -661,6 +758,13 @@ func (c *collector) NameRelative(n *ast.NameRelative)             { c.name(n) }
 // statements, returning its key and, for an unqualified non-imported function or constant in a namespace, its
 // global fallback key.
 func (c *collector) resolveName(n ast.Vertex, kind string) (key, fallback string) {
+	key, fallback, _, _ = c.resolveLink(n, kind)
+	return key, fallback
+}
+
+// resolveLink extends resolveName with whether n is an unqualified use through an explicit `use ... as` alias
+// (aliased) or an unqualified non-aliased name (unqual).
+func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string, aliased, unqual bool) {
 	var parts []ast.Vertex
 	var plain bool
 	switch nm := n.(type) {
@@ -671,10 +775,10 @@ func (c *collector) resolveName(n ast.Vertex, kind string) (key, fallback string
 	case *ast.NameRelative:
 		parts = nm.Parts
 	default:
-		return "", ""
+		return "", "", false, false
 	}
 	if len(parts) == 0 {
-		return "", ""
+		return "", "", false, false
 	}
 	single := ""
 	if plain && len(parts) == 1 {
@@ -683,19 +787,38 @@ func (c *collector) resolveName(n ast.Vertex, kind string) (key, fallback string
 		}
 	}
 	if reserved[kind][strings.ToLower(single)] {
-		return "", ""
+		return "", "", false, false
 	}
 	fqn, err := c.ns.ResolveName(n, kind)
 	if err != nil {
-		return "", ""
+		return "", "", false, false
 	}
 	key = keyOf(kind, fqn)
-	if single != "" && kind != classRef && c.ns.Namespace != "" {
-		if _, err := c.ns.ResolveAlias(n, kind); err != nil {
-			fallback = keyOf(kind, single)
+	if single != "" {
+		if c.explicitAliases[kind][aliasNorm(kind, single)] {
+			aliased = true
+		} else {
+			unqual = true
+		}
+		if kind != classRef && c.ns.Namespace != "" {
+			if _, err := c.ns.ResolveAlias(n, kind); err != nil {
+				fallback = keyOf(kind, single)
+			}
 		}
 	}
-	return key, fallback
+	return key, fallback, aliased, unqual
+}
+
+func nameParts(n ast.Vertex) []ast.Vertex {
+	switch nm := n.(type) {
+	case *ast.Name:
+		return nm.Parts
+	case *ast.NameFullyQualified:
+		return nm.Parts
+	case *ast.NameRelative:
+		return nm.Parts
+	}
+	return nil
 }
 
 // name records a name in the code as a link to a class, or to a function or a constant where a call or a
@@ -705,9 +828,20 @@ func (c *collector) name(n ast.Vertex) {
 	if c.skip[n] || p == nil {
 		return
 	}
-	key, fallback := c.resolveName(n, c.kinds[n])
+	key, fallback, aliased, unqual := c.resolveLink(n, c.kinds[n])
 	if key == "" {
 		return
 	}
-	c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: c.lines.span(p)})
+	var edit Range
+	if !aliased {
+		edit = c.lastPartRange(nameParts(n), p)
+	}
+	c.links = append(c.links, Link{
+		Key:      key,
+		Fallback: fallback,
+		Name:     c.lines.span(p),
+		Edit:     edit,
+		Unqual:   unqual,
+		NS:       c.nsID,
+	})
 }

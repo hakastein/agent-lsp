@@ -222,7 +222,18 @@ from the repository top down to `root`.
 - `Outline` lists the declarations of a file of the root in the order of their ranges.
 - `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration
   (`"module"` for a path outside the root and the stubs), for the locations of `References` too. The file need not exist.
-- `Rename` is not supported.
+- `Rename` returns the edits that rename a named symbol (class, interface, trait, enum, function, constant, method,
+  property, class constant or enum case) across every resolved place under the root, narrowed to the replaced name
+  (the final segment of qualified names, `use`, `define`, callbacks and known string-name calls: `defined`, `constant`,
+  `class_exists`, `interface_exists`, `trait_exists`, `enum_exists`, `function_exists`, `is_a`, `is_subclass_of`);
+  places reached through an explicit `use ... as` alias keep the alias and only the `use` target is edited. Non-private
+  methods, properties and class constants are renamed across their override/implementation hierarchy; private members
+  stay local to their declaring class-like. Promoted constructor parameters also rename their parameter variable inside
+  the constructor body and matching named arguments on resolved constructor calls. Trait aliases (`foo as bar`) rename
+  `foo` in the adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias.
+  `Rename` writes nothing; edits come in file, line and column order without duplicates. It refuses declarations or
+  uses outside the root (`vendor/` or stubs), magic methods (`__*`), invalid or reserved names, and name conflicts,
+  each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:

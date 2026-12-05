@@ -30,8 +30,8 @@ import (
 )
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
-// a new name; an incompatible change of the tables gets new tables (php2_…).
-const rules = "php1 rules 4"
+// a new name; an incompatible change of the tables gets new tables (php3_…).
+const rules = "php2 rules 1"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -94,63 +94,90 @@ func executableSum() ([sha256.Size]byte, error) {
 
 // schema holds the PHP tables of the cache database.
 //
-// php1_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
+// php2_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
-// php1_facts names the facts of a content extracted by a salt; php1_decls, php1_relations, php1_params,
-// php1_links, php1_members and php1_candidates are those facts, deleted with their row of php1_facts.
+// php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params, php2_links,
+// php2_members, php2_candidates, php2_imports, php2_namespaces, php2_trait_aliases and php2_named_args are those
+// facts, deleted with their row of php2_facts.
 const schema = `
-CREATE TABLE IF NOT EXISTS php1_files (
+CREATE TABLE IF NOT EXISTS php2_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
 	used INTEGER NOT NULL, PRIMARY KEY (root, path)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS php1_files_hash ON php1_files (hash);
-CREATE INDEX IF NOT EXISTS php1_files_used ON php1_files (used);
-CREATE TABLE IF NOT EXISTS php1_facts (
+CREATE INDEX IF NOT EXISTS php2_files_hash ON php2_files (hash);
+CREATE INDEX IF NOT EXISTS php2_files_used ON php2_files (used);
+CREATE TABLE IF NOT EXISTS php2_facts (
 	id INTEGER PRIMARY KEY, hash BLOB NOT NULL, salt BLOB NOT NULL, used INTEGER NOT NULL, UNIQUE (hash, salt));
-CREATE INDEX IF NOT EXISTS php1_facts_used ON php1_facts (used);
-CREATE TABLE IF NOT EXISTS php1_decls (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS php2_facts_used ON php2_facts (used);
+CREATE TABLE IF NOT EXISTS php2_decls (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	key TEXT NOT NULL, lname TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, container TEXT NOT NULL,
+	ns INTEGER NOT NULL,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
 	rsl INTEGER NOT NULL, rsc INTEGER NOT NULL, rel INTEGER NOT NULL, rec INTEGER NOT NULL,
 	signature TEXT NOT NULL, doc TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_decls_facts ON php1_decls (facts);
-CREATE INDEX IF NOT EXISTS php1_decls_key ON php1_decls (key);
-CREATE INDEX IF NOT EXISTS php1_decls_lname ON php1_decls (lname);
-CREATE TABLE IF NOT EXISTS php1_links (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS php2_decls_facts ON php2_decls (facts);
+CREATE INDEX IF NOT EXISTS php2_decls_key ON php2_decls (key);
+CREATE INDEX IF NOT EXISTS php2_decls_lname ON php2_decls (lname);
+CREATE TABLE IF NOT EXISTS php2_links (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	key TEXT NOT NULL, fallback TEXT NOT NULL,
-	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_links_facts ON php1_links (facts, sl);
-CREATE INDEX IF NOT EXISTS php1_links_key ON php1_links (key);
-CREATE INDEX IF NOT EXISTS php1_links_fallback ON php1_links (fallback) WHERE fallback != '';
-CREATE TABLE IF NOT EXISTS php1_relations (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
+	esl INTEGER NOT NULL, esc INTEGER NOT NULL, eel INTEGER NOT NULL, eec INTEGER NOT NULL,
+	unqual INTEGER NOT NULL, ns INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_links_facts ON php2_links (facts, sl);
+CREATE INDEX IF NOT EXISTS php2_links_key ON php2_links (key);
+CREATE INDEX IF NOT EXISTS php2_links_fallback ON php2_links (fallback) WHERE fallback != '';
+CREATE TABLE IF NOT EXISTS php2_relations (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL,
 	key TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_relations_facts ON php1_relations (facts, sl, sc);
-CREATE INDEX IF NOT EXISTS php1_relations_key ON php1_relations (key);
-CREATE INDEX IF NOT EXISTS php1_relations_target ON php1_relations (target);
-CREATE TABLE IF NOT EXISTS php1_members (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS php2_relations_facts ON php2_relations (facts, sl, sc);
+CREATE INDEX IF NOT EXISTS php2_relations_key ON php2_relations (key);
+CREATE INDEX IF NOT EXISTS php2_relations_target ON php2_relations (target);
+CREATE TABLE IF NOT EXISTS php2_members (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	kind TEXT NOT NULL, lname TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT NOT NULL,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_members_facts ON php1_members (facts, sl);
-CREATE INDEX IF NOT EXISTS php1_members_lname ON php1_members (lname);
-CREATE TABLE IF NOT EXISTS php1_params (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS php2_members_facts ON php2_members (facts, sl);
+CREATE INDEX IF NOT EXISTS php2_members_lname ON php2_members (lname);
+CREATE TABLE IF NOT EXISTS php2_params (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	key TEXT NOT NULL, pos INTEGER NOT NULL, name TEXT NOT NULL,
 	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL, closure_this TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_params_facts ON php1_params (facts);
-CREATE INDEX IF NOT EXISTS php1_params_key ON php1_params (key);
-CREATE TABLE IF NOT EXISTS php1_candidates (
-	facts INTEGER NOT NULL REFERENCES php1_facts (id) ON DELETE CASCADE,
+CREATE INDEX IF NOT EXISTS php2_params_facts ON php2_params (facts);
+CREATE INDEX IF NOT EXISTS php2_params_key ON php2_params (key);
+CREATE TABLE IF NOT EXISTS php2_candidates (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL, form INTEGER NOT NULL,
 	kind TEXT NOT NULL, target TEXT NOT NULL, lname TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT NOT NULL,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
-	csl INTEGER NOT NULL, csc INTEGER NOT NULL, cel INTEGER NOT NULL, cec INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS php1_candidates_facts ON php1_candidates (facts);
-CREATE INDEX IF NOT EXISTS php1_candidates_lname ON php1_candidates (lname);
-CREATE INDEX IF NOT EXISTS php1_candidates_target ON php1_candidates (target);
+	esl INTEGER NOT NULL, esc INTEGER NOT NULL, eel INTEGER NOT NULL, eec INTEGER NOT NULL,
+	csl INTEGER NOT NULL, csc INTEGER NOT NULL, cel INTEGER NOT NULL, cec INTEGER NOT NULL,
+	cesl INTEGER NOT NULL, cesc INTEGER NOT NULL, ceel INTEGER NOT NULL, ceec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_candidates_facts ON php2_candidates (facts);
+CREATE INDEX IF NOT EXISTS php2_candidates_lname ON php2_candidates (lname);
+CREATE INDEX IF NOT EXISTS php2_candidates_target ON php2_candidates (target);
+CREATE TABLE IF NOT EXISTS php2_imports (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	ns INTEGER NOT NULL, kind TEXT NOT NULL, alias TEXT NOT NULL, target TEXT NOT NULL, explicit INTEGER NOT NULL,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_imports_facts ON php2_imports (facts, ns);
+CREATE TABLE IF NOT EXISTS php2_namespaces (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_namespaces_facts ON php2_namespaces (facts, sl);
+CREATE TABLE IF NOT EXISTS php2_trait_aliases (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	class TEXT NOT NULL, lalias TEXT NOT NULL, alias TEXT NOT NULL, traits TEXT NOT NULL, orig TEXT NOT NULL,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_trait_aliases_facts ON php2_trait_aliases (facts, sl);
+CREATE INDEX IF NOT EXISTS php2_trait_aliases_class ON php2_trait_aliases (class, lalias);
+CREATE TABLE IF NOT EXISTS php2_named_args (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	callee TEXT NOT NULL, name TEXT NOT NULL,
+	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_named_args_facts ON php2_named_args (facts);
+CREATE INDEX IF NOT EXISTS php2_named_args_name ON php2_named_args (name);
 `
 
 // Index is the index of the .php files under one root and of the stubs.
@@ -159,7 +186,7 @@ type Index struct {
 	vendor   string // Composer vendor-dir relative to root with forward slashes, or ""
 	db       *cachedb.DB
 	salt     []byte
-	stubs    string // the root of the stubs in php1_files
+	stubs    string // the root of the stubs in php2_files
 	stubsDir string // <cache dir>/agent-lsp/php-stubs/<digest>
 }
 
@@ -254,7 +281,7 @@ func (ix *Index) read(p string) (src []byte, ok bool, err error) {
 	return src, err == nil, err
 }
 
-// source is the files of a root of php1_files: the .php files under a root or the stubs.
+// source is the files of a root of php2_files: the .php files under a root or the stubs.
 type source struct {
 	key   string
 	paths []string
@@ -262,7 +289,7 @@ type source struct {
 	read  func(p string) (src []byte, ok bool, err error)
 }
 
-// stored is a row of php1_files; missing is set when the cache holds no facts of its hash for the salt.
+// stored is a row of php2_files; missing is set when the cache holds no facts of its hash for the salt.
 type stored struct {
 	size, mtime int64
 	hash        []byte
@@ -274,12 +301,12 @@ type entry struct {
 	size, mtime int64
 	hash        []byte
 	skip        bool         // not a regular file
-	write       bool         // the row of php1_files is new or changed
+	write       bool         // the row of php2_files is new or changed
 	facts       *facts.Facts // facts to store, nil when the cache holds them
 	syntax      []string     // syntax errors of the parsed file
 }
 
-// index brings the rows of s.key in php1_files up to the files of s and stores the facts the cache does not hold,
+// index brings the rows of s.key in php2_files up to the files of s and stores the facts the cache does not hold,
 // in one transaction; it returns the number of files and of files parsed. A file that cannot be read fails it and
 // leaves the previous state.
 func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, err error) {
@@ -332,28 +359,28 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 			}
 		}
 		if e.write {
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO php1_files (root, path, size, mtime, hash, used)
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO php2_files (root, path, size, mtime, hash, used)
 				VALUES (?, ?, ?, ?, ?, ?)`, s.key, p, e.size, e.mtime, e.hash, now); err != nil {
 				return 0, 0, err
 			}
-			if _, err := tx.Exec(`UPDATE php1_facts SET used = ? WHERE hash = ? AND salt = ?`,
+			if _, err := tx.Exec(`UPDATE php2_facts SET used = ? WHERE hash = ? AND salt = ?`,
 				now, e.hash, ix.salt); err != nil {
 				return 0, 0, err
 			}
 		}
 	}
 	for p := range rows {
-		if _, err := tx.Exec(`DELETE FROM php1_files WHERE root = ? AND path = ?`, s.key, p); err != nil {
+		if _, err := tx.Exec(`DELETE FROM php2_files WHERE root = ? AND path = ?`, s.key, p); err != nil {
 			return 0, 0, err
 		}
 	}
 	return files, parsed, ix.touch(tx, s.key, now)
 }
 
-// storedFiles is the rows of php1_files of root by path.
+// storedFiles is the rows of php2_files of root by path.
 func (ix *Index) storedFiles(root string) (map[string]stored, error) {
-	rows, err := ix.db.Query(`SELECT f.path, f.size, f.mtime, f.hash, x.id IS NULL FROM php1_files f
-		LEFT JOIN php1_facts x ON x.hash = f.hash AND x.salt = ? WHERE f.root = ?`, ix.salt, root)
+	rows, err := ix.db.Query(`SELECT f.path, f.size, f.mtime, f.hash, x.id IS NULL FROM php2_files f
+		LEFT JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? WHERE f.root = ?`, ix.salt, root)
 	out := map[string]stored{}
 	err = scanRows(rows, err, func() error {
 		var p string
@@ -390,7 +417,7 @@ func (ix *Index) prepare(s source, p string, r stored, e *entry) error {
 	e.hash = sum[:]
 	e.write = r.hash == nil || r.size != e.size || r.mtime != e.mtime || string(r.hash) != string(e.hash)
 	var held bool
-	err = ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php1_facts WHERE hash = ? AND salt = ?)`, e.hash, ix.salt).
+	err = ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_facts WHERE hash = ? AND salt = ?)`, e.hash, ix.salt).
 		Scan(&held)
 	if err != nil || held {
 		return err
@@ -402,7 +429,7 @@ func (ix *Index) prepare(s source, p string, r stored, e *entry) error {
 
 // storeFacts stores the facts of a content unless another process has just stored them.
 func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) error {
-	res, err := tx.Exec(`INSERT OR IGNORE INTO php1_facts (hash, salt, used) VALUES (?, ?, ?)`, hash, ix.salt, now)
+	res, err := tx.Exec(`INSERT OR IGNORE INTO php2_facts (hash, salt, used) VALUES (?, ?, ?)`, hash, ix.salt, now)
 	if err != nil {
 		return err
 	}
@@ -413,18 +440,18 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	if err != nil {
 		return err
 	}
-	decl, err := tx.Prepare(`INSERT INTO php1_decls (facts, key, lname, kind, name, container, sl, sc, el, ec,
-		rsl, rsc, rel, rec, signature, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	decl, err := tx.Prepare(`INSERT INTO php2_decls (facts, key, lname, kind, name, container, ns, sl, sc, el, ec,
+		rsl, rsc, rel, rec, signature, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer decl.Close()
-	rel, err := tx.Prepare(`INSERT INTO php1_relations (facts, sl, sc, key, kind, target) VALUES (?, ?, ?, ?, ?, ?)`)
+	rel, err := tx.Prepare(`INSERT INTO php2_relations (facts, sl, sc, key, kind, target) VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer rel.Close()
-	param, err := tx.Prepare(`INSERT INTO php1_params (facts, key, pos, name, callable, byref, variadic, closure_this)
+	param, err := tx.Prepare(`INSERT INTO php2_params (facts, key, pos, name, callable, byref, variadic, closure_this)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
@@ -432,7 +459,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	defer param.Close()
 	for _, d := range f.Decls {
 		n, r := d.NameRange, d.Range
-		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container,
+		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container, d.NS,
 			n.Start.Line, n.Start.Column, n.End.Line, n.End.Column, r.Start.Line, r.Start.Column, r.End.Line,
 			r.End.Column, d.Signature, d.Doc); err != nil {
 			return err
@@ -448,7 +475,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 			}
 		}
 	}
-	member, err := tx.Prepare(`INSERT INTO php1_members (facts, kind, lname, name, receiver, sl, sc, el, ec)
+	member, err := tx.Prepare(`INSERT INTO php2_members (facts, kind, lname, name, receiver, sl, sc, el, ec)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
@@ -460,8 +487,9 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 			return err
 		}
 	}
-	cand, err := tx.Prepare(`INSERT INTO php1_candidates (facts, callee, arg_pos, arg_name, form, kind, target, lname, name,
-		receiver, sl, sc, el, ec, csl, csc, cel, cec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	cand, err := tx.Prepare(`INSERT INTO php2_candidates (facts, callee, arg_pos, arg_name, form, kind, target, lname, name,
+		receiver, sl, sc, el, ec, esl, esc, eel, eec, csl, csc, cel, cec, cesl, cesc, ceel, ceec)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -469,19 +497,77 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	for _, c := range f.Candidates {
 		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Form, c.Kind, c.Target, strings.ToLower(c.Name),
 			c.Name, c.Receiver.String(), c.Range.Start.Line, c.Range.Start.Column, c.Range.End.Line, c.Range.End.Column,
-			c.ClassRange.Start.Line, c.ClassRange.Start.Column, c.ClassRange.End.Line, c.ClassRange.End.Column); err != nil {
+			c.Edit.Start.Line, c.Edit.Start.Column, c.Edit.End.Line, c.Edit.End.Column,
+			c.ClassRange.Start.Line, c.ClassRange.Start.Column, c.ClassRange.End.Line, c.ClassRange.End.Column,
+			c.ClassEdit.Start.Line, c.ClassEdit.Start.Column, c.ClassEdit.End.Line, c.ClassEdit.End.Column); err != nil {
 			return err
 		}
 	}
-	link, err := tx.Prepare(`INSERT INTO php1_links (facts, key, fallback, sl, sc, el, ec) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	link, err := tx.Prepare(`INSERT INTO php2_links (facts, key, fallback, sl, sc, el, ec, esl, esc, eel, eec, unqual, ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer link.Close()
 	for _, r := range f.Links {
-		if _, err := link.Exec(id, r.Key, r.Fallback, r.Name.Start.Line, r.Name.Start.Column, r.Name.End.Line,
-			r.Name.End.Column); err != nil {
+		if _, err := link.Exec(id, r.Key, r.Fallback,
+			r.Name.Start.Line, r.Name.Start.Column, r.Name.End.Line, r.Name.End.Column,
+			r.Edit.Start.Line, r.Edit.Start.Column, r.Edit.End.Line, r.Edit.End.Column,
+			r.Unqual, r.NS); err != nil {
 			return err
+		}
+	}
+	if len(f.Imports) > 0 {
+		imp, err := tx.Prepare(`INSERT INTO php2_imports (facts, ns, kind, alias, target, explicit, sl, sc, el, ec)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer imp.Close()
+		for _, im := range f.Imports {
+			if _, err := imp.Exec(id, im.NS, im.Kind, im.Alias, im.Target, im.Explicit,
+				im.Range.Start.Line, im.Range.Start.Column, im.Range.End.Line, im.Range.End.Column); err != nil {
+				return err
+			}
+		}
+	}
+	if len(f.Namespaces) > 0 {
+		ns, err := tx.Prepare(`INSERT INTO php2_namespaces (facts, sl, sc, el, ec) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer ns.Close()
+		for _, r := range f.Namespaces {
+			if _, err := ns.Exec(id, r.Start.Line, r.Start.Column, r.End.Line, r.End.Column); err != nil {
+				return err
+			}
+		}
+	}
+	if len(f.TraitAliases) > 0 {
+		ta, err := tx.Prepare(`INSERT INTO php2_trait_aliases (facts, class, lalias, alias, traits, orig, sl, sc, el, ec)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer ta.Close()
+		for _, a := range f.TraitAliases {
+			if _, err := ta.Exec(id, a.Class, strings.ToLower(a.Alias), a.Alias, strings.Join(a.Traits, "|"), a.Orig,
+				a.Range.Start.Line, a.Range.Start.Column, a.Range.End.Line, a.Range.End.Column); err != nil {
+				return err
+			}
+		}
+	}
+	if len(f.NamedArgs) > 0 {
+		na, err := tx.Prepare(`INSERT INTO php2_named_args (facts, callee, name, sl, sc, el, ec) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer na.Close()
+		for _, a := range f.NamedArgs {
+			if _, err := na.Exec(id, a.Callee.String(), a.Name,
+				a.Range.Start.Line, a.Range.Start.Column, a.Range.End.Line, a.Range.End.Column); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -490,15 +576,15 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 // touch marks the rows of root and their facts used, at most once a day.
 func (ix *Index) touch(tx *sql.Tx, root string, now int64) error {
 	day := now - int64(24*time.Hour/time.Second)
-	res, err := tx.Exec(`UPDATE php1_files SET used = ? WHERE root = ? AND used < ?`, now, root, day)
+	res, err := tx.Exec(`UPDATE php2_files SET used = ? WHERE root = ? AND used < ?`, now, root, day)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	_, err = tx.Exec(`UPDATE php1_facts SET used = ?1 WHERE salt = ?2 AND used < ?3
-		AND hash IN (SELECT hash FROM php1_files WHERE root = ?4)`, now, ix.salt, day, root)
+	_, err = tx.Exec(`UPDATE php2_facts SET used = ?1 WHERE salt = ?2 AND used < ?3
+		AND hash IN (SELECT hash FROM php2_files WHERE root = ?4)`, now, ix.salt, day, root)
 	return err
 }
 
@@ -535,8 +621,8 @@ func (ix *Index) References(pos agentlsp.Position) (agentlsp.References, error) 
 	}
 	var refs agentlsp.References
 	for _, key := range keys {
-		rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec FROM php1_links r
-			JOIN php1_facts x ON x.id = r.facts JOIN php1_files f ON f.hash = x.hash
+		rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec FROM php2_links r
+			JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
 			ix.salt, ix.root, key, ix.stubs)
 		if err := scanRows(rows, err, func() error {
@@ -573,13 +659,8 @@ func compareLocations(a, b agentlsp.Location) int {
 // declared is an SQL condition: a declaration with the key the expression key gives is in the root ?2 or in the
 // stubs ?4 for the salt ?1.
 func declared(key string) string {
-	return `EXISTS (SELECT 1 FROM php1_decls d2 JOIN php1_facts x2 ON x2.id = d2.facts
-		JOIN php1_files f2 ON f2.hash = x2.hash WHERE d2.key = ` + key + ` AND x2.salt = ?1 AND f2.root IN (?2, ?4))`
-}
-
-// Rename is not supported.
-func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
-	return agentlsp.Renaming{}, fmt.Errorf("php: rename: %w", agentlsp.ErrNotSupported)
+	return `EXISTS (SELECT 1 FROM php2_decls d2 JOIN php2_facts x2 ON x2.id = d2.facts
+		JOIN php2_files f2 ON f2.hash = x2.hash WHERE d2.key = ` + key + ` AND x2.salt = ?1 AND f2.root IN (?2, ?4))`
 }
 
 // Symbols is the declarations with the name: a bare name (Cart, add), a name in its class (Cart::add), a name in
@@ -614,8 +695,8 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 		return nil, fmt.Errorf("php: outline %s: %w", file, err)
 	}
 	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
-		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php1_files f
-		JOIN php1_facts x ON x.hash = f.hash AND x.salt = ? JOIN php1_decls d ON d.facts = x.id
+		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
+		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ? AND f.path = ? ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
 	syms, err := ix.scanSymbols(rows, err)
 	var out []agentlsp.Symbol
@@ -635,8 +716,8 @@ type keyedSymbol struct {
 // of its vendor directory, then those of the stubs.
 func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
 	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
-		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php1_decls d
-		JOIN php1_facts x ON x.id = d.facts JOIN php1_files f ON f.hash = x.hash
+		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
+		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE `+cond+` AND x.salt = ? AND f.root IN (?, ?) ORDER BY f.path, d.sl, d.sc`,
 		arg, ix.salt, ix.root, ix.stubs)
 	syms, err := ix.scanSymbols(rows, err)
@@ -681,10 +762,10 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 	if err != nil {
 		return nil, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
-	const file = `FROM php1_files f JOIN php1_facts x ON x.hash = f.hash AND x.salt = ?1`
+	const file = `FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`
 	args := []any{ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column}
-	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php1_links t ON t.facts = x.id WHERE `+at, args...)
+	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at, args...)
 	var linkKeys []string
 	if err := scanRows(rows, err, func() error {
 		var key, fallback string
@@ -701,7 +782,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 			return []string{key}, r.err
 		}
 	}
-	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php1_members t ON t.facts = x.id WHERE `+at,
+	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
 		args...)
 	type memberAccess struct {
 		kind, name, receiver string
@@ -732,7 +813,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 		return keys, err
 	}
 	var key string
-	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php1_decls t ON t.facts = x.id WHERE `+at+` LIMIT 1`, args...).
+	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+` LIMIT 1`, args...).
 		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

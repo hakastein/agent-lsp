@@ -32,6 +32,7 @@ const (
 	RelDocType      = "d"
 	RelAbstract     = "b"
 	RelPrivate      = "v"
+	RelPromoted     = "p"
 	RelTraitExclude = "x"
 	RelTraitAlias   = "a"
 )
@@ -480,7 +481,12 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 	}
 	if name := identName(n.Method); name != "" && r.known() {
 		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		caller := ""
+		if n.Position != nil {
+			caller = c.classKeyAt(n.Position.StartPos)
+		}
 		c.callGuards(callee, true, n.Args)
+		c.recordNamedArgs(callee, caller, n.Args)
 		c.callCandidates(callee, n.Args)
 		return
 	}
@@ -495,7 +501,12 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 	}
 	if name := identName(n.Method); name != "" && r.known() {
 		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		caller := ""
+		if n.Position != nil {
+			caller = c.classKeyAt(n.Position.StartPos)
+		}
 		c.callGuards(callee, true, n.Args)
+		c.recordNamedArgs(callee, caller, n.Args)
 		c.callCandidates(callee, n.Args)
 		return
 	}
@@ -518,7 +529,12 @@ func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 	}
 	if name := identName(n.Call); name != "" && r.known() {
 		callee := rawCallee{r: r, method: strings.ToLower(name), static: true}
+		caller := ""
+		if n.Position != nil {
+			caller = c.classKeyAt(n.Position.StartPos)
+		}
 		c.callGuards(callee, true, n.Args)
+		c.recordNamedArgs(callee, caller, n.Args)
 		c.callCandidates(callee, n.Args)
 		return
 	}
@@ -928,9 +944,9 @@ func (c *collector) Parameter(n *ast.Parameter) {
 	}
 	types := c.types(n.Type, c.paramDoc[n].docType("param", name), p.StartPos)
 	if len(n.Modifiers) > 0 {
-		propTypes := types
+		propTypes := append(slices.Clone(types), Relation{Kind: RelPromoted})
 		if hasModifier(n.Modifiers, "private") {
-			propTypes = append(slices.Clone(types), Relation{Kind: RelPrivate})
+			propTypes = append(propTypes, Relation{Kind: RelPrivate})
 		}
 		c.property(n.Var, n, propTypes)
 	}
@@ -953,13 +969,19 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 		return
 	}
 	c.collectDoc(n, false)
-	k := c.classDeclAt(n.Position.StartPos)
-	if k == nil || k.decl < 0 {
-		return
-	}
-	rels := &c.decls[k.decl].Relations
+	var traits []string
 	for _, t := range n.Traits {
 		if key := c.classKeyOf(t, n.Position); key != "" {
+			traits = append(traits, key)
+		}
+	}
+	k := c.classDeclAt(n.Position.StartPos)
+	ownerClass := ""
+	var rels *[]Relation
+	if k != nil && k.decl >= 0 {
+		ownerClass = classKey(k.name)
+		rels = &c.decls[k.decl].Relations
+		for _, key := range traits {
 			*rels = append(*rels, Relation{Kind: RelTrait, Target: key})
 		}
 	}
@@ -970,24 +992,51 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 			if method == "" {
 				continue
 			}
-			for _, ex := range ad.Insteadof {
-				if exKey := c.classKeyOf(ex, ad.Position); exKey != "" {
-					*rels = append(*rels, Relation{Kind: RelTraitExclude, Target: MemberKey(MemberMethod, exKey, method)})
+			if ad.Trait != nil {
+				if trKey := c.classKeyOf(ad.Trait, ad.Position); trKey != "" {
+					c.memberSite(MemberMethod, ad.Method, recv{classes: []string{trKey}, caller: ownerClass}, true)
+				}
+			}
+			if rels != nil {
+				for _, ex := range ad.Insteadof {
+					if exKey := c.classKeyOf(ex, ad.Position); exKey != "" {
+						*rels = append(*rels, Relation{Kind: RelTraitExclude, Target: MemberKey(MemberMethod, exKey, method)})
+					}
 				}
 			}
 		case *ast.StmtTraitUseAlias:
-			alias, orig := identName(ad.Alias), identName(ad.Method)
-			if alias == "" || orig == "" {
+			orig := identName(ad.Method)
+			if orig == "" {
 				continue
 			}
 			traitKey := ""
+			var targetTraits []string
 			if ad.Trait != nil {
 				traitKey = c.classKeyOf(ad.Trait, ad.Position)
 				if traitKey == "" {
 					continue
 				}
+				targetTraits = []string{traitKey}
+			} else {
+				targetTraits = slices.Clone(traits)
+			}
+			if len(targetTraits) > 0 {
+				c.memberSite(MemberMethod, ad.Method, recv{classes: targetTraits, caller: ownerClass}, true)
+			}
+			alias := identName(ad.Alias)
+			if alias == "" || rels == nil {
+				continue
 			}
 			*rels = append(*rels, Relation{Kind: RelTraitAlias, Target: TraitAlias(alias, traitKey, orig)})
+			if p := ad.Alias.GetPosition(); p != nil {
+				c.traitAliases = append(c.traitAliases, TraitAliasDecl{
+					Class:  ownerClass,
+					Alias:  alias,
+					Traits: targetTraits,
+					Orig:   orig,
+					Range:  c.lines.span(p),
+				})
+			}
 		}
 	}
 }
