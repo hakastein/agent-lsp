@@ -851,7 +851,7 @@ func (r *resolver) implementations(key string) []agentlsp.Location {
 				continue
 			}
 		}
-		if implKey != key && !slices.Contains(implKeys, implKey) {
+		if implKey != key && !facts.IsAnonKey(implKey) && !slices.Contains(implKeys, implKey) {
 			implKeys = append(implKeys, implKey)
 		}
 	}

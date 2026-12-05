@@ -42,7 +42,7 @@ func (ix *Index) rename(rel string, pos agentlsp.Position, name string) ([]agent
 		return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name)
 	}
 
-	keys, err := ix.symbolAt(pos, r)
+	keys, err := ix.symbolAt(pos, r, true)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +91,7 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 	var symKind agentlsp.Kind
 	var oldName string
 	for _, k := range keys {
-		syms, err := ix.symbols(`d.key = ?`, k)
+		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
 			return nil, err
 		}
@@ -101,12 +101,6 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 		if symKind == "" {
 			symKind = syms[0].Kind
 			oldName = syms[0].Name
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					s.Name, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 		declsByKey[k] = syms
 	}
@@ -356,28 +350,15 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
-		syms, err := ix.symbols(`d.key = ?`, k)
+		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
 			return nil, err
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					s.Name, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 		declsByKey[k] = syms
 	}
 	for _, owner := range aliasOwners {
-		syms, err := ix.symbols(`d.key = ?`, owner)
-		if err != nil {
+		if _, err := ix.rootSymbols(owner, oldName); err != nil {
 			return nil, err
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					oldName, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 	}
 
@@ -469,7 +450,8 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	// Named arguments on resolved constructor calls for promoted properties.
 	if len(ctorKeys) > 0 {
-		locs, err := ix.namedArgLocations([]string{oldName}, func(callee facts.Callee, _ string) bool {
+		var err error
+		edits, err = ix.appendNamedArgEdits(edits, []string{oldName}, name, oldName, func(callee facts.Callee, _ string) bool {
 			if callee.Method != "__construct" {
 				return false
 			}
@@ -484,11 +466,6 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		})
 		if err != nil {
 			return nil, err
-		}
-		for _, loc := range locs {
-			if err := add(loc); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -979,10 +956,28 @@ func varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, e
 	return vf, nil
 }
 
-// namedArgLocations returns all named argument locations under the root whose argument name is in names and whose
-// parsed callee satisfies match.
-func (ix *Index) namedArgLocations(names []string, match func(callee facts.Callee, name string) bool) ([]agentlsp.Location, error) {
-	var out []agentlsp.Location
+// rootSymbols returns all declarations of key, or an error with location if any declaration lies outside the root.
+func (ix *Index) rootSymbols(key, label string) ([]keyedSymbol, error) {
+	syms, err := ix.symbols(`d.key = ?`, key)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range syms {
+		if s.Origin != agentlsp.OriginRoot {
+			who := label
+			if who == "" {
+				who = s.Name
+			}
+			return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
+				who, s.Origin, s.File, s.Line, s.Column)
+		}
+	}
+	return syms, nil
+}
+
+// appendNamedArgEdits finds all named argument locations under the root matching names and match, rejects any outside
+// the root, and appends their rename edits.
+func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newName, label string, match func(callee facts.Callee, name string) bool) ([]agentlsp.Edit, error) {
 	for _, argName := range names {
 		type namedRow struct {
 			callee string
@@ -1006,12 +1001,17 @@ func (ix *Index) namedArgLocations(names []string, match func(callee facts.Calle
 			return nil, ix.db.Err(err)
 		}
 		for _, nr := range rowsData {
-			if match(facts.ParseCallee(nr.callee), argName) {
-				out = append(out, nr.at)
+			if !match(facts.ParseCallee(nr.callee), argName) {
+				continue
 			}
+			if origin := ix.Origin(nr.at.File); origin != agentlsp.OriginRoot {
+				return nil, fmt.Errorf("%s is used outside the root (%s) at %s:%d:%d",
+					label, origin, nr.at.File, nr.at.Line, nr.at.Column)
+			}
+			edits = append(edits, agentlsp.Edit{Location: nr.at, NewText: newName})
 		}
 	}
-	return out, nil
+	return edits, nil
 }
 
 func (ix *Index) declKeyAt(rel string, pos facts.Position) (string, error) {
@@ -1019,12 +1019,23 @@ func (ix *Index) declKeyAt(rel string, pos facts.Position) (string, error) {
 	err := ix.db.QueryRow(`SELECT d.key FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_decls d ON d.facts = x.id
-		WHERE f.root = ?2 AND f.path = ?3 AND d.sl = ?4 AND d.sc = ?5 LIMIT 1`,
+		WHERE f.root = ?2 AND f.path = ?3 AND d.sl = ?4 AND d.sc = ?5 AND substr(d.key, 1, 3) != 'c:~' LIMIT 1`,
 		ix.salt, ix.root, rel, pos.Line, pos.Column).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return key, ix.db.Err(err)
+}
+
+func (ix *Index) renamePromotedAt(r *resolver, file string, propPos facts.Position, oldName, newName string) ([]agentlsp.Edit, error) {
+	propKeys, err := ix.symbolAt(agentlsp.Position{File: file, Line: propPos.Line, Column: propPos.Column}, r, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(propKeys) == 0 {
+		return nil, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d", file, propPos.Line, propPos.Column)
+	}
+	return ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, oldName, newName)
 }
 
 // renameNamedArgAt handles Rename when pos stands on a named call argument (`f(x: 1)`, `$o->m(x: 1)`,
@@ -1056,7 +1067,9 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 	varFiles := map[string]*facts.VarFile{}
 	for _, a := range found {
 		callee := facts.ParseCallee(a.callee)
-		if callee.Method == "" {
+		var targetKeys []string
+		isMethod := callee.Method != ""
+		if !isMethod {
 			if callee.Func == "" {
 				continue
 			}
@@ -1064,64 +1077,35 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			if !r.isDeclared(fn) && callee.Fallback != "" {
 				fn = callee.Fallback
 			}
-			if r.err != nil {
-				return nil, true, r.err
-			}
-			syms, err := ix.symbols(`d.key = ?`, fn)
-			if err != nil {
-				return nil, true, err
-			}
-			if len(syms) == 0 {
-				continue
-			}
-			if !facts.ValidIdent(name) {
-				return nil, true, fmt.Errorf("invalid PHP identifier %q", name)
-			}
-			for _, s := range syms {
-				if s.Origin != agentlsp.OriginRoot {
-					return nil, true, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-						s.Name, s.Origin, s.File, s.Line, s.Column)
-				}
-			}
-			vf, err := varFileFor(varFiles, syms[0].File)
-			if err != nil {
-				return nil, true, err
-			}
-			pd, ok := vf.ParamByName(facts.Position{Line: syms[0].Line, Column: syms[0].Column}, a.name)
-			if !ok || pd.Variadic {
-				return nil, true, nil
-			}
-			edits, err := ix.renameFuncParam(r, fn, pd.Pos, name, varFiles)
-			return edits, true, err
+			targetKeys = []string{fn}
+		} else {
+			rec := callee.Receiver
+			rec.StaticAccess = callee.Static
+			targetKeys = r.targets(facts.MemberMethod, callee.Method, rec.String())
 		}
-
-		rec := callee.Receiver
-		rec.StaticAccess = callee.Static
-		targets := r.targets(facts.MemberMethod, callee.Method, rec.String())
 		if r.err != nil {
 			return nil, true, r.err
 		}
-		if len(targets) == 0 {
+		if len(targetKeys) == 0 {
 			continue
 		}
-		if !facts.ValidIdent(name) {
-			return nil, true, fmt.Errorf("invalid PHP identifier %q", name)
-		}
+
 		var merged []agentlsp.Edit
-		matched := false
-		for _, mKey := range targets {
-			syms, err := ix.symbols(`d.key = ?`, mKey)
+		resolved := false
+		for _, key := range targetKeys {
+			syms, err := ix.symbols(`d.key = ?`, key)
 			if err != nil {
 				return nil, true, err
 			}
 			if len(syms) == 0 {
 				continue
 			}
-			for _, s := range syms {
-				if s.Origin != agentlsp.OriginRoot {
-					return nil, true, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-						s.Name, s.Origin, s.File, s.Line, s.Column)
-				}
+			resolved = true
+			if !facts.ValidIdent(name) {
+				return nil, true, fmt.Errorf("invalid PHP identifier %q", name)
+			}
+			if _, err := ix.rootSymbols(key, ""); err != nil {
+				return nil, true, err
 			}
 			vf, err := varFileFor(varFiles, syms[0].File)
 			if err != nil {
@@ -1131,33 +1115,23 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			if !ok || pd.Variadic {
 				continue
 			}
-			matched = true
-			if pd.Promoted {
-				propKeys, err := ix.symbolAt(agentlsp.Position{File: syms[0].File, Line: pd.PropPos.Line, Column: pd.PropPos.Column}, r)
-				if err != nil {
-					return nil, true, err
-				}
-				if len(propKeys) == 0 {
-					return nil, true, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d",
-						syms[0].File, pd.PropPos.Line, pd.PropPos.Column)
-				}
-				edits, err := ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, pd.Name, name)
-				if err != nil {
-					return nil, true, err
-				}
-				merged = append(merged, edits...)
-				continue
+			var edits []agentlsp.Edit
+			switch {
+			case pd.Promoted:
+				edits, err = ix.renamePromotedAt(r, syms[0].File, pd.PropPos, pd.Name, name)
+			case isMethod:
+				edits, err = ix.renameMethodParam(r, key, pd.Pos, name, varFiles)
+			default:
+				edits, err = ix.renameFuncParam(r, key, pd.Pos, name, varFiles)
 			}
-			edits, err := ix.renameMethodParam(r, mKey, pd.Pos, name, varFiles)
 			if err != nil {
 				return nil, true, err
 			}
 			merged = append(merged, edits...)
 		}
-		if matched {
+		if resolved {
 			return sortCompactEdits(merged), true, nil
 		}
-		return nil, true, nil
 	}
 	return nil, false, nil
 }
@@ -1195,15 +1169,7 @@ func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, nam
 
 	switch target.Kind {
 	case facts.VarPromotedParam:
-		propKeys, err := ix.symbolAt(agentlsp.Position{File: pos.File, Line: target.PropPos.Line, Column: target.PropPos.Column}, r)
-		if err != nil {
-			return nil, err
-		}
-		if len(propKeys) == 0 {
-			return nil, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d",
-				pos.File, target.PropPos.Line, target.PropPos.Column)
-		}
-		return ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, target.Name, name)
+		return ix.renamePromotedAt(r, pos.File, target.PropPos, target.Name, name)
 
 	case facts.VarLocal, facts.VarClosureParam:
 		ranges, err := target.Edits(name)
@@ -1224,13 +1190,6 @@ func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, nam
 		return ix.renameFuncParam(r, funcKey, target.ParamPos, name, varFiles)
 
 	case facts.VarMethodParam:
-		if target.InAnonClass {
-			ranges, err := target.Edits(name)
-			if err != nil {
-				return nil, formatRenameIssue(pos.File, err)
-			}
-			return sortCompactEdits(appendRangeEdits(nil, pos.File, ranges, name)), nil
-		}
 		mKey, err := ix.declKeyAt(rel, target.DeclPos)
 		if err != nil {
 			return nil, err
@@ -1258,18 +1217,12 @@ func appendRangeEdits(edits []agentlsp.Edit, file string, ranges []facts.Range, 
 }
 
 func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name string, varFiles map[string]*facts.VarFile) ([]agentlsp.Edit, error) {
-	syms, err := ix.symbols(`d.key = ?`, funcKey)
+	syms, err := ix.rootSymbols(funcKey, "")
 	if err != nil {
 		return nil, err
 	}
 	if len(syms) == 0 {
 		return nil, nil
-	}
-	for _, s := range syms {
-		if s.Origin != agentlsp.OriginRoot {
-			return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-				s.Name, s.Origin, s.File, s.Line, s.Column)
-		}
 	}
 
 	var edits []agentlsp.Edit
@@ -1290,7 +1243,7 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 	}
 
 	if len(oldNames) > 0 {
-		locs, err := ix.namedArgLocations(oldNames, func(callee facts.Callee, _ string) bool {
+		edits, err = ix.appendNamedArgEdits(edits, oldNames, name, "parameter", func(callee facts.Callee, _ string) bool {
 			if callee.Method != "" || callee.Func == "" {
 				return false
 			}
@@ -1302,13 +1255,6 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 		})
 		if err != nil {
 			return nil, err
-		}
-		for _, loc := range locs {
-			if origin := ix.Origin(loc.File); origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("parameter is used outside the root (%s) at %s:%d:%d",
-					origin, loc.File, loc.Line, loc.Column)
-			}
-			edits = append(edits, agentlsp.Edit{Location: loc, NewText: name})
 		}
 	}
 	return sortCompactEdits(edits), r.err
@@ -1328,15 +1274,9 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
-		syms, err := ix.symbols(`d.key = ?`, k)
+		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
 			return nil, err
-		}
-		for _, s := range syms {
-			if s.Origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-					s.Name, s.Origin, s.File, s.Line, s.Column)
-			}
 		}
 		declsByKey[k] = syms
 	}
@@ -1367,7 +1307,8 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 	}
 
 	if len(allOldNames) > 0 {
-		locs, err := ix.namedArgLocations(allOldNames, func(callee facts.Callee, argName string) bool {
+		var err error
+		edits, err = ix.appendNamedArgEdits(edits, allOldNames, name, "parameter", func(callee facts.Callee, argName string) bool {
 			if callee.Method == "" {
 				return false
 			}
@@ -1382,13 +1323,6 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 		})
 		if err != nil {
 			return nil, err
-		}
-		for _, loc := range locs {
-			if origin := ix.Origin(loc.File); origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("parameter is used outside the root (%s) at %s:%d:%d",
-					origin, loc.File, loc.Line, loc.Column)
-			}
-			edits = append(edits, agentlsp.Edit{Location: loc, NewText: name})
 		}
 	}
 	return sortCompactEdits(edits), r.err

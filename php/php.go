@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 1"
+const rules = "php2 rules 2"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -597,7 +597,7 @@ func (ix *Index) touch(tx *sql.Tx, root string, now int64) error {
 // exist, a line or a column outside the file. The file is read as it is on disk; a column may stand right after the
 // last byte of its line.
 func (ix *Index) Definition(pos agentlsp.Position) ([]agentlsp.Declaration, error) {
-	keys, err := ix.symbolAt(pos, ix.resolver())
+	keys, err := ix.symbolAt(pos, ix.resolver(), false)
 	var out []agentlsp.Declaration
 	for _, key := range keys {
 		syms, err := ix.symbols(`d.key = ?`, key)
@@ -617,7 +617,7 @@ func (ix *Index) Definition(pos agentlsp.Position) ([]agentlsp.Declaration, erro
 // and its errors on a position are those of Definition.
 func (ix *Index) References(pos agentlsp.Position) (agentlsp.References, error) {
 	r := ix.resolver()
-	keys, err := ix.symbolAt(pos, r)
+	keys, err := ix.symbolAt(pos, r, false)
 	if err != nil {
 		return agentlsp.References{}, err
 	}
@@ -657,7 +657,7 @@ func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
 	q := strings.TrimPrefix(name, `\`)
 	i := strings.LastIndexAny(q, `\:`) + 1
 	lower, constant := strings.ToLower(q), strings.ToLower(q[:i])+q[i:]
-	syms, err := ix.symbols(`d.lname = ?`, lower[i:])
+	syms, err := ix.symbols(`d.lname = ? AND substr(d.key, 3, 1) != '~'`, lower[i:])
 	var out []agentlsp.Symbol
 	for _, s := range syms {
 		want, qualified := lower, facts.Qualified(s.key)
@@ -682,7 +682,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
-		WHERE f.root = ? AND f.path = ? ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
+		WHERE f.root = ? AND f.path = ? AND substr(d.key, 3, 1) != '~' ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
 	syms, err := ix.scanSymbols(rows, err)
 	var out []agentlsp.Symbol
 	for _, s := range syms {
@@ -746,7 +746,8 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 // symbolAt is the keys of the declarations at pos: the one a link there names, those a member access or callback
 // there names, or the one whose name is there; none when there is none. A link names its key when a declaration has
 // it, otherwise its fallback when one has that. A member access whose receiver has a union type may name several.
-func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) {
+// When includeAnon is true (Rename), members of anonymous classes are returned alongside named declarations.
+func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) ([]string, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
 		return nil, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
@@ -790,19 +791,35 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver) ([]string, error) 
 	var keys []string
 	for _, a := range accesses {
 		for _, k := range r.targets(a.kind, a.name, a.receiver) {
-			if !slices.Contains(keys, k) {
-				keys = append(keys, k)
+			if (!includeAnon && facts.IsAnonKey(k)) || slices.Contains(keys, k) {
+				continue
 			}
+			keys = append(keys, k)
 		}
 	}
 	if len(keys) > 0 || r.err != nil {
 		return keys, r.err
 	}
-	if keys, err := r.candidateAt(rel, pos); len(keys) > 0 || err != nil {
-		return keys, err
+	if cKeys, err := r.candidateAt(rel, pos); len(cKeys) > 0 || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range cKeys {
+			if !includeAnon && facts.IsAnonKey(k) {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		if len(keys) > 0 {
+			return keys, nil
+		}
+	}
+	anonFilter := ` AND substr(t.key, 3, 1) != '~'`
+	if includeAnon {
+		anonFilter = ` AND substr(t.key, 1, 3) != 'c:~'`
 	}
 	var key string
-	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+` LIMIT 1`, args...).
+	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
 		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

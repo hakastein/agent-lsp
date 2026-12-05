@@ -705,10 +705,11 @@ func (c *collector) classKeyOf(name ast.Vertex, p *position.Position) string {
 	return classKey(fqn)
 }
 
-// classKeyAt is the key of the named class-like around the byte offset at; "" outside one and in an anonymous class.
+// classKeyAt is the key of the class-like around the byte offset at (including synthetic keys of anonymous classes);
+// "" outside one.
 func (c *collector) classKeyAt(at int) string {
-	if k := c.classDeclAt(at); k != nil && k.name != "" {
-		return classKey(k.name)
+	if k := c.classDeclAt(at); k != nil {
+		return k.key
 	}
 	return ""
 }
@@ -980,7 +981,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 	ownerClass := ""
 	var rels *[]Relation
 	if k != nil && k.decl >= 0 {
-		ownerClass = classKey(k.name)
+		ownerClass = k.key
 		rels = &c.decls[k.decl].Relations
 		for _, key := range traits {
 			*rels = append(*rels, Relation{Kind: RelTrait, Target: key})

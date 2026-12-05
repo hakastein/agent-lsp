@@ -7,6 +7,8 @@
 package facts
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"strings"
 
@@ -113,8 +115,10 @@ func Parse(src []byte) (Facts, []string) {
 		return Facts{}, syntax
 	}
 
+	sum := sha256.Sum256(src)
 	c := &collector{
 		lines:           newLines(src),
+		fileTag:         hex.EncodeToString(sum[:8]),
 		ns:              nsresolver.NewNamespace(""),
 		explicitAliases: map[string]map[string]bool{},
 		skip:            map[ast.Vertex]bool{},
@@ -133,6 +137,7 @@ func Parse(src []byte) (Facts, []string) {
 type collector struct {
 	visitor.Null
 	lines           lines
+	fileTag         string                     // stable content prefix for synthetic anonymous-class keys
 	ns              *nsresolver.Namespace      // the namespace and the use statements in effect where the traversal is
 	nsID            int                        // namespace block index within the file
 	explicitAliases map[string]map[string]bool // explicit `use ... as Alias` aliases in the current namespace block
@@ -169,6 +174,7 @@ type classDecl struct {
 	start, end int
 	kind       agentlsp.Kind
 	name       string // "" for an anonymous class
+	key        string // classKey(name) for named class-likes, anonClassKey for anonymous classes
 	parent     string // the key of the class it extends
 	decl       int    // its index in decls, -1 for none
 }
@@ -219,12 +225,14 @@ func (c *collector) facts() Facts {
 	}
 	for _, m := range c.members {
 		k := c.classDeclAt(m.at)
-		if k == nil || k.name == "" {
+		if k == nil || k.key == "" {
 			continue
 		}
 		d := m.decl
-		d.Container = k.name[strings.LastIndex(k.name, `\`)+1:]
-		d.Key = MemberKey(memberKinds[d.Kind], classKey(k.name), d.Name)
+		if k.name != "" {
+			d.Container = k.name[strings.LastIndex(k.name, `\`)+1:]
+		}
+		d.Key = MemberKey(memberKinds[d.Kind], k.key, d.Name)
 		f.Decls = append(f.Decls, d)
 	}
 	fl := c.flow()
@@ -630,8 +638,22 @@ func (c *collector) class(n ast.Vertex, name ast.Vertex, kind agentlsp.Kind, bod
 	}
 	if d, ok := c.declaration(kind, name, n, body); ok {
 		decl.name = c.qualify(d.Name)
-		d.Key = classKey(decl.name)
+		decl.key = classKey(decl.name)
+		d.Key = decl.key
 		d.Relations = rels
+		decl.decl = len(c.decls)
+		c.decls = append(c.decls, d)
+	} else if kind == agentlsp.KindClass && name == nil {
+		decl.key = anonClassKey(c.fileTag, p.StartPos)
+		r := c.lines.span(p)
+		d := Decl{
+			Key:       decl.key,
+			Kind:      kind,
+			NS:        c.nsID,
+			NameRange: Range{Start: r.Start, End: r.Start},
+			Range:     r,
+			Relations: rels,
+		}
 		decl.decl = len(c.decls)
 		c.decls = append(c.decls, d)
 	}

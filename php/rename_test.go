@@ -16,6 +16,7 @@ const (
 	renAliased      = "src/App/Aliased.php"
 	renConflicts    = "src/App/Conflicts.php"
 	renUsage        = "src/App/Usage.php"
+	renAnon         = "src/Shop/AnonFamily.php"
 	renCart         = "src/Shop/Cart.php"
 	renPriced       = "src/Shop/Contracts/Priced.php"
 	renOrder        = "src/Shop/Order.php"
@@ -809,7 +810,7 @@ func TestRenameCoversReferences(t *testing.T) {
 	ix, _ := open(t, root)
 
 	files := []string{
-		renAliased, renConflicts, renUsage, renCart, renPriced,
+		renAliased, renConflicts, renUsage, renAnon, renCart, renPriced,
 		renOrder, renParams, renCaller, renStrings, renAuditable, renTraits, renHelpers, renVars, renGlobal, renGlobalParams,
 	}
 	aliasedPath := filepath.Join(root, filepath.FromSlash(renAliased))
@@ -954,14 +955,34 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{renOrder, "sku');\n}"},
 	}
 
+	anonRunMethodEdits := []place{
+		{renAnon, "run(int $a): int"},
+		{renAnon, "run(int $anonA): int"},
+		{renAnon, "run(a: $anonA)"},
+		{renAnon, "run(anonA: 1)"},
+		{renAnon, "run(a: 2);"},
+	}
+	anonRunParamEdits := []place{
+		{renAnon, "a): int\n    {\n        return $a;"},
+		{renAnon, "a;\n    }\n}"},
+		{renAnon, "anonA): int"},
+		{renAnon, "a: $anonA)"},
+		{renAnon, "anonA) + $this"},
+		{renAnon, "anonA: 1)"},
+		{renAnon, "a: 2);"},
+	}
+	anonActParamEdits := []place{
+		{renAnon, "x): int;"},
+		{renAnon, "anonX): int"},
+		{renAnon, "anonX;\n        }"},
+		{renAnon, "x: 3);"},
+	}
+
 	tests := []struct {
-		name      string
-		at        place
-		onDollar  bool // position directly on leading "$" of variable/parameter
-		to        string
-		edits     []place
-		checkDecl place // optional symbol decl whose use at checkUse must still resolve after edits + reopen
-		checkUse  place
+		name  string
+		at    place
+		to    string
+		edits []place
 	}{
 		{
 			name:  "local variable across inline @var, interpolation, closures by val and ref, arrows, new class and compact",
@@ -970,13 +991,10 @@ func TestRenameVarsAndParams(t *testing.T) {
 			edits: localValEdits,
 		},
 		{
-			name:      "typed local variable with inline @var preserves method Definition and References after reopen",
-			at:        place{renVars, "typed = $raw;"},
-			onDollar:  true,
-			to:        "boxItem",
-			edits:     []place{{renVars, "typed */\n"}, {renVars, "typed = $raw;"}, {renVars, "typed->measure();"}},
-			checkDecl: place{renVars, "measure(): int"},
-			checkUse:  place{renVars, "measure();\n}\n\nfunction twoArgParseStr"},
+			name:  "local variable from leading dollar sign",
+			at:    place{renVars, "$typed = $raw;"},
+			to:    "boxItem",
+			edits: []place{{renVars, "typed */\n"}, {renVars, "typed = $raw;"}, {renVars, "typed->measure();"}},
 		},
 		{
 			name:  "local variable renamed from nested arrow inside closure walks capture chain both ways",
@@ -1093,12 +1111,10 @@ func TestRenameVarsAndParams(t *testing.T) {
 			},
 		},
 		{
-			name:      "method parameter across interface, trait, subclass with different name and all resolved named args",
-			at:        place{renParams, "amount, int $tax = 0): int;"},
-			to:        "price",
-			edits:     quoteParam0Edits,
-			checkDecl: place{renParams, "quote(int $price, int $tax = 0): int;"},
-			checkUse:  place{renCaller, "quote(price: 42"},
+			name:  "method parameter across interface, trait, subclass with different name and all resolved named args",
+			at:    place{renParams, "amount, int $tax = 0): int;"},
+			to:    "price",
+			edits: quoteParam0Edits,
 		},
 		{
 			name:  "method parameter family renamed from interface call named argument across files",
@@ -1175,18 +1191,131 @@ func TestRenameVarsAndParams(t *testing.T) {
 			},
 		},
 		{
-			name:      "promoted constructor parameter renamed from constructor body delegates to property rename",
-			at:        place{renOrder, "sku;\n        $arrow"},
-			to:        "partNo",
-			edits:     promotedSkuEdits,
-			checkDecl: place{renOrder, "partNo,\n"},
-			checkUse:  place{renOrder, "partNo;\n    $sub"},
+			name:  "promoted constructor parameter renamed from constructor body delegates to property rename",
+			at:    place{renOrder, "sku;\n        $arrow"},
+			to:    "partNo",
+			edits: promotedSkuEdits,
 		},
 		{
-			name:      "promoted constructor parameter renamed from named argument delegates to property rename",
-			at:        place{renOrder, "sku: 'A1'"},
+			name:  "promoted constructor parameter renamed from named argument delegates to property rename",
+			at:    place{renOrder, "sku: 'A1'"},
+			to:    "partNo",
+			edits: promotedSkuEdits,
+		},
+		{
+			name:  "base method rename includes overriding method in anonymous class extends Base",
+			at:    place{renAnon, "run(int $a): int"},
+			to:    "exec",
+			edits: anonRunMethodEdits,
+		},
+		{
+			name:  "anonymous class overriding method rename includes base method and parent-typed calls",
+			at:    place{renAnon, "run(int $anonA): int"},
+			to:    "exec",
+			edits: anonRunMethodEdits,
+		},
+		{
+			name: "interface method rename includes implementing method in anonymous class implements Iface",
+			at:   place{renAnon, "act(int $x): int;"},
+			to:   "perform",
+			edits: []place{
+				{renAnon, "act(int $x): int;"},
+				{renAnon, "act(int $anonX): int"},
+				{renAnon, "act(x: 3);"},
+			},
+		},
+		{
+			name: "base property rename includes property in anonymous class extends Base",
+			at:   place{renAnon, "label = 'base';"},
+			to:   "title",
+			edits: []place{
+				{renAnon, "label = 'base';"},
+				{renAnon, "label = 'anon';"},
+			},
+		},
+		{
+			name: "base class const rename includes class const in anonymous class extends Base",
+			at:   place{renAnon, "TAG = 'b';"},
+			to:   "KIND",
+			edits: []place{
+				{renAnon, "TAG = 'b';"},
+				{renAnon, "TAG = 'a';"},
+			},
+		},
+		{
+			name:  "method parameter rename from base includes anonymous class override and parent-typed named call",
+			at:    place{renAnon, "a): int\n    {\n        return $a;"},
+			to:    "num",
+			edits: anonRunParamEdits,
+		},
+		{
+			name:  "method parameter rename from anonymous class override includes base method and parent-typed named call",
+			at:    place{renAnon, "anonA): int"},
+			to:    "num",
+			edits: anonRunParamEdits,
+		},
+		{
+			name:  "interface method parameter rename includes anonymous class implements Iface and named call",
+			at:    place{renAnon, "x): int;"},
+			to:    "val",
+			edits: anonActParamEdits,
+		},
+		{
+			name:  "anonymous class implements Iface parameter rename includes interface and named call",
+			at:    place{renAnon, "anonX): int"},
+			to:    "val",
+			edits: anonActParamEdits,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "rename")
+			ix, _ := open(t, root)
+
+			atPos := tt.at.position(t, root)
+			got, err := ix.Rename(atPos, tt.to)
+			require.NoError(t, err)
+			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
+			require.NoError(t, ix.Close())
+
+			applyEdits(t, got.Edits)
+			ix2, logs := open(t, root)
+			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
+			again, err := ix2.Rename(shiftPos(atPos, got.Edits), "roundTripName")
+			require.NoError(t, err)
+			assert.Len(t, again.Edits, len(got.Edits))
+		})
+	}
+}
+
+func TestRenameVarsPreserveResolution(t *testing.T) {
+	tests := []struct {
+		name      string
+		at        place
+		to        string
+		checkDecl place
+		checkUse  place
+	}{
+		{
+			name:      "typed local variable with inline @var preserves method Definition and References",
+			at:        place{renVars, "$typed = $raw;"},
+			to:        "boxItem",
+			checkDecl: place{renVars, "measure(): int"},
+			checkUse:  place{renVars, "measure();\n}\n\nfunction twoArgParseStr"},
+		},
+		{
+			name:      "method parameter rename preserves method Definition and References",
+			at:        place{renParams, "amount, int $tax = 0): int;"},
+			to:        "price",
+			checkDecl: place{renParams, "quote(int $price, int $tax = 0): int;"},
+			checkUse:  place{renCaller, "quote(price: 42"},
+		},
+		{
+			name:      "promoted constructor parameter from body preserves property Definition and References",
+			at:        place{renOrder, "sku;\n        $arrow"},
 			to:        "partNo",
-			edits:     promotedSkuEdits,
 			checkDecl: place{renOrder, "partNo,\n"},
 			checkUse:  place{renOrder, "partNo;\n    $sub"},
 		},
@@ -1198,48 +1327,78 @@ func TestRenameVarsAndParams(t *testing.T) {
 			root := newRoot(t, "rename")
 			ix, _ := open(t, root)
 
-			atPos := startPos(identLocation(t, root, tt.at))
-			if tt.onDollar {
-				atPos.Column--
-			}
-			got, err := ix.Rename(atPos, tt.to)
+			got, err := ix.Rename(tt.at.position(t, root), tt.to)
 			require.NoError(t, err)
-			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
 			require.NoError(t, ix.Close())
 
 			applyEdits(t, got.Edits)
-			for _, e := range got.Edits {
-				src, err := os.ReadFile(e.File)
-				require.NoError(t, err)
-				shifted := shiftLocation(e.Location, got.Edits)
-				off := byteOffset(string(src), shifted.Line, shifted.Column)
-				assert.Equal(t, e.NewText, string(src[off:off+len(e.NewText)]), "at %s:%d:%d", e.File, shifted.Line, shifted.Column)
-			}
+			ix2, _ := open(t, root)
+			declLoc := tt.checkDecl.location(t, root)
+			useLoc := identLocation(t, root, tt.checkUse)
 
-			ix2, logs := open(t, root)
-			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
-			// Renaming again on the new name after reopen must produce the exact same number of edits.
-			afterAt := shiftPos(atPos, got.Edits)
-			again, err := ix2.Rename(afterAt, "roundTripName")
+			defs, err := ix2.Definition(startPos(useLoc))
 			require.NoError(t, err)
-			assert.Len(t, again.Edits, len(got.Edits))
-			if tt.checkDecl.file != "" && tt.checkUse.file != "" {
-				declLoc := tt.checkDecl.location(t, root)
-				usePos := startPos(identLocation(t, root, tt.checkUse))
-				defs, err := ix2.Definition(usePos)
-				require.NoError(t, err)
-				var gotDefs []agentlsp.Location
-				for _, d := range defs {
-					gotDefs = append(gotDefs, d.Location)
-				}
-				assert.Contains(t, gotDefs, declLoc)
-				refs, err := ix2.References(startPos(declLoc))
-				require.NoError(t, err)
-				useLoc := identLocation(t, root, tt.checkUse)
-				assert.Contains(t, refs.Uses, useLoc)
+			var gotDefs []agentlsp.Location
+			for _, d := range defs {
+				gotDefs = append(gotDefs, d.Location)
 			}
+			assert.Contains(t, gotDefs, declLoc)
+
+			refs, err := ix2.References(startPos(declLoc))
+			require.NoError(t, err)
+			assert.Contains(t, refs.Uses, useLoc)
 		})
 	}
+}
+
+func TestAnonClassSyntheticKeysNotLeaked(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "rename")
+	ix, _ := open(t, root)
+
+	outline, err := ix.Outline(filepath.Join(root, filepath.FromSlash(renAnon)))
+	require.NoError(t, err)
+	var outlineNames []string
+	for _, s := range outline {
+		outlineNames = append(outlineNames, s.Name)
+	}
+	assert.Equal(t, []string{"AnonContract", "act", "AnonBase", "TAG", "label", "run", "makeAnons"}, outlineNames)
+
+	runSyms, err := ix.Symbols("run")
+	require.NoError(t, err)
+	var runContainers []string
+	for _, s := range runSyms {
+		if s.File == filepath.Join(root, filepath.FromSlash(renAnon)) {
+			runContainers = append(runContainers, s.Container)
+		}
+	}
+	assert.Equal(t, []string{"AnonBase"}, runContainers)
+
+	baseRefs, err := ix.References(startPos(identLocation(t, root, place{renAnon, "AnonBase\n{"})))
+	require.NoError(t, err)
+	assert.Empty(t, baseRefs.Implementations)
+
+	methodRefs, err := ix.References(startPos(identLocation(t, root, place{renAnon, "run(int $a): int"})))
+	require.NoError(t, err)
+	assert.Empty(t, methodRefs.Implementations)
+
+	anonDefs, err := ix.Definition(startPos(identLocation(t, root, place{renAnon, "run(int $anonA): int"})))
+	require.NoError(t, err)
+	assert.Empty(t, anonDefs)
+}
+
+func TestRenameVarParseErrorPosition(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "rename")
+	ix, _ := open(t, root)
+
+	varsPath := filepath.Join(root, filepath.FromSlash(renVars))
+	at := startPos(identLocation(t, root, place{renVars, "val = $raw;"}))
+	broken := "<?php\nnamespace Shop\\Vars;\nfunction ok() {}\nfunction broken( { }\n" + strings.Repeat(strings.Repeat(" ", 20)+"\n", 40)
+	require.NoError(t, os.WriteFile(varsPath, []byte(broken), 0o600))
+
+	_, err := ix.Rename(at, "item")
+	assert.ErrorContains(t, err, "cannot parse file for variable rename at "+varsPath+":4:")
 }
 
 func TestRenameVarAndParamRefusals(t *testing.T) {
@@ -1266,6 +1425,11 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		{"include in scope", place{renVars, "incVar = 1"}, "other", "with include"},
 		{"get_defined_vars in scope", place{renVars, "defVar = 1"}, "other", "with get_defined_vars"},
 		{"one-arg parse_str in scope", place{renVars, "psVar = 1"}, "other", "with parse_str"},
+		{"non-literal compact variable argument", place{renVars, "cmpVar = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
+		{"compact spread argument", place{renVars, "cmpSpread = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
+		{"compact array with non-literal item", place{renVars, "cmpArr = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
+		{"base method rename conflict with anonymous subclass method", place{renAnon, "run(int $a): int"}, "clash",
+			"would conflict with method clash at " + filepath.Join(root, "src", "Shop", "AnonFamily.php")},
 		{"global $globVar on declaration", place{renVars, "globVar;\n    return"}, "other", "bound with global $globVar"},
 		{"global $globVar on use", place{renVars, "globVar;\n}\n\nfunction usesSuperglobal"}, "other", "bound with global $globVar"},
 		{"conflict with local variable", place{renVars, "srcVar = 1;"}, "takenLocal", "would conflict with variable $takenLocal"},

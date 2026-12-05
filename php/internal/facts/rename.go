@@ -97,16 +97,15 @@ type VarFile struct {
 
 // VarTarget describes the variable or parameter found at a position in a VarFile.
 type VarTarget struct {
-	Kind        VarTargetKind
-	Name        string   // variable or parameter name without "$"
-	Pos         Position // position of the hit name (for error reporting)
-	DeclPos     Position // start of function/method name identifier (VarFuncParam, VarMethodParam)
-	PropPos     Position // start of promoted property name without "$" (VarPromotedParam)
-	ParamPos    int      // 0-based parameter index (VarFuncParam, VarMethodParam, VarClosureParam)
-	Variadic    bool
-	InAnonClass bool
-	file        *VarFile
-	scope       *varScope
+	Kind     VarTargetKind
+	Name     string   // variable or parameter name without "$"
+	Pos      Position // position of the hit name (for error reporting)
+	DeclPos  Position // start of function/method name identifier (VarFuncParam, VarMethodParam)
+	PropPos  Position // start of promoted property name without "$" (VarPromotedParam)
+	ParamPos int      // 0-based parameter index (VarFuncParam, VarMethodParam, VarClosureParam)
+	Variadic bool
+	file     *VarFile
+	scope    *varScope
 }
 
 // ParamDecl describes one parameter of a function or method declaration.
@@ -119,14 +118,18 @@ type ParamDecl struct {
 }
 
 // ParseVarFile parses src and builds its variable scope tree in a single paramBodyWalker pass.
-// Syntax errors return a *RenameIssueError.
+// Syntax errors return a *RenameIssueError at the first parse error position.
 func ParseVarFile(src []byte) (*VarFile, error) {
-	var parseErrs []string
-	root, err := parsePHP(src, func(e *phperrors.Error) { parseErrs = append(parseErrs, e.String()) })
-	if err != nil || root == nil || len(parseErrs) > 0 {
-		return nil, &RenameIssueError{Pos: Position{Line: 1, Column: 1}, Msg: "cannot parse file for variable rename"}
-	}
+	var parseErrs []*phperrors.Error
+	root, err := parsePHP(src, func(e *phperrors.Error) { parseErrs = append(parseErrs, e) })
 	ls := newLines(src)
+	if err != nil || root == nil || len(parseErrs) > 0 {
+		pos := Position{Line: 1, Column: 1}
+		if len(parseErrs) > 0 && parseErrs[0].Pos != nil {
+			pos = ls.at(parseErrs[0].Pos.StartPos)
+		}
+		return nil, &RenameIssueError{Pos: pos, Msg: "cannot parse file for variable rename"}
+	}
 	w := &paramBodyWalker{
 		lines:   ls,
 		skipVar: map[ast.Vertex]bool{},
@@ -144,9 +147,6 @@ func ParseVarFile(src []byte) (*VarFile, error) {
 	})
 	for i, s := range scopes[1:] {
 		s.parent = innermostVarScope(scopes[:i+1], s.start)
-		if s.kind == varScopeMethod && s.parent != nil && s.parent.anonClass {
-			s.inAnonClass = true
-		}
 	}
 	return &VarFile{lines: ls, scopes: scopes, occs: w.occs}, nil
 }
@@ -315,14 +315,13 @@ func (vf *VarFile) targetForScope(s *varScope, name string, hitPos Position) Var
 			return VarTarget{Kind: VarPromotedParam, Name: name, Pos: hitPos, PropPos: p.r.Start}
 		}
 		t := VarTarget{
-			Name:        name,
-			Pos:         hitPos,
-			DeclPos:     s.declNamePos,
-			ParamPos:    p.pos,
-			Variadic:    p.variadic,
-			InAnonClass: s.inAnonClass,
-			file:        vf,
-			scope:       s,
+			Name:     name,
+			Pos:      hitPos,
+			DeclPos:  s.declNamePos,
+			ParamPos: p.pos,
+			Variadic: p.variadic,
+			file:     vf,
+			scope:    s,
 		}
 		switch s.kind {
 		case varScopeFunc:
@@ -495,8 +494,6 @@ type varScope struct {
 	start, end  int
 	kind        varScopeKind
 	parent      *varScope
-	anonClass   bool                 // varScopeOpaque of an anonymous class body
-	inAnonClass bool                 // varScopeMethod inside an anonymous class
 	declName    string               // function or method name
 	declNamePos Position             // start of function or method name identifier
 	doc         *token.Token         // docblock directly preceding function/method/closure/arrow
@@ -568,7 +565,7 @@ func (w *paramBodyWalker) collectParams(params []ast.Vertex) ([]paramInfo, map[s
 func (w *paramBodyWalker) StmtClass(n *ast.StmtClass) {
 	if p := n.GetPosition(); p != nil {
 		if body := startOf(n.OpenCurlyBracketTkn); body >= 0 {
-			w.addScope(&varScope{start: body, end: p.EndPos, kind: varScopeOpaque, anonClass: n.Name == nil})
+			w.addScope(&varScope{start: body, end: p.EndPos, kind: varScopeOpaque})
 		}
 	}
 }
@@ -802,9 +799,15 @@ func (w *paramBodyWalker) ExprFunctionCall(n *ast.ExprFunctionCall) {
 		}
 	case "compact":
 		for _, a := range n.Args {
-			if arg, ok := a.(*ast.Argument); ok {
-				w.walkCompact(arg.Expr)
+			arg, ok := a.(*ast.Argument)
+			if !ok {
+				continue
 			}
+			if arg.VariadicTkn != nil {
+				w.addDynamic(arg, "dynamic compact")
+				continue
+			}
+			w.walkCompact(arg.Expr)
 		}
 	}
 }
@@ -828,10 +831,18 @@ func (w *paramBodyWalker) walkCompact(e ast.Vertex) {
 		w.occs = append(w.occs, varOcc{at: n.Position.StartPos, name: raw, kind: "compact", r: r, full: r})
 	case *ast.ExprArray:
 		for _, item := range n.Items {
-			if it, ok := item.(*ast.ExprArrayItem); ok {
-				w.walkCompact(it.Val)
+			it, ok := item.(*ast.ExprArrayItem)
+			if !ok {
+				continue
 			}
+			if it.EllipsisTkn != nil {
+				w.addDynamic(it, "dynamic compact")
+				continue
+			}
+			w.walkCompact(it.Val)
 		}
+	default:
+		w.addDynamic(e, "dynamic compact")
 	}
 }
 

@@ -164,3 +164,22 @@ function arrowHijackConflict(int $outerY): callable
 {
     return fn(int $arrowX) => fn() => $outerY + $arrowX;
 }
+
+function dynamicCompactVar(string $field): array
+{
+    $cmpVar = 1;
+    return compact($field);
+}
+
+function dynamicCompactSpread(array $fields): array
+{
+    $cmpSpread = 1;
+    return compact(...$fields);
+}
+
+function dynamicCompactArrayItem(string $field): array
+{
+    $cmpArr = 1;
+    return compact(['cmpArr', $field]);
+}
+
