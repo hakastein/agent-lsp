@@ -85,6 +85,8 @@ type docTag struct {
 	typStart int    // start offset of type expression in doc (for type-carrying tags)
 	typEnd   int    // end offset of type expression in doc (for type-carrying tags)
 	varName  string // optional variable name without "$" (for @param, @var, @param-out, @param-closure-this)
+	varStart int    // start offset of varName (after "$") in doc
+	varEnd   int    // end offset of varName in doc
 	bodyOff  int    // start offset of the tag body (after tag name and horizontal spaces)
 	bodyEnd  int    // end offset of the tag body
 }
@@ -339,17 +341,14 @@ func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
 	for _, r := range refs {
 		span := Range{Start: c.lines.at(docStart + r.start), End: c.lines.at(docStart + r.end)}
 		switch r.kind {
-		case classRef:
-			if key, _ := c.resolveName(docNameVertex(r.name), classRef); key != "" {
-				c.links = append(c.links, Link{Key: key, Name: span})
-			}
-		case functionRef:
-			if key, fallback := c.resolveName(docNameVertex(r.name), functionRef); key != "" {
-				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span})
-			}
-		case constRef:
-			if key, fallback := c.resolveName(docNameVertex(r.name), constRef); key != "" {
-				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span})
+		case classRef, functionRef, constRef:
+			if key, fallback, aliased, unqual := c.resolveLink(docNameVertex(r.name), r.kind); key != "" {
+				var edit Range
+				if !aliased {
+					segOff := strings.LastIndex(r.name, `\`) + 1
+					edit = Range{Start: c.lines.at(docStart + r.start + segOff), End: c.lines.at(docStart + r.end)}
+				}
+				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span, Edit: edit, Unqual: unqual, NS: c.nsID})
 			}
 		case MemberMethod, MemberProperty, MemberConst:
 			rec := c.docStaticRecv(r.class, at)
@@ -451,8 +450,8 @@ func forEachBlockTag(doc string, fn func(docTag) bool) {
 				switch {
 				case docTypeTags[kind], prefix != "" && docPrefixedTypeTags[kind]:
 					typStart, typEnd := scanDocTypeRange(doc, bodyOff, limit)
-					varName := scanDocVar(doc, typEnd, limit)
-					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, varName: varName, bodyOff: bodyOff, bodyEnd: typEnd}) {
+					varName, varStart, varEnd := scanDocVar(doc, typEnd, limit)
+					if !fn(docTag{kind: kind, prefix: prefix, typStart: typStart, typEnd: typEnd, varName: varName, varStart: varStart, varEnd: varEnd, bodyOff: bodyOff, bodyEnd: typEnd}) {
 						return
 					}
 					i = nextLineStart(doc, typEnd, limit)
@@ -716,7 +715,7 @@ func isThisPrefix(doc string, i, limit int) bool {
 }
 
 // scanDocVar scans an optional parameter/variable name (`&$x`, `...$x`, `$x`) after a PHPDoc type on the same line.
-func scanDocVar(doc string, i, limit int) string {
+func scanDocVar(doc string, i, limit int) (string, int, int) {
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
@@ -727,14 +726,14 @@ func scanDocVar(doc string, i, limit int) string {
 		i += 3
 	}
 	if i >= limit || doc[i] != '$' {
-		return ""
+		return "", 0, 0
 	}
 	i++
 	start := i
 	for i < limit && isIdentChar(doc[i]) {
 		i++
 	}
-	return doc[start:i]
+	return doc[start:i], start, i
 }
 
 // scanMethodEnd finds the end offset of a `@method` signature, spanning lines while inside balanced brackets.

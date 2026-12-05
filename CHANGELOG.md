@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.12.0
+
+- PHP: `Rename` для класса, интерфейса, трейта, enum, функции, константы (`const`, `define`), метода вместе с
+  семьёй (переопределения и реализации по иерархии, алиасы трейтов), свойства (в том числе продвинутого параметра
+  конструктора — с переменной в теле и именованными аргументами вызовов и атрибутов), константы класса и `case`.
+  Правки — все места, разрешённые в символ: код, `use`, `::class`, PHPDoc, строки-колбэки и строки-имена; явный
+  алиас `use … as` не меняется, у полного имени правится последний сегмент.
+- PHP: строки-имена — места символа: `defined`, `constant`, `class_exists`, `interface_exists`, `trait_exists`,
+  `enum_exists`, `function_exists`, `is_a`, `is_subclass_of`, `method_exists`, `property_exists`, `class_alias`,
+  `get_parent_class`, `get_class_methods`, `get_class_vars`, `class_implements`, `class_parents`, `class_uses`.
+- PHP: `Rename` отказывает с местом: объявление или использование в `vendor/` или стабах, магический метод,
+  конфликт имени, перехват неквалифицированного имени в namespace; `namespace` — `ErrNotSupported`.
+- Кэш PHP — таблицы `php2_…`: первый `Open` после обновления разбирает файлы и стабы заново.
+
 ## v0.11.0
 
 - PHP: имена из тегов PHPDoc — связи и места членов в `References` и `Definition`: типы в `@param`, `@return`,

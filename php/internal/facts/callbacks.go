@@ -86,7 +86,9 @@ type Candidate struct {
 	Name       string   // bare function name (CandFunc) or method name (CandClassMethod, CandRecvMethod)
 	Receiver   Receiver // receiver of the method (CandClassMethod, CandRecvMethod)
 	Range      Range    // name range inside quotes
+	Edit       Range    // last segment range inside quotes for Range
 	ClassRange Range    // class name range inside quotes (CandClassMethod only)
+	ClassEdit  Range    // last segment range inside quotes for ClassRange
 }
 
 type rawCallee struct {
@@ -109,7 +111,9 @@ type rawCandidate struct {
 	caller       string
 	staticAccess bool
 	at           Range
+	edit         Range
 	classRange   Range
+	classEdit    Range
 }
 
 var (
@@ -266,19 +270,214 @@ func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainA
 	return hasCallable, hasCallableStr, plainStr, plainArr
 }
 
-// memberExists records a member access for method_exists(X, 'm') or property_exists(X, 'p').
+// recordNamedArgs records every named argument `name: expr` in args for a known callee.
+func (c *collector) recordNamedArgs(callee rawCallee, caller string, args []ast.Vertex) {
+	for _, a := range args {
+		arg, ok := a.(*ast.Argument)
+		if !ok || arg.Name == nil {
+			continue
+		}
+		name := identName(arg.Name)
+		p := arg.Name.GetPosition()
+		if name == "" || p == nil {
+			continue
+		}
+		c.namedArgs = append(c.namedArgs, rawNamedArg{
+			callee: callee,
+			caller: caller,
+			name:   name,
+			at:     c.lines.span(p),
+		})
+	}
+}
+
+// stringNameCalls maps PHP built-in function names whose string-literal arguments name symbols (classes, functions,
+// constants, or members) to the collector handlers that record them.
+var stringNameCalls = map[string]func(*collector, []ast.Vertex){
+	"method_exists":     func(c *collector, args []ast.Vertex) { c.memberExists(MemberMethod, args) },
+	"property_exists":   func(c *collector, args []ast.Vertex) { c.memberExists(MemberProperty, args) },
+	"defined":           func(c *collector, args []ast.Vertex) { c.constStringArg(args, "constant_name") },
+	"constant":          func(c *collector, args []ast.Vertex) { c.constStringArg(args, "name") },
+	"class_exists":      func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"interface_exists":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "interface") },
+	"trait_exists":      func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "trait") },
+	"enum_exists":       func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "enum") },
+	"function_exists":   func(c *collector, args []ast.Vertex) { c.funcStringArg(args, 0, "function") },
+	"is_a":              func(c *collector, args []ast.Vertex) { c.isAClassArgs(args, false) },
+	"is_subclass_of":    func(c *collector, args []ast.Vertex) { c.isAClassArgs(args, true) },
+	"class_alias":       func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"get_parent_class":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"get_class_methods": func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"get_class_vars":    func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"class_implements":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"class_parents":     func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"class_uses":        func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+}
+
+func (c *collector) stringLastSegment(from, end int, raw string) Range {
+	segOff := strings.LastIndex(raw, `\`) + 1
+	return Range{Start: c.lines.at(from + segOff), End: c.lines.at(end)}
+}
+
+// stringArg extracts the string literal at positional index pos or named parameter param.
+func (c *collector) stringArg(args []ast.Vertex, pos int, param string) (raw string, from, end int, s *ast.ScalarString, ok bool) {
+	arg := callArg(args, pos, param)
+	if arg == nil {
+		return "", 0, 0, nil, false
+	}
+	s, ok = unbracket(arg.Expr).(*ast.ScalarString)
+	if !ok || s.Position == nil {
+		return "", 0, 0, nil, false
+	}
+	raw, from, end, ok = c.stringLiteral(s)
+	return raw, from, end, s, ok
+}
+
+// constStringArg records a constant link or class-constant site from defined('X') / constant('Foo::X').
+func (c *collector) constStringArg(args []ast.Vertex, param string) {
+	raw, from, end, s, ok := c.stringArg(args, 0, param)
+	if !ok {
+		return
+	}
+	if classRaw, constRaw, hasSep := strings.Cut(raw, "::"); hasSep {
+		if !identifier.MatchString(constRaw) || strings.EqualFold(constRaw, "class") {
+			return
+		}
+		cls, selfRel := c.stringClassKey(classRaw, s.Position)
+		if cls == "" && selfRel == "" {
+			return
+		}
+		caller := c.classKeyAt(from)
+		constRange := Range{Start: c.lines.at(from + len(classRaw) + 2), End: c.lines.at(end)}
+		if cls != "" {
+			classEnd := from + len(classRaw)
+			c.links = append(c.links, Link{
+				Key:  cls,
+				Name: Range{Start: c.lines.at(from), End: c.lines.at(classEnd)},
+				Edit: c.stringLastSegment(from, classEnd, classRaw),
+				NS:   c.nsID,
+			})
+			c.sites = append(c.sites, site{
+				kind: MemberConst, name: constRaw,
+				r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: constRange,
+			})
+			return
+		}
+		c.sites = append(c.sites, site{
+			kind: MemberConst, name: constRaw,
+			r:      recv{classes: []string{selfRel}, caller: caller, parent: strings.EqualFold(unescapeClassString(classRaw), "parent")},
+			caller: caller, staticAccess: true, at: constRange,
+		})
+		return
+	}
+	clean := unescapeClassString(raw)
+	if !qualifiedIdent.MatchString(clean) {
+		return
+	}
+	if !strings.Contains(clean, `\`) && reserved[constRef][strings.ToLower(clean)] {
+		return
+	}
+	c.links = append(c.links, Link{
+		Key:  constKey(clean),
+		Name: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		Edit: c.stringLastSegment(from, end, raw),
+		NS:   c.nsID,
+	})
+}
+
+// classStringArg records a class link from a string literal argument of known reflection/existence functions.
+func (c *collector) classStringArg(args []ast.Vertex, pos int, param string) {
+	raw, from, end, s, ok := c.stringArg(args, pos, param)
+	if !ok {
+		return
+	}
+	cls, _ := c.stringClassKey(raw, s.Position)
+	if cls == "" {
+		return
+	}
+	c.links = append(c.links, Link{
+		Key:  cls,
+		Name: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		Edit: c.stringLastSegment(from, end, raw),
+		NS:   c.nsID,
+	})
+}
+
+// funcStringArg records a function link (no fallback) from function_exists('Ns\f').
+func (c *collector) funcStringArg(args []ast.Vertex, pos int, param string) {
+	raw, from, end, _, ok := c.stringArg(args, pos, param)
+	if !ok {
+		return
+	}
+	clean := unescapeClassString(raw)
+	if !qualifiedIdent.MatchString(clean) {
+		return
+	}
+	c.links = append(c.links, Link{
+		Key:  functionKey(clean),
+		Name: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		Edit: c.stringLastSegment(from, end, raw),
+		NS:   c.nsID,
+	})
+}
+
+// isAClassArgs records class links for is_a (defaultAllow=false) and is_subclass_of (defaultAllow=true).
+func (c *collector) isAClassArgs(args []ast.Vertex, defaultAllow bool) {
+	c.classStringArg(args, 1, "class")
+	arg2 := callArg(args, 2, "allow_string")
+	allow := false
+	if arg2 != nil {
+		val, ok := boolLiteral(arg2.Expr)
+		allow = ok && val
+	} else if defaultAllow && !spreads(args) {
+		allow = true
+	}
+	if allow {
+		c.classStringArg(args, 0, "object_or_class")
+	}
+}
+
+func boolLiteral(e ast.Vertex) (val, ok bool) {
+	cf, ok := unbracket(e).(*ast.ExprConstFetch)
+	if !ok {
+		return false, false
+	}
+	var parts []ast.Vertex
+	switch nm := cf.Const.(type) {
+	case *ast.Name:
+		parts = nm.Parts
+	case *ast.NameFullyQualified:
+		parts = nm.Parts
+	default:
+		return false, false
+	}
+	if len(parts) != 1 {
+		return false, false
+	}
+	part, ok := parts[0].(*ast.NamePart)
+	if !ok {
+		return false, false
+	}
+	switch strings.ToLower(string(part.Value)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}
+
+// memberExists records a class link when the first argument is a class string literal, and a member access for
+// method_exists(X, 'm') or property_exists(X, 'p').
 func (c *collector) memberExists(kind string, args []ast.Vertex) {
+	c.classStringArg(args, 0, "object_or_class")
 	arg0 := callArg(args, 0, "object_or_class")
 	param1 := "method"
 	if kind == MemberProperty {
 		param1 = "property"
 	}
-	arg1 := callArg(args, 1, param1)
-	if arg0 == nil || arg1 == nil {
-		return
-	}
-	raw, from, end, ok := c.stringLiteral(unbracket(arg1.Expr))
-	if !ok || !identifier.MatchString(raw) {
+	raw, from, end, _, ok := c.stringArg(args, 1, param1)
+	if arg0 == nil || !ok || !identifier.MatchString(raw) {
 		return
 	}
 	c.sites = append(c.sites, site{
@@ -361,18 +560,21 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			}
 			methodRange := Range{Start: c.lines.at(from + len(classRaw) + 2), End: c.lines.at(end)}
 			if cls != "" {
-				classRange := Range{Start: c.lines.at(from), End: c.lines.at(from + len(classRaw))}
+				classEnd := from + len(classRaw)
+				classRange := Range{Start: c.lines.at(from), End: c.lines.at(classEnd)}
+				classEdit := c.stringLastSegment(from, classEnd, classRaw)
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableString,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true,
+					at: methodRange, edit: methodRange, classRange: classRange, classEdit: classEdit,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableString,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, edit: methodRange,
 			})
 			return
 		}
@@ -383,7 +585,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		c.cands = append(c.cands, rawCandidate{
 			callee: callee, argPos: argPos, argName: argName, form: CallableString,
 			kind: CandFunc, target: functionKey(clean), name: clean[strings.LastIndex(clean, `\`)+1:],
-			caller: caller, at: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+			caller: caller, at: Range{Start: c.lines.at(from), End: c.lines.at(end)}, edit: c.stringLastSegment(from, end, raw),
 		})
 	case *ast.ExprArray:
 		if len(n.Items) != 2 {
@@ -412,17 +614,19 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			}
 			if cls != "" {
 				classRange := Range{Start: c.lines.at(cFrom), End: c.lines.at(cEnd)}
+				classEdit := c.stringLastSegment(cFrom, cEnd, classRaw)
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, classRange: classRange,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true,
+					at: methodRange, edit: methodRange, classRange: classRange, classEdit: classEdit,
 				})
 				return
 			}
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, edit: methodRange,
 			})
 			return
 		}
@@ -437,7 +641,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		c.cands = append(c.cands, rawCandidate{
 			callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 			kind: CandRecvMethod, name: methodRaw,
-			r: r, caller: caller, staticAccess: isClassConst, at: methodRange,
+			r: r, caller: caller, staticAccess: isClassConst, at: methodRange, edit: methodRange,
 		})
 	}
 }
