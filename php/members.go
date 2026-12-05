@@ -888,11 +888,56 @@ func (r *resolver) methodNames(key string) []string {
 	return names
 }
 
-// members adds to refs.Uses the accesses under the root that resolve to the member with key.
-func (r *resolver) members(key string, refs *agentlsp.References) {
+// useSite is one resolved place under the root that names a symbol: loc is the full range for References, edit is
+// the narrowed range for Rename (zero when through an explicit `use ... as` alias and not edited).
+type useSite struct {
+	loc  agentlsp.Location
+	edit agentlsp.Location
+}
+
+// uses returns every resolved link, member access, and callback argument under the root that names key. When
+// includeAliases is true (References), method uses include calls through trait aliases; when false (Rename), only
+// sites spelling the method's own name are returned.
+func (r *resolver) uses(key string, includeAliases bool) []useSite {
+	var out []useSite
+	if !facts.IsMemberKey(key) {
+		out = append(out, r.linkUses(key)...)
+	} else {
+		out = append(out, r.memberUses(key, includeAliases)...)
+	}
+	out = append(out, r.candidateUses(key, includeAliases)...)
+	return out
+}
+
+func (r *resolver) linkUses(key string) []useSite {
+	rows, err := r.ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec, r.esl, r.esc, r.eel, r.eec FROM php2_links r
+		JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
+		WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
+		r.ix.salt, r.ix.root, key, r.ix.stubs)
+	var out []useSite
+	r.fail(scanRows(rows, err, func() error {
+		var p string
+		var u useSite
+		l, e := &u.loc, &u.edit
+		if err := rows.Scan(&p, &l.Line, &l.Column, &l.EndLine, &l.EndColumn,
+			&e.Line, &e.Column, &e.EndLine, &e.EndColumn); err != nil {
+			return err
+		}
+		l.File = r.ix.path(p)
+		if e.Line > 0 {
+			e.File = l.File
+		}
+		out = append(out, u)
+		return nil
+	}))
+	return out
+}
+
+// memberUses returns the member accesses under the root that resolve to the member with key.
+func (r *resolver) memberUses(key string, includeAliases bool) []useSite {
 	kind, _, name := facts.SplitMemberKey(key)
 	lnames := []string{strings.ToLower(name)}
-	if kind == facts.MemberMethod {
+	if includeAliases && kind == facts.MemberMethod {
 		lnames = r.methodNames(key)
 	}
 	type access struct {
@@ -916,14 +961,16 @@ func (r *resolver) members(key string, refs *agentlsp.References) {
 			return nil
 		}))
 	}
+	var out []useSite
 	for _, a := range found {
 		if a.kind != kind || kind != facts.MemberMethod && a.name != name {
 			continue
 		}
 		if slices.Contains(r.targets(a.kind, a.name, a.receiver), key) {
-			refs.Uses = append(refs.Uses, a.at)
+			out = append(out, useSite{loc: a.at, edit: a.at})
 		}
 	}
+	return out
 }
 
 // candidateAt resolves a callback candidate at pos in the root file rel to the declaration key(s) it names.
@@ -979,30 +1026,37 @@ func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, err
 	return keys, r.err
 }
 
-// candidateUses adds to refs.Uses the callback arguments under the root that resolve to key.
-func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
+// candidateUses returns the callback arguments under the root that resolve to key.
+func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 	var where, cols, kindArg string
 	var filters []string
 	checkTargets := false
 	switch {
 	case facts.IsFunctionKey(key):
-		where, cols, kindArg, filters = `t.target = ?1 AND t.kind = ?2`, `t.sl, t.sc, t.el, t.ec`, facts.CandFunc, []string{key}
+		where, cols, kindArg = `t.target = ?1 AND t.kind = ?2`, `t.sl, t.sc, t.el, t.ec, t.esl, t.esc, t.eel, t.eec`, facts.CandFunc
+		filters = []string{key}
 	case facts.IsClassKey(key):
-		where, cols, kindArg, filters = `t.target = ?1 AND t.kind = ?2`, `t.csl, t.csc, t.cel, t.cec`, facts.CandClassMethod, []string{key}
+		where, cols, kindArg = `t.target = ?1 AND t.kind = ?2`, `t.csl, t.csc, t.cel, t.cec, t.cesl, t.cesc, t.ceel, t.ceec`, facts.CandClassMethod
+		filters = []string{key}
 	case facts.IsMemberKey(key):
-		kind, _, _ := facts.SplitMemberKey(key)
+		kind, _, name := facts.SplitMemberKey(key)
 		if kind != facts.MemberMethod {
-			return
+			return nil
 		}
-		where, cols, kindArg, filters = `t.lname = ?1 AND t.kind != ?2`, `t.sl, t.sc, t.el, t.ec`, facts.CandFunc, r.methodNames(key)
+		where, cols, kindArg = `t.lname = ?1 AND t.kind != ?2`, `t.sl, t.sc, t.el, t.ec, t.esl, t.esc, t.eel, t.eec`, facts.CandFunc
+		if includeAliases {
+			filters = r.methodNames(key)
+		} else {
+			filters = []string{strings.ToLower(name)}
+		}
 		checkTargets = true
 	default:
-		return
+		return nil
 	}
 	type candUse struct {
 		callee, argName, name, receiver string
 		argPos, form                    int
-		at                              agentlsp.Location
+		site                            useSite
 	}
 	var found []candUse
 	for _, filter := range filters {
@@ -1012,24 +1066,30 @@ func (r *resolver) candidateUses(key string, refs *agentlsp.References) {
 		r.fail(scanRows(rows, err, func() error {
 			var c candUse
 			var p string
-			l := &c.at
+			l, e := &c.site.loc, &c.site.edit
 			if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver,
-				&l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+				&l.Line, &l.Column, &l.EndLine, &l.EndColumn,
+				&e.Line, &e.Column, &e.EndLine, &e.EndColumn); err != nil {
 				return err
 			}
 			l.File = r.ix.path(p)
+			if e.Line > 0 {
+				e.File = l.File
+			}
 			found = append(found, c)
 			return nil
 		}))
 	}
+	var out []useSite
 	for _, c := range found {
 		if !r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
 			continue
 		}
 		if !checkTargets || slices.Contains(r.targets(facts.MemberMethod, c.name, c.receiver), key) {
-			refs.Uses = append(refs.Uses, c.at)
+			out = append(out, c.site)
 		}
 	}
+	return out
 }
 
 func inRange(line, col, sl, sc, el, ec int) bool {

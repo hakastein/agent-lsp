@@ -124,7 +124,8 @@ func (c *collector) declaration(kind agentlsp.Kind, name, node ast.Vertex, body 
 	if !ok || p == nil || id.Position == nil {
 		return Decl{}, false
 	}
-	return Decl{Kind: kind, Name: string(id.Value), NS: c.nsID, NameRange: c.lines.span(id.Position), Range: c.lines.span(p),
+	nr := c.lines.span(id.Position)
+	return Decl{Kind: kind, Name: string(id.Value), NS: c.nsID, NameRange: nr, EditRange: nr, Range: c.lines.span(p),
 		Signature: c.signature(p.StartPos, p.EndPos, body), Doc: c.doc(node)}, true
 }
 
@@ -632,24 +633,16 @@ func (c *collector) define(n *ast.ExprFunctionCall) {
 	if n.Position == nil {
 		return
 	}
-	arg := callArg(n.Args, 0, "constant_name")
-	if arg == nil {
+	raw, from, end, _, ok := c.stringArg(n.Args, 0, "constant_name")
+	if !ok {
 		return
 	}
-	s, ok := unbracket(arg.Expr).(*ast.ScalarString)
-	if !ok || s.Position == nil {
-		return
-	}
-	text := string(c.lines.src[s.Position.StartPos:s.Position.EndPos])
-	open := strings.IndexAny(text, `'"`)
-	if open < 0 || len(text)-open < 3 {
-		return
-	}
-	fqn := strings.TrimPrefix(strings.ReplaceAll(text[open+1:len(text)-1], `\\`, `\`), `\`)
+	fqn := unescapeClassString(raw)
 	p := n.Position
 	c.decls = append(c.decls, Decl{
 		Key: constKey(fqn), Kind: agentlsp.KindConst, Name: fqn[strings.LastIndex(fqn, `\`)+1:], NS: c.nsID,
-		NameRange: Range{Start: c.lines.at(s.Position.StartPos + open + 1), End: c.lines.at(s.Position.EndPos - 1)},
+		NameRange: Range{Start: c.lines.at(from), End: c.lines.at(end)},
+		EditRange: c.stringLastSegment(from, end, raw),
 		Range:     c.lines.span(p), Signature: c.signature(p.StartPos, p.EndPos, -1), Doc: c.doc(n),
 	})
 }

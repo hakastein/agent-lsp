@@ -6,10 +6,7 @@ import (
 	"strings"
 
 	"github.com/VKCOM/php-parser/pkg/ast"
-	"github.com/VKCOM/php-parser/pkg/conf"
 	phperrors "github.com/VKCOM/php-parser/pkg/errors"
-	"github.com/VKCOM/php-parser/pkg/parser"
-	"github.com/VKCOM/php-parser/pkg/version"
 	"github.com/VKCOM/php-parser/pkg/visitor"
 	"github.com/VKCOM/php-parser/pkg/visitor/traverser"
 
@@ -79,21 +76,19 @@ type RenameIssueError struct {
 func (e *RenameIssueError) Error() string { return e.Msg }
 
 // PromotedParamEdits finds all edits inside the constructor body and docblock for renaming the promoted constructor
-// parameter whose property name starts at propPos to newName. It returns a *RenameIssueError on conflict or when
-// dynamic scope constructs make renaming the variable unsafe.
+// parameter whose property name starts at propPos to newName. It returns a *RenameIssueError on conflict, parse
+// failure, missing constructor (e.g. file changed since Open), or dynamic scope constructs.
 func PromotedParamEdits(src []byte, propPos Position, newName string) ([]Range, error) {
-	root, err := parser.Parse(src, conf.Config{
-		Version:          &version.Version{Major: 8, Minor: 1},
-		ErrorHandlerFunc: func(*phperrors.Error) {},
-	})
-	if err != nil || root == nil {
-		return nil, nil
+	var parseErrs []string
+	root, err := parsePHP(src, func(e *phperrors.Error) { parseErrs = append(parseErrs, e.String()) })
+	if err != nil || root == nil || len(parseErrs) > 0 {
+		return nil, &RenameIssueError{Pos: propPos, Msg: "cannot parse constructor file for promoted parameter"}
 	}
 	ls := newLines(src)
 	finder := &ctorFinder{lines: ls, want: propPos}
 	traverser.NewTraverser(finder).Traverse(root)
 	if finder.ctor == nil || finder.param == nil {
-		return nil, nil
+		return nil, &RenameIssueError{Pos: propPos, Msg: "promoted constructor parameter not found (file changed since Open)"}
 	}
 	oldName := finder.oldName
 	if newName == "this" {
@@ -129,11 +124,11 @@ func PromotedParamEdits(src []byte, propPos Position, newName string) ([]Range, 
 	}
 
 	if finder.ctor.Stmt == nil {
-		return edits, nil
+		return nil, &RenameIssueError{Pos: propPos, Msg: "constructor body not found for promoted parameter"}
 	}
 	stmtPos := finder.ctor.Stmt.GetPosition()
 	if stmtPos == nil {
-		return edits, nil
+		return nil, &RenameIssueError{Pos: propPos, Msg: "constructor body position unavailable for promoted parameter"}
 	}
 
 	w := &paramBodyWalker{

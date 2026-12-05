@@ -87,3 +87,20 @@ function useOrders(): void
     new OtherBox(sku: 'C3');
     property_exists($o, 'sku');
 }
+
+#[\Attribute]
+class Tag
+{
+    public function __construct(public string $label)
+    {
+    }
+}
+
+#[Tag(label: 'v1')]
+class Tagged
+{
+    public function read(Tag $t): string
+    {
+        return $t->label;
+    }
+}

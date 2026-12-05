@@ -291,22 +291,51 @@ func (c *collector) recordNamedArgs(callee rawCallee, caller string, args []ast.
 	}
 }
 
+// stringNameCalls maps PHP built-in function names whose string-literal arguments name symbols (classes, functions,
+// constants, or members) to the collector handlers that record them.
+var stringNameCalls = map[string]func(*collector, []ast.Vertex){
+	"method_exists":     func(c *collector, args []ast.Vertex) { c.memberExists(MemberMethod, args) },
+	"property_exists":   func(c *collector, args []ast.Vertex) { c.memberExists(MemberProperty, args) },
+	"defined":           func(c *collector, args []ast.Vertex) { c.constStringArg(args, "constant_name") },
+	"constant":          func(c *collector, args []ast.Vertex) { c.constStringArg(args, "name") },
+	"class_exists":      func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"interface_exists":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "interface") },
+	"trait_exists":      func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "trait") },
+	"enum_exists":       func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "enum") },
+	"function_exists":   func(c *collector, args []ast.Vertex) { c.funcStringArg(args, 0, "function") },
+	"is_a":              func(c *collector, args []ast.Vertex) { c.isAClassArgs(args, false) },
+	"is_subclass_of":    func(c *collector, args []ast.Vertex) { c.isAClassArgs(args, true) },
+	"class_alias":       func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"get_parent_class":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"get_class_methods": func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"get_class_vars":    func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "class") },
+	"class_implements":  func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"class_parents":     func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+	"class_uses":        func(c *collector, args []ast.Vertex) { c.classStringArg(args, 0, "object_or_class") },
+}
+
 func (c *collector) stringLastSegment(from, end int, raw string) Range {
 	segOff := strings.LastIndex(raw, `\`) + 1
 	return Range{Start: c.lines.at(from + segOff), End: c.lines.at(end)}
 }
 
+// stringArg extracts the string literal at positional index pos or named parameter param.
+func (c *collector) stringArg(args []ast.Vertex, pos int, param string) (raw string, from, end int, s *ast.ScalarString, ok bool) {
+	arg := callArg(args, pos, param)
+	if arg == nil {
+		return "", 0, 0, nil, false
+	}
+	s, ok = unbracket(arg.Expr).(*ast.ScalarString)
+	if !ok || s.Position == nil {
+		return "", 0, 0, nil, false
+	}
+	raw, from, end, ok = c.stringLiteral(s)
+	return raw, from, end, s, ok
+}
+
 // constStringArg records a constant link or class-constant site from defined('X') / constant('Foo::X').
 func (c *collector) constStringArg(args []ast.Vertex, param string) {
-	arg := callArg(args, 0, param)
-	if arg == nil {
-		return
-	}
-	s, ok := unbracket(arg.Expr).(*ast.ScalarString)
-	if !ok || s.Position == nil {
-		return
-	}
-	raw, from, end, ok := c.stringLiteral(s)
+	raw, from, end, s, ok := c.stringArg(args, 0, param)
 	if !ok {
 		return
 	}
@@ -356,18 +385,9 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 	})
 }
 
-// classStringArg records a class link from a string literal argument of class_exists/interface_exists/trait_exists/
-// enum_exists/is_a/is_subclass_of.
+// classStringArg records a class link from a string literal argument of known reflection/existence functions.
 func (c *collector) classStringArg(args []ast.Vertex, pos int, param string) {
-	arg := callArg(args, pos, param)
-	if arg == nil {
-		return
-	}
-	s, ok := unbracket(arg.Expr).(*ast.ScalarString)
-	if !ok || s.Position == nil {
-		return
-	}
-	raw, from, end, ok := c.stringLiteral(s)
+	raw, from, end, s, ok := c.stringArg(args, pos, param)
 	if !ok {
 		return
 	}
@@ -385,11 +405,7 @@ func (c *collector) classStringArg(args []ast.Vertex, pos int, param string) {
 
 // funcStringArg records a function link (no fallback) from function_exists('Ns\f').
 func (c *collector) funcStringArg(args []ast.Vertex, pos int, param string) {
-	arg := callArg(args, pos, param)
-	if arg == nil {
-		return
-	}
-	raw, from, end, ok := c.stringLiteral(unbracket(arg.Expr))
+	raw, from, end, _, ok := c.stringArg(args, pos, param)
 	if !ok {
 		return
 	}
@@ -451,19 +467,17 @@ func boolLiteral(e ast.Vertex) (val, ok bool) {
 	return false, false
 }
 
-// memberExists records a member access for method_exists(X, 'm') or property_exists(X, 'p').
+// memberExists records a class link when the first argument is a class string literal, and a member access for
+// method_exists(X, 'm') or property_exists(X, 'p').
 func (c *collector) memberExists(kind string, args []ast.Vertex) {
+	c.classStringArg(args, 0, "object_or_class")
 	arg0 := callArg(args, 0, "object_or_class")
 	param1 := "method"
 	if kind == MemberProperty {
 		param1 = "property"
 	}
-	arg1 := callArg(args, 1, param1)
-	if arg0 == nil || arg1 == nil {
-		return
-	}
-	raw, from, end, ok := c.stringLiteral(unbracket(arg1.Expr))
-	if !ok || !identifier.MatchString(raw) {
+	raw, from, end, _, ok := c.stringArg(args, 1, param1)
+	if arg0 == nil || !ok || !identifier.MatchString(raw) {
 		return
 	}
 	c.sites = append(c.sites, site{

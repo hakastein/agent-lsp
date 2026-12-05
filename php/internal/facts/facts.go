@@ -33,6 +33,7 @@ type Decl struct {
 	Container string
 	NS        int
 	NameRange Range
+	EditRange Range // last segment range to replace on Rename (equals NameRange except namespaced define)
 	Range     Range
 	Signature string
 	Doc       string
@@ -43,7 +44,8 @@ type Decl struct {
 // Link is a place that names a declaration by its key: a name of a class, a function or a constant. An unqualified
 // name of a function or a constant in a namespace has a Fallback: the global name PHP takes when the namespace does
 // not declare Key. Edit is the range of the last segment to replace on Rename, or zero when the link goes through an
-// explicit `use ... as` alias and must not be edited.
+// explicit `use ... as` alias and must not be edited. Unqual is true when renaming this link binds or references the
+// unqualified name in namespace block NS (a bare non-aliased name or an implicit `use` without `as`).
 type Link struct {
 	Key      string
 	Fallback string
@@ -91,14 +93,19 @@ type Facts struct {
 	NamedArgs    []NamedArg
 }
 
+// parsePHP parses PHP source with the parser configuration shared across fact extraction and Rename.
+func parsePHP(src []byte, onErr func(*phperrors.Error)) (ast.Vertex, error) {
+	return parser.Parse(src, conf.Config{
+		Version:          &version.Version{Major: 8, Minor: 1},
+		ErrorHandlerFunc: onErr,
+	})
+}
+
 // Parse reads src. A file with syntax errors yields the facts of the tree the parser recovered; the errors are
 // returned beside them.
 func Parse(src []byte) (Facts, []string) {
 	var syntax []string
-	root, err := parser.Parse(src, conf.Config{
-		Version:          &version.Version{Major: 8, Minor: 1},
-		ErrorHandlerFunc: func(e *phperrors.Error) { syntax = append(syntax, e.String()) },
-	})
+	root, err := parsePHP(src, func(e *phperrors.Error) { syntax = append(syntax, e.String()) })
 	if err != nil {
 		return Facts{}, append(syntax, err.Error())
 	}
@@ -948,7 +955,8 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	}
 	skipCandidates := false
 	if part, ok := parts[len(parts)-1].(*ast.NamePart); ok {
-		switch strings.ToLower(string(part.Value)) {
+		fnName := strings.ToLower(string(part.Value))
+		switch fnName {
 		case "extract":
 			c.event(n, event{kind: dynamic})
 		case "parse_str", "mb_parse_str":
@@ -960,60 +968,12 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 				c.define(n)
 				skipCandidates = true
 			}
-		case "method_exists":
+		default:
 			if unqualOrGlobal {
-				c.memberExists(MemberMethod, n.Args)
-				skipCandidates = true
-			}
-		case "property_exists":
-			if unqualOrGlobal {
-				c.memberExists(MemberProperty, n.Args)
-				skipCandidates = true
-			}
-		case "defined":
-			if unqualOrGlobal {
-				c.constStringArg(n.Args, "constant_name")
-				skipCandidates = true
-			}
-		case "constant":
-			if unqualOrGlobal {
-				c.constStringArg(n.Args, "name")
-				skipCandidates = true
-			}
-		case "class_exists":
-			if unqualOrGlobal {
-				c.classStringArg(n.Args, 0, "class")
-				skipCandidates = true
-			}
-		case "interface_exists":
-			if unqualOrGlobal {
-				c.classStringArg(n.Args, 0, "interface")
-				skipCandidates = true
-			}
-		case "trait_exists":
-			if unqualOrGlobal {
-				c.classStringArg(n.Args, 0, "trait")
-				skipCandidates = true
-			}
-		case "enum_exists":
-			if unqualOrGlobal {
-				c.classStringArg(n.Args, 0, "enum")
-				skipCandidates = true
-			}
-		case "function_exists":
-			if unqualOrGlobal {
-				c.funcStringArg(n.Args, 0, "function")
-				skipCandidates = true
-			}
-		case "is_a":
-			if unqualOrGlobal {
-				c.isAClassArgs(n.Args, false)
-				skipCandidates = true
-			}
-		case "is_subclass_of":
-			if unqualOrGlobal {
-				c.isAClassArgs(n.Args, true)
-				skipCandidates = true
+				if handle, ok := stringNameCalls[fnName]; ok {
+					handle(c, n.Args)
+					skipCandidates = true
+				}
 			}
 		}
 	}
@@ -1049,6 +1009,20 @@ func (c *collector) ExprNew(n *ast.ExprNew) {
 		return
 	}
 	c.callGuards(rawCallee{}, false, n.Args)
+}
+
+func (c *collector) Attribute(n *ast.Attribute) {
+	if len(n.Args) == 0 {
+		return
+	}
+	if cls := c.classKeyOf(n.Name, n.Position); cls != "" {
+		caller := ""
+		if n.Position != nil {
+			caller = c.classKeyAt(n.Position.StartPos)
+		}
+		callee := rawCallee{r: recv{classes: []string{cls}, caller: caller}, method: "__construct", static: true}
+		c.recordNamedArgs(callee, caller, n.Args)
+	}
 }
 
 func (c *collector) ExprConstFetch(n *ast.ExprConstFetch) { c.kinds[n.Const] = constRef }

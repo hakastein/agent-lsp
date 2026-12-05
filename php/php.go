@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS php2_decls (
 	key TEXT NOT NULL, lname TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, container TEXT NOT NULL,
 	ns INTEGER NOT NULL,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL,
+	esl INTEGER NOT NULL, esc INTEGER NOT NULL, eel INTEGER NOT NULL, eec INTEGER NOT NULL,
 	rsl INTEGER NOT NULL, rsc INTEGER NOT NULL, rel INTEGER NOT NULL, rec INTEGER NOT NULL,
 	signature TEXT NOT NULL, doc TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS php2_decls_facts ON php2_decls (facts);
@@ -441,7 +442,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		return err
 	}
 	decl, err := tx.Prepare(`INSERT INTO php2_decls (facts, key, lname, kind, name, container, ns, sl, sc, el, ec,
-		rsl, rsc, rel, rec, signature, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		esl, esc, eel, eec, rsl, rsc, rel, rec, signature, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -458,10 +459,11 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	}
 	defer param.Close()
 	for _, d := range f.Decls {
-		n, r := d.NameRange, d.Range
+		n, e, r := d.NameRange, d.EditRange, d.Range
 		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container, d.NS,
-			n.Start.Line, n.Start.Column, n.End.Line, n.End.Column, r.Start.Line, r.Start.Column, r.End.Line,
-			r.End.Column, d.Signature, d.Doc); err != nil {
+			n.Start.Line, n.Start.Column, n.End.Line, n.End.Column,
+			e.Start.Line, e.Start.Column, e.End.Line, e.End.Column,
+			r.Start.Line, r.Start.Column, r.End.Line, r.End.Column, d.Signature, d.Doc); err != nil {
 			return err
 		}
 		for _, t := range d.Relations {
@@ -621,26 +623,9 @@ func (ix *Index) References(pos agentlsp.Position) (agentlsp.References, error) 
 	}
 	var refs agentlsp.References
 	for _, key := range keys {
-		rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec FROM php2_links r
-			JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
-			WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
-			ix.salt, ix.root, key, ix.stubs)
-		if err := scanRows(rows, err, func() error {
-			var p string
-			var l agentlsp.Location
-			if err := rows.Scan(&p, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = ix.path(p)
-			refs.Uses = append(refs.Uses, l)
-			return nil
-		}); err != nil {
-			return agentlsp.References{}, ix.db.Err(err)
+		for _, u := range r.uses(key, true) {
+			refs.Uses = append(refs.Uses, u.loc)
 		}
-		if facts.IsMemberKey(key) {
-			r.members(key, &refs)
-		}
-		r.candidateUses(key, &refs)
 		if facts.IsMemberKey(key) || facts.IsClassKey(key) {
 			refs.Implementations = append(refs.Implementations, r.implementations(key)...)
 		}
@@ -695,7 +680,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 		return nil, fmt.Errorf("php: outline %s: %w", file, err)
 	}
 	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
-		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
+		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ? AND f.path = ? ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
 	syms, err := ix.scanSymbols(rows, err)
@@ -706,17 +691,18 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	return out, err
 }
 
-// keyedSymbol is a Symbol with its key.
+// keyedSymbol is a Symbol with its key and its narrowed edit location.
 type keyedSymbol struct {
 	agentlsp.Symbol
-	key string
+	key  string
+	edit agentlsp.Location
 }
 
 // symbols is the declarations in the root and the stubs that satisfy cond with arg: those of the root, then those
 // of its vendor directory, then those of the stubs.
 func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
 	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
-		d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
+		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE `+cond+` AND x.salt = ? AND f.root IN (?, ?) ORDER BY f.path, d.sl, d.sc`,
 		arg, ix.salt, ix.root, ix.stubs)
@@ -733,9 +719,11 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 	err = scanRows(rows, err, func() error {
 		var root, p string
 		var s keyedSymbol
-		n, r := &s.Location, &s.Range
-		if err := rows.Scan(&root, &p, &s.key, &s.Kind, &s.Name, &s.Container, &n.Line, &n.Column, &n.EndLine,
-			&n.EndColumn, &r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
+		n, e, r := &s.Location, &s.edit, &s.Range
+		if err := rows.Scan(&root, &p, &s.key, &s.Kind, &s.Name, &s.Container,
+			&n.Line, &n.Column, &n.EndLine, &n.EndColumn,
+			&e.Line, &e.Column, &e.EndLine, &e.EndColumn,
+			&r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
 			return err
 		}
 		if root == ix.stubs {
@@ -747,6 +735,7 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 			n.File = ix.path(p)
 		}
 		s.Origin = ix.Origin(n.File)
+		e.File = n.File
 		r.File = n.File
 		out = append(out, s)
 		return nil

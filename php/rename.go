@@ -122,6 +122,26 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 				e := existing[0]
 				return nil, fmt.Errorf("would conflict with %s %s at %s:%d:%d", e.Kind, e.Name, e.File, e.Line, e.Column)
 			}
+			// Namespaced function/constant renamed to a name with unqualified fallback uses in that namespace.
+			if facts.IsFunctionKey(k) || facts.IsConstKey(k) {
+				var p string
+				var sl, sc int
+				var found bool
+				rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc FROM php2_links r
+					JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
+					WHERE x.salt = ?1 AND f.root = ?2 AND r.key = ?3 AND r.fallback != ''
+					ORDER BY f.path, r.sl, r.sc LIMIT 1`, ix.salt, ix.root, newKey)
+				if err := scanRows(rows, err, func() error {
+					found = true
+					return rows.Scan(&p, &sl, &sc)
+				}); err != nil {
+					return nil, ix.db.Err(err)
+				}
+				if found {
+					return nil, fmt.Errorf("would capture fallback %s %s at %s:%d:%d",
+						symKind, name, ix.path(p), sl, sc)
+				}
+			}
 		}
 		if err := ix.checkTopLevelLinkConflicts(r, k, oldName, name); err != nil {
 			return nil, err
@@ -138,38 +158,15 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 	}
 	for _, k := range keys {
 		for _, s := range declsByKey[k] {
-			loc := s.Location
-			// Narrow `define('Ns\\NAME', …)` to the final segment.
-			if s.Kind == agentlsp.KindConst && loc.Line == loc.EndLine && loc.EndColumn-loc.Column > len(s.Name) {
-				loc.Column = loc.EndColumn - len(s.Name)
-			}
-			if err := add(loc); err != nil {
+			if err := add(s.edit); err != nil {
 				return nil, err
 			}
 		}
-		rows, err := ix.db.Query(`SELECT f.path, r.esl, r.esc, r.eel, r.eec FROM php2_links r
-			JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
-			WHERE x.salt = ?1 AND f.root = ?2 AND r.esl > 0
-			AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
-			ix.salt, ix.root, k, ix.stubs)
-		if err := scanRows(rows, err, func() error {
-			var p string
-			var l agentlsp.Location
-			if err := rows.Scan(&p, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = ix.path(p)
-			return add(l)
-		}); err != nil {
-			return nil, ix.db.Err(err)
-		}
-		locs := r.candidateEditLocs(k)
-		if r.err != nil {
-			return nil, r.err
-		}
-		for _, l := range locs {
-			if err := add(l); err != nil {
-				return nil, err
+		for _, u := range r.uses(k, false) {
+			if u.edit.Line > 0 {
+				if err := add(u.edit); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -429,8 +426,15 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	for _, k := range familyKeys {
 		for _, s := range declsByKey[k] {
-			if err := add(s.Location); err != nil {
+			if err := add(s.edit); err != nil {
 				return nil, err
+			}
+		}
+		for _, u := range r.uses(k, false) {
+			if u.edit.Line > 0 {
+				if err := add(u.edit); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -453,66 +457,8 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			return nil, ix.db.Err(err)
 		}
 	}
-
-	// Member accesses in root matching oldName (not through unrelated trait aliases).
-	familySet := map[string]bool{}
-	for _, k := range familyKeys {
-		familySet[k] = true
-	}
-	type access struct {
-		kind, name, receiver string
-		at                   agentlsp.Location
-	}
-	var accesses []access
-	rows, err := ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
-		JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
-		WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lold, ix.salt, ix.root)
-	if err := scanRows(rows, err, func() error {
-		var a access
-		var p string
-		l := &a.at
-		if err := rows.Scan(&p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-			return err
-		}
-		l.File = ix.path(p)
-		accesses = append(accesses, a)
-		return nil
-	}); err != nil {
-		return nil, ix.db.Err(err)
-	}
-	for _, a := range accesses {
-		if a.kind != kind || kind != facts.MemberMethod && a.name != oldName {
-			continue
-		}
-		matched := false
-		for _, t := range r.targets(a.kind, a.name, a.receiver) {
-			if familySet[t] {
-				matched = true
-				break
-			}
-		}
-		if !matched && kind == facts.MemberMethod && len(aliasOwners) > 0 {
-			for _, owner := range aliasOwners {
-				if r.usesTraitAlias(a.receiver, owner, oldName) {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			if err := add(a.at); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Callback candidates for methods (matching oldName only).
-	if kind == facts.MemberMethod {
-		locs := r.methodCandidateEditLocs(familySet, aliasOwners, oldName)
-		if r.err != nil {
-			return nil, r.err
-		}
-		for _, l := range locs {
+	if kind == facts.MemberMethod && len(aliasOwners) > 0 {
+		for _, l := range r.traitAliasUses(aliasOwners, oldName) {
 			if err := add(l); err != nil {
 				return nil, err
 			}
@@ -945,94 +891,71 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 	return false, r.err
 }
 
-// candidateEditLocs returns edit locations (last segment inside quotes) of callback candidates resolving to non-member key.
-func (r *resolver) candidateEditLocs(key string) []agentlsp.Location {
-	var where, cols, kindArg string
-	switch {
-	case facts.IsFunctionKey(key):
-		where, cols, kindArg = `t.target = ?1 AND t.kind = ?2`, `t.esl, t.esc, t.eel, t.eec`, facts.CandFunc
-	case facts.IsClassKey(key):
-		where, cols, kindArg = `t.target = ?1 AND t.kind = ?2`, `t.cesl, t.cesc, t.ceel, t.ceec`, facts.CandClassMethod
-	default:
-		return nil
+// traitAliasUses returns member accesses and callback arguments calling method oldName through any trait alias in
+// aliasOwners.
+func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentlsp.Location {
+	lold := strings.ToLower(oldName)
+	var out []agentlsp.Location
+	matchesOwner := func(receiver string) bool {
+		for _, owner := range aliasOwners {
+			if r.usesTraitAlias(receiver, owner, oldName) {
+				return true
+			}
+		}
+		return false
 	}
-	type candRow struct {
-		callee, argName string
-		argPos, form    int
-		at              agentlsp.Location
+
+	type access struct {
+		receiver string
+		at       agentlsp.Location
 	}
-	var found []candRow
-	rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, `+cols+`
-		FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
-		WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, key, kindArg, r.ix.salt, r.ix.root)
+	var accesses []access
+	rows, err := r.ix.db.Query(`SELECT f.path, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
+		JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
+		WHERE m.kind = ?1 AND m.lname = ?2 AND x.salt = ?3 AND f.root = ?4`,
+		facts.MemberMethod, lold, r.ix.salt, r.ix.root)
 	r.fail(scanRows(rows, err, func() error {
-		var c candRow
+		var a access
 		var p string
-		l := &c.at
-		if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form,
-			&l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+		l := &a.at
+		if err := rows.Scan(&p, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 			return err
 		}
 		l.File = r.ix.path(p)
-		found = append(found, c)
+		accesses = append(accesses, a)
 		return nil
 	}))
-	var out []agentlsp.Location
-	for _, c := range found {
-		if r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
-			out = append(out, c.at)
+	for _, a := range accesses {
+		if matchesOwner(a.receiver) {
+			out = append(out, a.at)
 		}
 	}
-	return out
-}
 
-// methodCandidateEditLocs returns edit locations of callback candidates calling method oldName resolving to any key
-// in familySet or through any trait alias in aliasOwners.
-func (r *resolver) methodCandidateEditLocs(familySet map[string]bool, aliasOwners []string, oldName string) []agentlsp.Location {
 	type candRow struct {
-		callee, argName, name, receiver string
-		argPos, form                    int
-		at                              agentlsp.Location
+		callee, argName, receiver string
+		argPos, form              int
+		at                        agentlsp.Location
 	}
-	var found []candRow
-	rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver,
+	var cands []candRow
+	cRows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.receiver,
 		t.esl, t.esc, t.eel, t.eec
 		FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE t.lname = ?1 AND t.kind != ?2 AND x.salt = ?3 AND f.root = ?4`,
-		strings.ToLower(oldName), facts.CandFunc, r.ix.salt, r.ix.root)
-	r.fail(scanRows(rows, err, func() error {
+		lold, facts.CandFunc, r.ix.salt, r.ix.root)
+	r.fail(scanRows(cRows, err, func() error {
 		var c candRow
 		var p string
 		l := &c.at
-		if err := rows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver,
+		if err := cRows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form, &c.receiver,
 			&l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 			return err
 		}
 		l.File = r.ix.path(p)
-		found = append(found, c)
+		cands = append(cands, c)
 		return nil
 	}))
-	var out []agentlsp.Location
-	for _, c := range found {
-		if !r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
-			continue
-		}
-		matched := false
-		for _, t := range r.targets(facts.MemberMethod, c.name, c.receiver) {
-			if familySet[t] {
-				matched = true
-				break
-			}
-		}
-		if !matched && len(aliasOwners) > 0 {
-			for _, owner := range aliasOwners {
-				if r.usesTraitAlias(c.receiver, owner, oldName) {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
+	for _, c := range cands {
+		if r.isCallableArg(c.callee, c.argPos, c.argName, c.form) && matchesOwner(c.receiver) {
 			out = append(out, c.at)
 		}
 	}

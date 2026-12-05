@@ -20,5 +20,14 @@ function checkStrings(object $o): void
     is_a('Shop\\SpecialCart', 'Shop\\Cart');
     is_subclass_of('Shop\\SpecialCart', 'Shop\\Cart');
     is_subclass_of('Shop\\SpecialCart', 'Shop\\Cart', false);
+    method_exists('Shop\\Cart', 'add');
+    property_exists('Shop\\Cart', 'note');
+    class_alias('Shop\\Cart', 'CartAlias');
+    get_parent_class('Shop\\Cart');
+    get_class_methods('Shop\\Cart');
+    get_class_vars('Shop\\Cart');
+    class_implements('Shop\\Cart');
+    class_parents('Shop\\Cart');
+    class_uses('Shop\\Cart');
     strlen('Shop\\Cart');
 }

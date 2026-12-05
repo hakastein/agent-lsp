@@ -116,6 +116,15 @@ func TestRename(t *testing.T) {
 				{renStrings, "Cart');\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart');"},
 				{renStrings, "Cart');\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart', false);"},
 				{renStrings, "Cart', false);"},
+				{renStrings, "Cart', 'add');"},
+				{renStrings, "Cart', 'note');"},
+				{renStrings, "Cart', 'CartAlias');"},
+				{renStrings, "Cart');\n    get_class_methods"},
+				{renStrings, "Cart');\n    get_class_vars"},
+				{renStrings, "Cart');\n    class_implements"},
+				{renStrings, "Cart');\n    class_parents"},
+				{renStrings, "Cart');\n    class_uses"},
+				{renStrings, "Cart');\n    strlen"},
 			},
 			checkDecl: place{renCart, "Trolley extends BaseCart"},
 			checkUse:  place{renUsage, "Trolley::class;\n"},
@@ -149,6 +158,15 @@ func TestRename(t *testing.T) {
 				{renStrings, "Cart');\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart');"},
 				{renStrings, "Cart');\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart', false);"},
 				{renStrings, "Cart', false);"},
+				{renStrings, "Cart', 'add');"},
+				{renStrings, "Cart', 'note');"},
+				{renStrings, "Cart', 'CartAlias');"},
+				{renStrings, "Cart');\n    get_class_methods"},
+				{renStrings, "Cart');\n    get_class_vars"},
+				{renStrings, "Cart');\n    class_implements"},
+				{renStrings, "Cart');\n    class_parents"},
+				{renStrings, "Cart');\n    class_uses"},
+				{renStrings, "Cart');\n    strlen"},
 			},
 			checkDecl: place{renCart, "Trolley extends BaseCart"},
 			checkUse:  place{renUsage, "Trolley::class;\n"},
@@ -239,11 +257,11 @@ func TestRename(t *testing.T) {
 			at:   place{renGlobal, "globalHelper(): int"},
 			to:   "worldHelper",
 			edits: []place{
-				{renHelpers, "globalHelper();"},
+				{renHelpers, "globalHelper() + GLOBAL_FLAG;"},
 				{renGlobal, "globalHelper(): int"},
 			},
 			checkDecl: place{renGlobal, "worldHelper(): int"},
-			checkUse:  place{renHelpers, "worldHelper();"},
+			checkUse:  place{renHelpers, "worldHelper() + GLOBAL_FLAG;"},
 		},
 		{
 			name: "top-level const across use and explicit alias target",
@@ -266,6 +284,7 @@ func TestRename(t *testing.T) {
 				{renUsage, "GLOBAL_FLAG);"},
 				{renStrings, "GLOBAL_FLAG');\n    defined('Shop"},
 				{renStrings, "GLOBAL_FLAG');\n    constant('Shop"},
+				{renHelpers, "GLOBAL_FLAG;\n}"},
 				{renGlobal, "GLOBAL_FLAG', 1)"},
 				{renGlobal, "GLOBAL_FLAG;\n}"},
 			},
@@ -322,7 +341,7 @@ func TestRename(t *testing.T) {
 			checkUse:  place{renUsage, "Diamonds;\n"},
 		},
 		{
-			name: "method without hierarchy across calls, PHPDoc and callbacks, skipping unknown receiver",
+			name: "method without hierarchy across calls, PHPDoc, callbacks and method_exists, skipping unknown receiver",
 			at:   place{renCart, "add(int $qty)"},
 			to:   "put",
 			edits: []place{
@@ -333,6 +352,7 @@ func TestRename(t *testing.T) {
 				{renUsage, "add']);\n    call_user_func([$c"},
 				{renUsage, "add']);\n    call_user_func('Shop\\\\Util"},
 				{renCart, "add(int $qty)"},
+				{renStrings, "add');\n    property_exists"},
 			},
 			checkDecl: place{renCart, "put(int $qty)"},
 			checkUse:  place{renUsage, "put(Cart::DEFAULT_QTY)"},
@@ -419,13 +439,14 @@ func TestRename(t *testing.T) {
 			},
 		},
 		{
-			name: "non-private property hierarchy across base and subclass",
+			name: "non-private property hierarchy across base, subclass and property_exists",
 			at:   place{renCart, "note = 'cart'"},
 			to:   "memo",
 			edits: []place{
 				{renUsage, "note;\n"},
 				{renCart, "note = '';"},
 				{renCart, "note = 'cart'"},
+				{renStrings, "note');\n    class_alias"},
 			},
 			checkDecl: place{renCart, "memo = 'cart'"},
 			checkUse:  place{renUsage, "memo;\n"},
@@ -467,6 +488,18 @@ func TestRename(t *testing.T) {
 			},
 			checkDecl: place{renOrder, "partNo,\n"},
 			checkUse:  place{renOrder, "partNo;\n    $sub"},
+		},
+		{
+			name: "promoted constructor parameter of attribute edits named argument in attribute usage",
+			at:   place{renOrder, "label)\n"},
+			to:   "title",
+			edits: []place{
+				{renOrder, "label)\n"},
+				{renOrder, "label: 'v1'"},
+				{renOrder, "label;\n    }\n}"},
+			},
+			checkDecl: place{renOrder, "title)\n"},
+			checkUse:  place{renOrder, "title;\n    }\n}"},
 		},
 		{
 			name:  "whitespace returns empty answer",
@@ -603,6 +636,12 @@ func TestRenameRefusals(t *testing.T) {
 			"would conflict with func takenName at " + filepath.Join(root, "src", "Shop", "Util", "helpers.php")},
 		{"global function fallback shadowed by namespace function", place{renGlobal, "globalHelper(): int"}, "takenName",
 			"would be shadowed by func takenName at " + filepath.Join(root, "src", "Shop", "Util", "helpers.php")},
+		{"namespaced function capturing user global function fallback", place{renHelpers, "takenName(): void"}, "globalHelper",
+			"would capture fallback func globalHelper at " + filepath.Join(root, "src", "Shop", "Util", "helpers.php")},
+		{"namespaced function capturing stub global function fallback", place{renHelpers, "takenName(): void"}, "strlen",
+			"would capture fallback func strlen at " + filepath.Join(root, "src", "Shop", "Util", "helpers.php")},
+		{"namespaced const capturing global const fallback", place{renHelpers, "TAX_RATE = 20"}, "GLOBAL_FLAG",
+			"would capture fallback const GLOBAL_FLAG at " + filepath.Join(root, "src", "Shop", "Util", "helpers.php")},
 		{"method conflict on same class", place{renCart, "add(int $qty)"}, "total",
 			"would conflict with method total at " + filepath.Join(root, "src", "Shop", "Cart.php")},
 		{"method conflict inherited from parent", place{renCart, "add(int $qty)"}, "revealBase",
@@ -696,6 +735,14 @@ func TestStringNameReferences(t *testing.T) {
 				{renStrings, `Shop\\Cart');` + "\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart');"},
 				{renStrings, `Shop\\Cart');` + "\n    is_subclass_of('Shop\\\\SpecialCart', 'Shop\\\\Cart', false);"},
 				{renStrings, `Shop\\Cart', false);`},
+				{renStrings, `Shop\\Cart', 'add');`},
+				{renStrings, `Shop\\Cart', 'note');`},
+				{renStrings, `Shop\\Cart', 'CartAlias');`},
+				{renStrings, `Shop\\Cart');` + "\n    get_class_methods"},
+				{renStrings, `Shop\\Cart');` + "\n    get_class_vars"},
+				{renStrings, `Shop\\Cart');` + "\n    class_implements"},
+				{renStrings, `Shop\\Cart');` + "\n    class_parents"},
+				{renStrings, `Shop\\Cart');` + "\n    class_uses"},
 			},
 			exclude: []place{
 				{renStrings, `Shop\\Cart');` + "\n}"},
@@ -745,6 +792,92 @@ func TestStringNameReferences(t *testing.T) {
 			for _, unwanted := range tt.exclude {
 				assert.NotContains(t, refs.Uses, unwanted.location(t, root))
 			}
+		})
+	}
+}
+
+// TestRenameCoversReferences checks that for every renameable symbol in the fixture, every place References returns
+// in Uses is covered by an edit from Rename (narrowed to the last segment), except places reached through an explicit
+// `use ... as` alias or a trait method alias.
+func TestRenameCoversReferences(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "rename")
+	ix, _ := open(t, root)
+
+	files := []string{
+		renAliased, renConflicts, renUsage, renCart, renPriced,
+		renOrder, renStrings, renAuditable, renTraits, renHelpers, renGlobal,
+	}
+	aliasedPath := filepath.Join(root, filepath.FromSlash(renAliased))
+	traitsPath := filepath.Join(root, filepath.FromSlash(renTraits))
+	cartLabelUse := identLocation(t, root, place{renCart, "Label\n{"})
+	traitAliasUseLines := map[int]bool{
+		identLocation(t, root, place{renTraits, "bping();\n        $this->quiet"}).Line: true,
+		identLocation(t, root, place{renTraits, "bping();\n    }\n}"}).Line:             true,
+	}
+
+	checked := 0
+	for _, rel := range files {
+		syms, err := ix.Outline(filepath.Join(root, filepath.FromSlash(rel)))
+		require.NoError(t, err)
+		for _, s := range syms {
+			pos := startPos(s.Location)
+			ren, err := ix.Rename(pos, "FreshUniqueName")
+			if err != nil {
+				continue // vendor/stub-coupled, magic, or dynamic-constructor symbols refuse
+			}
+			checked++
+			refs, err := ix.References(pos)
+			require.NoError(t, err)
+			for _, u := range refs.Uses {
+				// Explicit `use ... as` alias uses and trait alias calls are kept unchanged when renaming the
+				// underlying symbol.
+				if (u.File == aliasedPath && u.Line > 8) || u == cartLabelUse {
+					continue
+				}
+				if u.File == traitsPath && traitAliasUseLines[u.Line] {
+					continue
+				}
+				assert.Condition(t, func() bool {
+					for _, e := range ren.Edits {
+						if e.File == u.File && e.Line == u.Line && u.Column <= e.Column && e.EndColumn == u.EndColumn {
+							return true
+						}
+					}
+					return false
+				}, "symbol %s (%s:%d:%d): References use %+v missing from Rename edits %+v",
+					s.Name, s.File, s.Line, s.Column, u, ren.Edits)
+			}
+		}
+	}
+	assert.Greater(t, checked, 20)
+}
+
+// TestRenamePromotedParamFileChanged verifies that Rename refuses (with the property declaration's location) when the
+// file of a promoted constructor parameter changed on disk or cannot be parsed after Open.
+func TestRenamePromotedParamFileChanged(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"constructor changed", "<?php\nnamespace Shop;\nclass Order { public function __construct() {} }\n", "promoted constructor parameter not found"},
+		{"syntax error", "<?php\nnamespace Shop;\nclass Order { public function\n", "cannot parse constructor file for promoted parameter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "rename")
+			ix, _ := open(t, root)
+			at := startPos(identLocation(t, root, place{renOrder, "sku,\n"}))
+			orderPath := filepath.Join(root, filepath.FromSlash(renOrder))
+			// Keep enough lines and columns so position.Check passes on the original declaration position.
+			padded := tt.content + strings.Repeat(strings.Repeat(" ", 40)+"\n", 30)
+			require.NoError(t, os.WriteFile(orderPath, []byte(padded), 0o600))
+
+			_, err := ix.Rename(at, "partNo")
+			assert.ErrorContains(t, err, tt.want)
+			assert.ErrorContains(t, err, orderPath)
 		})
 	}
 }

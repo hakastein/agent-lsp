@@ -17,5 +17,6 @@ function takenName(): void
 
 function callGlobalFallback(): int
 {
-    return globalHelper();
+    strlen('x');
+    return globalHelper() + GLOBAL_FLAG;
 }

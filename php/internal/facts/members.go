@@ -917,6 +917,7 @@ func (c *collector) property(v, node ast.Vertex, types []Relation) {
 	if d := c.member(agentlsp.KindProperty, id, node, -1); d != nil {
 		d.Name = strings.TrimPrefix(d.Name, "$")
 		d.NameRange.Start = c.lines.at(id.Position.StartPos + 1)
+		d.EditRange = d.NameRange
 		d.Relations = types
 	}
 }
