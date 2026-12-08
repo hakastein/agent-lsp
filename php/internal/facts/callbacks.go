@@ -359,14 +359,14 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 			})
 			c.sites = append(c.sites, site{
 				kind: MemberConst, name: constRaw,
-				r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, at: constRange,
+				r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, indirect: true, at: constRange,
 			})
 			return
 		}
 		c.sites = append(c.sites, site{
 			kind: MemberConst, name: constRaw,
 			r:      recv{classes: []string{selfRel}, caller: caller, parent: Fold(unescapeClassString(classRaw)) == "parent"},
-			caller: caller, staticAccess: true, at: constRange,
+			caller: caller, staticAccess: true, indirect: true, at: constRange,
 		})
 		return
 	}
@@ -486,6 +486,7 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		r:            c.classOrRecv(arg0.Expr),
 		caller:       c.classKeyAt(from),
 		staticAccess: true,
+		indirect:     true,
 		at:           Range{Start: c.lines.at(from), End: c.lines.at(end)},
 	})
 }

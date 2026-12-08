@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	agentlsp "github.com/hakastein/agent-lsp"
 )
 
 func TestNameFolding(t *testing.T) {
@@ -39,7 +41,7 @@ func TestNameFolding(t *testing.T) {
 	})
 
 	t.Run("Rename", func(t *testing.T) {
-		ren, err := ix.Rename(place{"src/Dial.php", "tick()"}.position(t, root), "tock")
+		ren, err := ix.Rename(place{"src/Dial.php", "tick()"}.position(t, root), "tock", agentlsp.RenameOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, renameEdits(t, root, []place{
 			{"src/Dial.php", "tick()"},

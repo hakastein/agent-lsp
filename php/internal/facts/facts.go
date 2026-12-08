@@ -238,13 +238,14 @@ func (c *collector) facts() Facts {
 	fl := c.flow()
 	for _, s := range c.sites {
 		rec := fl.final(s.r)
-		if rec.Empty() {
+		if rec.Empty() && s.indirect {
 			continue
 		}
 		if rec.Caller == "" {
 			rec.Caller = s.caller
 		}
 		rec.StaticAccess = s.staticAccess
+		rec.Indirect = s.indirect
 		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
 	}
 	for _, rc := range c.cands {

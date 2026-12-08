@@ -48,6 +48,15 @@ func identLocation(t *testing.T, root string, p place) agentlsp.Location {
 	return agentlsp.Location{File: path, Line: line, Column: column, EndLine: line, EndColumn: column + word}
 }
 
+func renameLocations(t *testing.T, root string, places []place) []agentlsp.Location {
+	t.Helper()
+	var out []agentlsp.Location
+	for _, p := range places {
+		out = append(out, identLocation(t, root, p))
+	}
+	return out
+}
+
 func renameEdits(t *testing.T, root string, places []place, name string) []agentlsp.Edit {
 	t.Helper()
 	var out []agentlsp.Edit
@@ -90,6 +99,7 @@ func TestRename(t *testing.T) {
 		at        place
 		to        string
 		edits     []place // in file, line, column order
+		dynamic   []place // unresolved member accesses in file, line, column order
 		checkDecl place   // after applying edits, needle of the renamed declaration (empty for no-op / trait alias)
 		checkUse  place   // after applying edits, needle of a renamed use that must resolve to checkDecl
 	}{
@@ -360,6 +370,7 @@ func TestRename(t *testing.T) {
 				{renCart, "add(int $qty)"},
 				{renStrings, "add');\n    property_exists"},
 			},
+			dynamic:   []place{{renUsage, "add(1)"}},
 			checkDecl: place{renCart, "put(int $qty)"},
 			checkUse:  place{renUsage, "put(Cart::DEFAULT_QTY)"},
 		},
@@ -525,9 +536,12 @@ func TestRename(t *testing.T) {
 			beforeRefs, err := ix.References(atPos)
 			require.NoError(t, err)
 
-			got, err := ix.Rename(atPos, tt.to)
+			got, err := ix.Rename(atPos, tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
-			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
+			assert.Equal(t, agentlsp.Renaming{
+				Edits:   renameEdits(t, root, tt.edits, tt.to),
+				Dynamic: renameLocations(t, root, tt.dynamic),
+			}, got)
 			require.NoError(t, ix.Close())
 
 			if len(got.Edits) == 0 {
@@ -673,7 +687,7 @@ func TestRenameRefusals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
 			assert.ErrorContains(t, err, tt.want)
 		})
 	}
@@ -695,7 +709,7 @@ func TestRenameNamespaceIsNotSupported(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), "Renamed")
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), "Renamed", agentlsp.RenameOptions{})
 			assert.ErrorIs(t, err, agentlsp.ErrNotSupported)
 		})
 	}
@@ -833,7 +847,7 @@ func TestRenameCoversReferences(t *testing.T) {
 		require.NoError(t, err)
 		for _, s := range syms {
 			pos := startPos(s.Location)
-			ren, err := ix.Rename(pos, "FreshUniqueName")
+			ren, err := ix.Rename(pos, "FreshUniqueName", agentlsp.RenameOptions{})
 			if err != nil {
 				continue // vendor/stub-coupled, magic, or dynamic-constructor symbols refuse
 			}
@@ -886,7 +900,7 @@ func TestRenamePromotedParamFileChanged(t *testing.T) {
 			padded := tt.content + strings.Repeat(strings.Repeat(" ", 40)+"\n", 30)
 			require.NoError(t, os.WriteFile(orderPath, []byte(padded), 0o600))
 
-			_, err := ix.Rename(at, "partNo")
+			_, err := ix.Rename(at, "partNo", agentlsp.RenameOptions{})
 			assert.ErrorContains(t, err, tt.want)
 			assert.ErrorContains(t, err, orderPath)
 		})
@@ -1315,7 +1329,7 @@ func TestRenameVarsAndParams(t *testing.T) {
 			ix, _ := open(t, root)
 
 			atPos := tt.at.position(t, root)
-			got, err := ix.Rename(atPos, tt.to)
+			got, err := ix.Rename(atPos, tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
 			require.NoError(t, ix.Close())
@@ -1323,7 +1337,7 @@ func TestRenameVarsAndParams(t *testing.T) {
 			applyEdits(t, got.Edits)
 			ix2, logs := open(t, root)
 			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
-			again, err := ix2.Rename(shiftPos(atPos, got.Edits), "roundTripName")
+			again, err := ix2.Rename(shiftPos(atPos, got.Edits), "roundTripName", agentlsp.RenameOptions{})
 			require.NoError(t, err)
 			assert.Len(t, again.Edits, len(got.Edits))
 		})
@@ -1367,7 +1381,7 @@ func TestRenameVarsPreserveResolution(t *testing.T) {
 			root := newRoot(t, "rename")
 			ix, _ := open(t, root)
 
-			got, err := ix.Rename(tt.at.position(t, root), tt.to)
+			got, err := ix.Rename(tt.at.position(t, root), tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
 			require.NoError(t, ix.Close())
 
@@ -1453,7 +1467,7 @@ func TestRenameVarParseErrorPosition(t *testing.T) {
 	broken := "<?php\nnamespace Shop\\Vars;\nfunction ok() {}\nfunction broken( { }\n" + strings.Repeat(strings.Repeat(" ", 20)+"\n", 40)
 	require.NoError(t, os.WriteFile(varsPath, []byte(broken), 0o600))
 
-	_, err := ix.Rename(at, "item")
+	_, err := ix.Rename(at, "item", agentlsp.RenameOptions{})
 	assert.ErrorContains(t, err, "cannot parse file for variable rename at "+varsPath+":4:")
 }
 
@@ -1513,7 +1527,7 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
 			assert.ErrorContains(t, err, tt.want)
 		})
 	}
@@ -1562,7 +1576,7 @@ func TestRenameVendorRules(t *testing.T) {
 	}
 	for _, tt := range editTests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			got, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, renameEdits(t, root, tt.edits, tt.to), got.Edits)
 		})
@@ -1592,8 +1606,171 @@ func TestRenameVendorRules(t *testing.T) {
 	}
 	for _, tt := range errTests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			_, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
 			assert.EqualError(t, err, tt.want)
+		})
+	}
+}
+
+// TestRenameDynamic verifies that PHP Rename reports unresolved direct member accesses in Renaming.Dynamic and
+// renames them when RenameOptions.Dynamic is set, respecting PHP case rules, private visibility, supertype/__call
+// resolution, indirect sites and vendor boundaries.
+func TestRenameDynamic(t *testing.T) {
+	const (
+		dynOrder     = "src/Order.php"
+		dynRun       = "src/run.php"
+		dynHierarchy = "src/Hierarchy.php"
+		dynPrivate   = "src/PrivateAccess.php"
+	)
+
+	tests := []struct {
+		name    string
+		at      place
+		to      string
+		opts    agentlsp.RenameOptions
+		edits   []place
+		dynamic []place
+	}{
+		{
+			name: "method without Dynamic lists unresolved calls including case-folded and static, skips User, property, callback, method_exists, PHPDoc and vendor",
+			at:   place{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
+			to:   "persist",
+			edits: []place{
+				{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
+				{dynRun, "save();\n    $user"},
+			},
+			dynamic: []place{
+				{dynRun, "save();\n        $work->SAVE"},
+				{dynRun, "SAVE();"},
+				{dynRun, "save();\n}"},
+			},
+		},
+		{
+			name: "method with Dynamic renames unresolved root calls too and still reports them in Dynamic",
+			at:   place{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
+			to:   "persist",
+			opts: agentlsp.RenameOptions{Dynamic: true},
+			edits: []place{
+				{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
+				{dynRun, "save();\n    $user"},
+				{dynRun, "save();\n        $work->SAVE"},
+				{dynRun, "SAVE();"},
+				{dynRun, "save();\n}"},
+			},
+			dynamic: []place{
+				{dynRun, "save();\n        $work->SAVE"},
+				{dynRun, "SAVE();"},
+				{dynRun, "save();\n}"},
+			},
+		},
+		{
+			name: "property matches exact case only",
+			at:   place{dynOrder, "items = [];"},
+			to:   "entries",
+			edits: []place{
+				{dynOrder, "items = [];"},
+			},
+			dynamic: []place{
+				{dynRun, "items;\n"},
+			},
+		},
+		{
+			name: "static property with unknown class in Dynamic and edited without dollar",
+			at:   place{dynOrder, "count = 0;"},
+			to:   "total",
+			opts: agentlsp.RenameOptions{Dynamic: true},
+			edits: []place{
+				{dynOrder, "count = 0;"},
+				{dynRun, "count;\n"},
+			},
+			dynamic: []place{
+				{dynRun, "count;\n"},
+			},
+		},
+		{
+			name: "class constant matches exact case across unknown variable and undeclared class",
+			at:   place{dynOrder, "TAX = 20;"},
+			to:   "VAT",
+			opts: agentlsp.RenameOptions{Dynamic: true},
+			edits: []place{
+				{dynOrder, "TAX = 20;"},
+				{dynRun, "TAX;\n    $_ = $cls::tax"},
+				{dynRun, "TAX;\n    $cls::save"},
+			},
+			dynamic: []place{
+				{dynRun, "TAX;\n    $_ = $cls::tax"},
+				{dynRun, "TAX;\n    $cls::save"},
+			},
+		},
+		{
+			name: "method on supertype without method and class with __call enters Dynamic, method_exists does not",
+			at:   place{dynHierarchy, "bark(): void"},
+			to:   "speak",
+			edits: []place{
+				{dynHierarchy, "bark(): void"},
+				{dynHierarchy, "bark();\n    $animal"},
+			},
+			dynamic: []place{
+				{dynHierarchy, "bark();\n    $proxy"},
+				{dynHierarchy, "bark();\n    method_exists"},
+			},
+		},
+		{
+			name: "private class method includes unresolved call inside declaring class only",
+			at:   place{dynPrivate, "secret(int $n = 0): void"},
+			to:   "hidden",
+			edits: []place{
+				{dynPrivate, "secret(int $n = 0): void"},
+				{dynPrivate, "secret(0);"},
+			},
+			dynamic: []place{
+				{dynPrivate, "secret(1);"},
+			},
+		},
+		{
+			name: "private trait method includes unresolved calls in trait and transitive trait users, not subclasses or strangers",
+			at:   place{dynPrivate, "hide(int $n = 0): void"},
+			to:   "conceal",
+			opts: agentlsp.RenameOptions{Dynamic: true},
+			edits: []place{
+				{dynPrivate, "hide(int $n = 0): void"},
+				{dynPrivate, "hide(1);"},
+				{dynPrivate, "hide(2);"},
+			},
+			dynamic: []place{
+				{dynPrivate, "hide(1);"},
+				{dynPrivate, "hide(2);"},
+			},
+		},
+		{
+			name: "class rename leaves Dynamic empty even with Dynamic option",
+			at:   place{dynOrder, "Order\n{"},
+			to:   "Purchase",
+			opts: agentlsp.RenameOptions{Dynamic: true},
+			edits: []place{
+				{dynOrder, "Order\n{"},
+				{dynRun, "Order $order"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "dynamic")
+			ix, _ := open(t, root)
+
+			got, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, tt.opts)
+			require.NoError(t, err)
+			assert.Equal(t, agentlsp.Renaming{
+				Edits:   renameEdits(t, root, tt.edits, tt.to),
+				Dynamic: renameLocations(t, root, tt.dynamic),
+			}, got)
+			require.NoError(t, ix.Close())
+
+			applyEdits(t, got.Edits)
+			_, logs := open(t, root)
+			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
 		})
 	}
 }

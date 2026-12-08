@@ -132,6 +132,7 @@ type Receiver struct {
 	Caller       string
 	Parent       bool
 	StaticAccess bool // true when the final access uses `::` syntax (not `->`/`?->`)
+	Indirect     bool // true for non-access sites: string-name calls, PHPDoc, trait adaptations
 	Steps        []Step
 	Guards       []Guard
 }
@@ -141,54 +142,56 @@ func (r Receiver) Empty() bool { return len(r.Classes) == 0 && r.Func == "" && l
 
 // String encodes r for storage in the index; ParseReceiver decodes it.
 func (r Receiver) String() string {
-	if r.Empty() {
-		return ""
-	}
 	var b strings.Builder
-	switch {
-	case r.Func != "":
-		b.WriteString(r.Func)
-		if r.Fallback != "" {
-			b.WriteByte('|')
-			b.WriteString(r.Fallback)
-		}
-	case len(r.This) > 0:
-		b.WriteByte('{')
-		for i, g := range r.This {
-			if i > 0 {
-				b.WriteByte(';')
+	if !r.Empty() {
+		switch {
+		case r.Func != "":
+			b.WriteString(r.Func)
+			if r.Fallback != "" {
+				b.WriteByte('|')
+				b.WriteString(r.Fallback)
 			}
-			b.WriteString(g.String())
-		}
-		b.WriteByte('}')
-		if len(r.Classes) > 0 {
-			b.WriteByte('|')
+		case len(r.This) > 0:
+			b.WriteByte('{')
+			for i, g := range r.This {
+				if i > 0 {
+					b.WriteByte(';')
+				}
+				b.WriteString(g.String())
+			}
+			b.WriteByte('}')
+			if len(r.Classes) > 0 {
+				b.WriteByte('|')
+				b.WriteString(strings.Join(r.Classes, "|"))
+			}
+		default:
 			b.WriteString(strings.Join(r.Classes, "|"))
+			if len(r.DocClasses) > 0 {
+				b.WriteByte('?')
+				b.WriteString(strings.Join(r.DocClasses, "|"))
+			}
 		}
-	default:
-		b.WriteString(strings.Join(r.Classes, "|"))
-		if len(r.DocClasses) > 0 {
-			b.WriteByte('?')
-			b.WriteString(strings.Join(r.DocClasses, "|"))
+		for _, s := range r.Steps {
+			b.WriteByte(' ')
+			if s.Static {
+				b.WriteString(strings.ToUpper(s.Kind))
+			} else {
+				b.WriteString(s.Kind)
+			}
+			b.WriteByte(':')
+			b.WriteString(s.Name)
 		}
 	}
-	for _, s := range r.Steps {
-		b.WriteByte(' ')
-		if s.Static {
-			b.WriteString(strings.ToUpper(s.Kind))
-		} else {
-			b.WriteString(s.Kind)
-		}
-		b.WriteByte(':')
-		b.WriteString(s.Name)
-	}
-	if r.Caller != "" || r.Parent || r.StaticAccess {
+	if r.Caller != "" || r.Parent || r.StaticAccess || r.Indirect {
 		b.WriteByte('<')
 		if r.Parent {
 			b.WriteByte('^')
 		}
 		if r.StaticAccess {
 			b.WriteByte('!')
+		}
+		if r.Indirect {
+			b.WriteByte('~')
 		}
 		if r.Caller != "" {
 			if len(r.Classes) == 1 && r.Classes[0] == r.Caller && len(r.This) == 0 && r.Func == "" {
@@ -199,7 +202,7 @@ func (r Receiver) String() string {
 		}
 		b.WriteByte('>')
 	}
-	if len(r.Guards) > 0 {
+	if !r.Empty() && len(r.Guards) > 0 {
 		b.WriteByte('[')
 		for i, g := range r.Guards {
 			if i > 0 {
@@ -234,6 +237,10 @@ func ParseReceiver(s string) Receiver {
 			}
 			if strings.HasPrefix(meta, "!") {
 				r.StaticAccess = true
+				meta = meta[1:]
+			}
+			if strings.HasPrefix(meta, "~") {
+				r.Indirect = true
 				meta = meta[1:]
 			}
 			r.Caller = meta
@@ -440,6 +447,7 @@ type site struct {
 	r            recv
 	caller       string
 	staticAccess bool
+	indirect     bool
 	at           Range
 }
 
@@ -461,7 +469,7 @@ func staticPropName(v ast.Vertex) string {
 	return ""
 }
 
-func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess bool) {
+func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess, indirect bool) {
 	name := identName(id)
 	if name == "" || kind == MemberConst && Fold(name) == "class" {
 		return
@@ -470,12 +478,12 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess 
 	if p == nil {
 		return
 	}
-	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, at: c.lines.span(p)})
+	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, indirect: indirect, at: c.lines.span(p)})
 }
 
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r, false)
+	c.memberSite(MemberMethod, n.Method, r, false, false)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -495,7 +503,7 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 
 func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r, false)
+	c.memberSite(MemberMethod, n.Method, r, false, false)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -514,16 +522,16 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 }
 
 func (c *collector) ExprPropertyFetch(n *ast.ExprPropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false)
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false)
 }
 
 func (c *collector) ExprNullsafePropertyFetch(n *ast.ExprNullsafePropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false)
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false)
 }
 
 func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 	r := c.staticRecv(n.Class, n.Position)
-	c.memberSite(MemberMethod, n.Call, r, true)
+	c.memberSite(MemberMethod, n.Call, r, true, false)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -556,7 +564,7 @@ func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
 }
 
 func (c *collector) ExprClassConstFetch(n *ast.ExprClassConstFetch) {
-	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position), true)
+	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position), true, false)
 }
 
 func classList(key string) []string {
@@ -1002,7 +1010,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 			}
 			if ad.Trait != nil {
 				if trKey := c.classKeyOf(ad.Trait, ad.Position); trKey != "" {
-					c.memberSite(MemberMethod, ad.Method, recv{classes: []string{trKey}, caller: ownerClass}, true)
+					c.memberSite(MemberMethod, ad.Method, recv{classes: []string{trKey}, caller: ownerClass}, true, true)
 				}
 			}
 			if rels != nil {
@@ -1029,7 +1037,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 				targetTraits = slices.Clone(traits)
 			}
 			if len(targetTraits) > 0 {
-				c.memberSite(MemberMethod, ad.Method, recv{classes: targetTraits, caller: ownerClass}, true)
+				c.memberSite(MemberMethod, ad.Method, recv{classes: targetTraits, caller: ownerClass}, true, true)
 			}
 			alias := identName(ad.Alias)
 			if alias == "" || rels == nil {
