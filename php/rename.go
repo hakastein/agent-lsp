@@ -15,11 +15,12 @@ import (
 
 // Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
 // Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. It refuses
-// declarations outside the root (vendor or stubs), magic methods (`__*`), invalid or reserved names, top-level
-// variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`, `${…}`, `extract`,
-// `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name conflicts, each with
-// the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
-// where no symbol, variable or parameter is and its errors on a position are those of Definition.
+// declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`), invalid or reserved
+// names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`,
+// `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name
+// conflicts, each with the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported.
+// Its answer to a place where no symbol, variable or parameter is and its errors on a position are those of
+// Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
@@ -151,7 +152,7 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 	var edits []agentlsp.Edit
 	add := func(loc agentlsp.Location) error {
 		if origin := ix.Origin(loc.File); origin != agentlsp.OriginRoot {
-			return fmt.Errorf("%s is used outside the root (%s) at %s:%d:%d", oldName, origin, loc.File, loc.Line, loc.Column)
+			return fmt.Errorf("%s is used %s at %s:%d:%d", oldName, originPlace(origin), loc.File, loc.Line, loc.Column)
 		}
 		edits = append(edits, agentlsp.Edit{Location: loc, NewText: name})
 		return nil
@@ -372,7 +373,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 	var edits []agentlsp.Edit
 	add := func(loc agentlsp.Location) error {
 		if origin := ix.Origin(loc.File); origin != agentlsp.OriginRoot {
-			return fmt.Errorf("%s is used outside the root (%s) at %s:%d:%d", oldName, origin, loc.File, loc.Line, loc.Column)
+			return fmt.Errorf("%s is used %s at %s:%d:%d", oldName, originPlace(origin), loc.File, loc.Line, loc.Column)
 		}
 		edits = append(edits, agentlsp.Edit{Location: loc, NewText: name})
 		return nil
@@ -956,7 +957,19 @@ func varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, e
 	return vf, nil
 }
 
-// rootSymbols returns all declarations of key, or an error with location if any declaration lies outside the root.
+// originPlace names a non-root origin for Rename refusal errors.
+func originPlace(o agentlsp.Origin) string {
+	switch o {
+	case agentlsp.OriginVendor:
+		return "in vendor code"
+	case agentlsp.OriginStd:
+		return "in the PHP stubs"
+	default:
+		return "outside the root"
+	}
+}
+
+// rootSymbols returns all declarations of key, or an error with location if any declaration is not in the root.
 func (ix *Index) rootSymbols(key, label string) ([]keyedSymbol, error) {
 	syms, err := ix.symbols(`d.key = ?`, key)
 	if err != nil {
@@ -968,14 +981,14 @@ func (ix *Index) rootSymbols(key, label string) ([]keyedSymbol, error) {
 			if who == "" {
 				who = s.Name
 			}
-			return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d",
-				who, s.Origin, s.File, s.Line, s.Column)
+			return nil, fmt.Errorf("%s is declared %s at %s:%d:%d",
+				who, originPlace(s.Origin), s.File, s.Line, s.Column)
 		}
 	}
 	return syms, nil
 }
 
-// appendNamedArgEdits finds all named argument locations under the root matching names and match, rejects any outside
+// appendNamedArgEdits finds all named argument locations under the root matching names and match, rejects any not in
 // the root, and appends their rename edits.
 func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newName, label string, match func(callee facts.Callee, name string) bool) ([]agentlsp.Edit, error) {
 	for _, argName := range names {
@@ -1005,8 +1018,8 @@ func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newN
 				continue
 			}
 			if origin := ix.Origin(nr.at.File); origin != agentlsp.OriginRoot {
-				return nil, fmt.Errorf("%s is used outside the root (%s) at %s:%d:%d",
-					label, origin, nr.at.File, nr.at.Line, nr.at.Column)
+				return nil, fmt.Errorf("%s is used %s at %s:%d:%d",
+					label, originPlace(origin), nr.at.File, nr.at.Line, nr.at.Column)
 			}
 			edits = append(edits, agentlsp.Edit{Location: nr.at, NewText: newName})
 		}
@@ -1163,8 +1176,8 @@ func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, nam
 		return nil, fmt.Errorf("invalid PHP identifier %q", name)
 	}
 	if origin := ix.Origin(pos.File); origin != agentlsp.OriginRoot {
-		return nil, fmt.Errorf("$%s is declared outside the root (%s) at %s:%d:%d",
-			target.Name, origin, pos.File, target.Pos.Line, target.Pos.Column)
+		return nil, fmt.Errorf("$%s is declared %s at %s:%d:%d",
+			target.Name, originPlace(origin), pos.File, target.Pos.Line, target.Pos.Column)
 	}
 
 	switch target.Kind {

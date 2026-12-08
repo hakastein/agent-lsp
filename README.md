@@ -18,7 +18,7 @@ import (
 	"github.com/hakastein/agent-lsp/golang"
 )
 
-ix, err := golang.Open(root, nil) // root holds go.mod or go.work; php.Open(root, ignore, logf) takes composer.json or .git
+ix, err := golang.Open(root, nil) // root holds go.mod or go.work; php.Open(root, php.Options{}, logf) takes composer.json or .git
 if err != nil {
 	return err
 }
@@ -201,12 +201,15 @@ from the repository top down to `root`.
   attributes, function calls, constants, and the names of `use` statements. An unqualified function or constant in a
   namespace that no `use function` or `use const` imports falls back to the global one: `strlen()` in `namespace Shop`
   is `Shop\strlen` when that is declared, `strlen` otherwise.
-- Declarations come from the root, its Composer vendor directory (`vendor/` or `config.vendor-dir` in `composer.json`)
-  and the stubs of the standard library (below); `Origin` is `""`, `"vendor"` (for files under the Composer vendor
-  directory or a `vendor` path segment) or `"std"`. A declaration holds its range from its first attribute, modifier
-  or keyword, its signature (the text up to the body of a class-like or a function, the whole text of a method without
-  a body, the first line of a constant or property) and its doc comment `/** … */` when it ends right before the
-  declaration.
+- Declarations come from the root, its vendor directories and the stubs of the standard library (below); `Origin` is
+  `""`, `"vendor"` (for files under a vendor directory of the root) or `"std"`. When `Options.Vendor` is `nil`, the
+  vendor directories of the root are its Composer dependency directory (`vendor/` or `config.vendor-dir` in
+  `composer.json`) and every walked directory under the root that contains a regular `composer/installed.json` file; a
+  `vendor` path segment means nothing on its own. A non-nil `Options.Vendor` replaces the discovered directories (an
+  empty slice disables vendor directories; an absolute path, `.`, or a path escaping the root fails `Open`). A
+  declaration holds its range from its first attribute, modifier or keyword, its signature (the text up to the body of
+  a class-like or a function, the whole text of a method without a body, the first line of a constant or property) and
+  its doc comment `/** … */` when it ends right before the declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
   above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
   resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that
@@ -234,9 +237,9 @@ from the repository top down to `root`.
   constructor parameters also rename their parameter variable inside the constructor body and matching named arguments
   on resolved constructor calls and attributes (`#[Attr(…)]`). Trait aliases (`foo as bar`) rename `foo` in the
   adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. `Rename` writes
-  nothing; edits come in file, line and column order without duplicates. It refuses declarations or uses outside the
-  root (`vendor/` or stubs), magic methods (`__*`), invalid or reserved names, and name conflicts, each with the
-  location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  nothing; edits come in file, line and column order without duplicates. It refuses declarations or uses in vendor code,
+  in the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved
+  names, and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:
@@ -326,7 +329,8 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
 - Answers come from the files as they were at `Open`.
 - Entries not used for 14 days are deleted along the way; damage of the cache file is handled as for Go (above).
 - The walk applies rules in order: git ignore rules, PHP's default rule for the Composer dependency directory, and
-  extra `ignore` lines passed to `Open` (gitignore syntax relative to the root; `nil` adds none).
+  extra `Options.Ignore` lines passed to `Open` (gitignore syntax relative to the root; `nil` adds none). Explicit
+  `Options.Vendor` and `composer/installed.json` do not change the walk.
   - For a root inside a git repository — nearest `.git` upward from the resolved (canonical) path of `root`, matching
     git's own check (a `.git` directory with `HEAD`, `objects/` and `refs/` or `reftable/`, or a `.git` file whose
     `gitdir:` points to a valid git directory; a broken `.git` file encountered upward fails `Open` with its path) —
@@ -338,7 +342,7 @@ These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md)
     a root outside any git repository likewise has no git rules.
   - The Composer dependency directory of the root (`vendor/`, or a relative `config.vendor-dir` from `composer.json`)
     is walked by default even when excluded by git rules; git ignore rules and nested `.git` skipping do not apply
-    inside it. Extra `ignore` rules passed to `Open` apply last and work inside the dependency directory too (for
+    inside it. Extra `Options.Ignore` rules passed to `Open` apply last and work inside the dependency directory too (for
     example, `/vendor/` or `/vendor/acme/big/` excludes dependencies, including symlinked vendor directories and
     Composer path repositories, and `!` re-includes a git-ignored directory).
   - `.git` entries are never read or walked. Any subdirectory under the root (outside the Composer dependency

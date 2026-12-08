@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentlsp "github.com/hakastein/agent-lsp"
+	"github.com/hakastein/agent-lsp/php"
 )
 
 const (
@@ -613,13 +614,13 @@ func TestRenameRefusals(t *testing.T) {
 		want string
 	}{
 		{"vendor declaration directly", place{renCart, "VendorContract;\n"}, "MyContract",
-			"VendorContract is declared outside the root (vendor) at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorContract.php") + ":5:11"},
+			"VendorContract is declared in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorContract.php") + ":5:11"},
 		{"method implementing vendor interface", place{renCart, "handle(): void"}, "process",
-			"handle is declared outside the root (vendor) at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorContract.php") + ":7:21"},
+			"handle is declared in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorContract.php") + ":7:21"},
 		{"stdlib function in stubs", place{renStrings, "strlen('Shop"}, "strLen2",
-			"strlen is declared outside the root (std) at "},
+			"strlen is declared in the PHP stubs at "},
 		{"method implementing stub Countable interface", place{renCart, "count(): int"}, "size",
-			"count is declared outside the root (std) at "},
+			"count is declared in the PHP stubs at "},
 		{"magic method __construct", place{renCart, "__construct(int"}, "init", "magic method __construct"},
 		{"magic method __toString", place{renCart, "__toString(): string"}, "asString", "magic method __toString"},
 		{"renaming normal method to __magic", place{renCart, "add(int $qty)"}, "__add", "magic name __add"},
@@ -1498,11 +1499,11 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		{"dollar prefix rejected for variable", place{renVars, "kept = 1;"}, "$stay", `invalid PHP identifier "$stay"`},
 		{"function parameter conflict with sibling parameter", place{renParams, "units, int $rate"}, "rate", "would conflict with parameter $rate"},
 		{"method parameter implementing vendor interface", place{renParams, "limit): void"}, "max",
-			"apply is declared outside the root (vendor) at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorParams.php")},
+			"apply is declared in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "VendorParams.php")},
 		{"method parameter implementing stdlib interface", place{renParams, "offset): mixed"}, "key",
-			"offsetGet is declared outside the root (std) at "},
+			"offsetGet is declared in the PHP stubs at "},
 		{"named argument of stdlib function", place{renParams, "class: PricingPolicy"}, "cls",
-			"class_exists is declared outside the root (std) at "},
+			"class_exists is declared in the PHP stubs at "},
 		{"method parameter conflict with parameter on subclass", place{renParams, "first, int $second"}, "other",
 			"would conflict with parameter $other at " + filepath.Join(root, "src", "Shop", "Params.php")},
 		{"method parameter conflict with local variable on subclass", place{renParams, "first, int $second"}, "bodyTaken",
@@ -1514,6 +1515,85 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
 			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestRenameVendorRules(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "vendorrules")
+	defaultIx, _ := open(t, root)
+	explicitIx, _ := openWith(t, root, php.Options{Vendor: []string{"views/partner/vendor"}})
+	emptyIx, _ := openWith(t, root, php.Options{Vendor: []string{}})
+
+	const (
+		helpersFile  = "src/helpers.php"
+		templateFile = "views/partner/vendor/acme.html.php"
+		vendorFile   = "vendor/acme/lib/src/Lib.php"
+	)
+
+	editTests := []struct {
+		name  string
+		ix    *php.Index
+		at    place
+		to    string
+		edits []place
+	}{
+		{
+			name: "function used in project directory with vendor segment",
+			ix:   defaultIx,
+			at:   place{helpersFile, "render_input(string"},
+			to:   "render_text_input",
+			edits: []place{
+				{helpersFile, "render_input(string"},
+				{templateFile, "render_input('login')"},
+			},
+		},
+		{
+			name: "function used in vendor-dir when explicit vendor list is empty",
+			ix:   emptyIx,
+			at:   place{helpersFile, "shared_helper(): string"},
+			to:   "shared_helper_v2",
+			edits: []place{
+				{helpersFile, "shared_helper(): string"},
+				{vendorFile, "shared_helper();"},
+			},
+		},
+	}
+	for _, tt := range editTests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			require.NoError(t, err)
+			assert.Equal(t, renameEdits(t, root, tt.edits, tt.to), got.Edits)
+		})
+	}
+
+	errTests := []struct {
+		name string
+		ix   *php.Index
+		at   place
+		to   string
+		want string
+	}{
+		{
+			name: "function used in vendor-dir",
+			ix:   defaultIx,
+			at:   place{helpersFile, "shared_helper(): string"},
+			to:   "shared_helper_v2",
+			want: "php: rename at " + filepath.Join(root, "src", "helpers.php") + ":8:10: shared_helper is used in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "Lib.php") + ":7:12",
+		},
+		{
+			name: "function used in explicit vendor directory",
+			ix:   explicitIx,
+			at:   place{helpersFile, "render_input(string"},
+			to:   "render_text_input",
+			want: "php: rename at " + filepath.Join(root, "src", "helpers.php") + ":3:10: render_input is used in vendor code at " + filepath.Join(root, "views", "partner", "vendor", "acme.html.php") + ":5:6",
+		},
+	}
+	for _, tt := range errTests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
+			assert.EqualError(t, err, tt.want)
 		})
 	}
 }

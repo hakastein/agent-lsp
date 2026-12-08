@@ -17,22 +17,23 @@ import (
 	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
-// phpFiles lists the .php files under root, relative, with forward slashes, sorted, following git ignore rules,
-// PHP's Composer vendor-dir rule and caller ignore patterns in that order.
-func phpFiles(root string, ignore []string, vendorDir string, logf func(string, ...any)) ([]string, error) {
+// phpFiles lists the .php files under root and the walked subdirectories that contain a regular
+// composer/installed.json file, both relative with forward slashes and sorted, following git ignore rules, PHP's
+// Composer vendor-dir rule and caller ignore patterns in that order.
+func phpFiles(root string, ignore []string, vendorDir string, logf func(string, ...any)) (paths, vendors []string, err error) {
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	repo, err := findGitRepo(canonical)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var gitPatterns []gitignore.Pattern
 	if repo.ok {
 		var rootIgnored bool
 		if gitPatterns, rootIgnored, err = loadGitPatterns(repo); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if rootIgnored {
 			logf("php: %s: ignored by the repository at %s; git rules do not apply", root, repo.top)
@@ -47,7 +48,7 @@ func phpFiles(root string, ignore []string, vendorDir string, logf func(string, 
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	w := walker{
 		rootCanon: canonical,
@@ -58,10 +59,11 @@ func phpFiles(root string, ignore []string, vendorDir string, logf func(string, 
 		logf:      logf,
 	}
 	if err := w.walkDir(root, "", repo.rootDomain, entries, []string{canonical}, gitPatterns, nil, false); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	slices.Sort(w.paths)
-	return w.paths, nil
+	slices.Sort(w.vendors)
+	return w.paths, w.vendors, nil
 }
 
 type walker struct {
@@ -71,11 +73,21 @@ type walker struct {
 	caller    []gitignore.Pattern
 	callerM   gitignore.Matcher
 	paths     []string
+	vendors   []string
 	logf      func(string, ...any)
 }
 
 func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, chain []string,
 	gitPatterns, gitReincludes []gitignore.Pattern, inVendor bool) error {
+	if rel != "" {
+		ok, err := hasComposerInstalled(dir, entries)
+		if err != nil {
+			return err
+		}
+		if ok {
+			w.vendors = append(w.vendors, rel)
+		}
+	}
 	m := w.matcher(gitPatterns, gitReincludes, inVendor)
 	var gitM gitignore.Matcher
 	if !inVendor && len(gitPatterns) > 0 {
@@ -312,6 +324,38 @@ func hasEntry(entries []fs.DirEntry, name string) bool {
 		}
 	}
 	return false
+}
+
+func hasComposerInstalled(dir string, entries []fs.DirEntry) (bool, error) {
+	for _, e := range entries {
+		if e.Name() != "composer" {
+			continue
+		}
+		if !e.IsDir() {
+			if e.Type()&fs.ModeSymlink == 0 {
+				return false, nil
+			}
+			info, err := os.Stat(filepath.Join(dir, "composer"))
+			if broken(err) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if !info.IsDir() {
+				return false, nil
+			}
+		}
+		info, err := os.Stat(filepath.Join(dir, "composer", "installed.json"))
+		if broken(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return info.Mode().IsRegular(), nil
+	}
+	return false, nil
 }
 
 func withinDir(base, target string) bool {

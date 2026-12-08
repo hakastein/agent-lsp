@@ -484,7 +484,7 @@ func TestWalkIgnoreRules(t *testing.T) {
 			require.NoError(t, os.MkdirAll(root, 0o755))
 			openRoot, ignore := tt.arrange(t, env{root: root, home: home})
 
-			ix, _ := openWith(t, openRoot, ignore)
+			ix, _ := openWith(t, openRoot, php.Options{Ignore: ignore})
 
 			assert.Equal(t, tt.want, walkProbes(t, ix, openRoot))
 		})
@@ -674,7 +674,7 @@ func TestWalkSymlinkIgnoreRules(t *testing.T) {
 			cacheAt(t, home)
 			openRoot, ignore := tt.arrange(t, t.TempDir())
 
-			ix, _ := openWith(t, openRoot, ignore)
+			ix, _ := openWith(t, openRoot, php.Options{Ignore: ignore})
 
 			assert.Equal(t, tt.want, walkProbes(t, ix, openRoot))
 		})

@@ -181,10 +181,20 @@ CREATE INDEX IF NOT EXISTS php2_named_args_facts ON php2_named_args (facts);
 CREATE INDEX IF NOT EXISTS php2_named_args_name ON php2_named_args (name);
 `
 
+// Options are the rules of a root that its files do not state.
+type Options struct {
+	// Ignore holds extra gitignore lines relative to the root, applied after git rules and the Composer
+	// vendor-dir rule.
+	Ignore []string
+	// Vendor holds the vendor directories of the root, relative to it. Nil finds them: config.vendor-dir and
+	// every walked directory with composer/installed.json; non-nil replaces them.
+	Vendor []string
+}
+
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
 	root     string
-	vendor   string // Composer vendor-dir relative to root with forward slashes, or ""
+	vendors  []string // vendor directories relative to root with forward slashes, cleaned
 	db       *cachedb.DB
 	salt     []byte
 	stubs    string // the root of the stubs in php2_files
@@ -193,10 +203,10 @@ type Index struct {
 
 // Open opens the index of root, a directory with a composer.json file or a .git entry, and brings it up to the
 // .php files under root: a file whose size or modification time changed is hashed again, and a content whose facts
-// the cache does not hold is parsed. ignore holds extra gitignore lines relative to root, applied after git rules
-// and PHP's Composer vendor-dir rule; nil adds none. The stubs are parsed once for a cache. Answers come from the
-// files as they were at Open. logf, if not nil, receives diagnostic lines; they are not a contract.
-func Open(root string, ignore []string, logf func(format string, args ...any)) (*Index, error) {
+// the cache does not hold is parsed. Zero Options uses default rules: git ignore rules, PHP's Composer vendor-dir
+// rule, and discovered vendor directories. The stubs are parsed once for a cache. Answers come from the files as
+// they were at Open. logf, if not nil, receives diagnostic lines; they are not a contract.
+func Open(root string, opts Options, logf func(format string, args ...any)) (*Index, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -207,9 +217,22 @@ func Open(root string, ignore []string, logf func(format string, args ...any)) (
 	if !exists(filepath.Join(root, "composer.json")) && !exists(filepath.Join(root, ".git")) {
 		return nil, fmt.Errorf("php: %s: no composer.json or .git", root)
 	}
-	vendor, err := composerVendorDir(root)
+	vendorDir, err := composerVendorDir(root)
 	if err != nil {
 		return nil, err
+	}
+	var explicitVendors []string
+	if opts.Vendor != nil {
+		explicitVendors = make([]string, 0, len(opts.Vendor))
+		for _, raw := range opts.Vendor {
+			clean := normalizeVendorDir(raw)
+			if clean == "" {
+				return nil, fmt.Errorf("php: vendor %q: not a path under the root", raw)
+			}
+			if !slices.Contains(explicitVendors, clean) {
+				explicitVendors = append(explicitVendors, clean)
+			}
+		}
 	}
 	s, err := salt()
 	if err != nil {
@@ -227,23 +250,26 @@ func Open(root string, ignore []string, logf func(format string, args ...any)) (
 	if err != nil {
 		return nil, err
 	}
-	ix := &Index{root: root, vendor: vendor, db: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
-	if err := ix.open(stubs, ignore, logf); err != nil {
+	ix := &Index{root: root, vendors: explicitVendors, db: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
+	if err := ix.open(stubs, opts, vendorDir, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
 	}
 	return ix, nil
 }
 
-func (ix *Index) open(stubs stubSet, ignore []string, logf func(string, ...any)) error {
+func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(string, ...any)) error {
 	n, parsed, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, logf)
 	if err != nil {
 		return err
 	}
 	logf("php: stubs: %d files, %d parsed", n, parsed)
-	paths, err := phpFiles(ix.root, ignore, ix.vendor, logf)
+	paths, installed, err := phpFiles(ix.root, opts.Ignore, vendorDir, logf)
 	if err != nil {
 		return err
+	}
+	if opts.Vendor == nil {
+		ix.vendors = mergeVendors(vendorDir, installed)
 	}
 	n, parsed, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, logf)
 	if err != nil {
@@ -251,6 +277,19 @@ func (ix *Index) open(stubs stubSet, ignore []string, logf func(string, ...any))
 	}
 	logf("php: root: %d files, %d parsed", n, parsed)
 	return nil
+}
+
+func mergeVendors(vendorDir string, installed []string) []string {
+	var out []string
+	if vendorDir != "" {
+		out = append(out, vendorDir)
+	}
+	for _, v := range installed {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Close closes the cache database. A second Close does nothing.
@@ -831,9 +870,9 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 }
 
 // Origin says where the file at the absolute path lives, by the rule of the Origin of a Declaration: in the stubs,
-// under the Composer vendor directory of the root (vendor/ or config.vendor-dir) or a vendor path segment, under the
-// root, or elsewhere, as a dependency. The path is matched as given, without resolving symlinks; the file need not
-// exist.
+// under a vendor directory of the root (Options.Vendor when non-nil, otherwise config.vendor-dir and every walked
+// directory with composer/installed.json), under the root, or elsewhere, as a dependency. The path is matched as
+// given, without resolving symlinks; the file need not exist.
 func (ix *Index) Origin(path string) agentlsp.Origin {
 	if withinDir(ix.stubsDir, path) {
 		return agentlsp.OriginStd
@@ -851,8 +890,12 @@ func (ix *Index) Origin(path string) agentlsp.Origin {
 func (ix *Index) path(p string) string { return filepath.Join(ix.root, filepath.FromSlash(p)) }
 
 func (ix *Index) isVendor(p string) bool {
-	return ix.vendor != "" && (p == ix.vendor || strings.HasPrefix(p, ix.vendor+"/")) ||
-		slices.Contains(strings.Split(p, "/"), "vendor")
+	for _, v := range ix.vendors {
+		if p == v || strings.HasPrefix(p, v+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // place is the path of the file of pos relative to the root, with forward slashes, or what makes pos no place in a
