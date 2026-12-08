@@ -1,6 +1,8 @@
 package golang_test
 
 import (
+	"crypto/sha256"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -96,7 +98,8 @@ func TestRename(t *testing.T) {
 				got, err = ix.Rename(tt.at.position(t, root), tt.to, tt.opts)
 			})
 			require.NoError(t, err)
-			assert.Equal(t, agentlsp.Renaming{Edits: renames(t, root, tt.edits, tt.to)}, got)
+			wantEdits := renames(t, root, tt.edits, tt.to)
+			assert.Equal(t, agentlsp.Renaming{Edits: wantEdits, Sums: editSums(t, wantEdits)}, got)
 
 			apply(t, got.Edits)
 
@@ -171,4 +174,39 @@ func TestRenameInVendor(t *testing.T) {
 	})
 	assert.ErrorContains(t, err, "Amount is declared outside the root (vendor) at "+
 		filepath.Join(root, "vendor", "example.com", "money", "money.go")+":5:6")
+}
+
+// A file loaded into the snapshot at Open and then edited on disk (with multibyte characters before the renamed name
+// on the same line) still produces edits and Sums matching the Open snapshot content, not the changed disk file.
+func TestRenameAfterDiskChange(t *testing.T) {
+	gocache := goEnv(t, "GOCACHE")
+	cache(t)
+	root := newRoot(t)
+
+	cartPath := filepath.Join(root, filepath.FromSlash(cartGo))
+	oldCart, err := os.ReadFile(cartPath)
+	require.NoError(t, err)
+	wantEdits := renames(t, root, []place{
+		{cartGo, "Add puts"}, {cartGo, "Add(it Item)"}, {discountGo, "Add(it)"}, {restockGo, "Add(c.Items[0])"},
+		{"main.go", "Add(cart.Item"},
+	}, "Put")
+	wantSums := editSums(t, wantEdits)
+
+	var got agentlsp.Renaming
+	var diskSum [sha256.Size]byte
+	session(t, root, func(ix *golang.Index) {
+		edit(t, root, cartGo, "func (c *Cart) Add(it Item)", "/* привет */ func (c *Cart) Add(it Item)")
+		changed, err := os.ReadFile(cartPath)
+		require.NoError(t, err)
+		diskSum = sha256.Sum256(changed)
+		got, err = ix.Rename(place{"main.go", "Add(cart.Item"}.position(t, root), "Put", agentlsp.RenameOptions{})
+		require.NoError(t, err)
+	})
+
+	assert.NotEqual(t, diskSum, got.Sums[cartPath])
+	assert.Equal(t, agentlsp.Renaming{Edits: wantEdits, Sums: wantSums}, got)
+
+	require.NoError(t, os.WriteFile(cartPath, oldCart, 0o600))
+	apply(t, got.Edits)
+	assert.Equal(t, map[string]string{"linux": "", "darwin": "", "windows": ""}, vet(t, root, gocache))
 }

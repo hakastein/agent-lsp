@@ -1,7 +1,10 @@
 package php
 
 import (
+	"bytes"
 	"cmp"
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,21 +17,35 @@ import (
 )
 
 // Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
-// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. For a class-like
-// member, Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a
-// private member, only inside its declaring class-like or classes using its trait); with opts.Dynamic, Edits rename
-// them too. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`),
-// invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic
-// scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`),
-// and name conflicts, each with the conflicting or external location; renaming a namespace returns
-// agentlsp.ErrNotSupported. Its answer to a place where no symbol, variable or parameter is and its errors on a
-// position are those of Definition.
+// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. Sums holds, by
+// Edit.File, the SHA-256 of each edited file's content at Open (nil when Edits is empty); every edit of a file is
+// computed from that content. Rename runs all index reads in one read-only transaction and verifies that every edited
+// file's php2_files row in that transaction still matches the content hash recorded at Open; fresh disk reads for
+// variable, parameter and promoted-parameter renames are verified against that hash too. For a class-like member,
+// Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a private
+// member, only inside its declaring class-like or classes using its trait); with opts.Dynamic, Edits rename them too
+// and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
+// methods (`__*`), invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global`
+// or in dynamic scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg
+// `parse_str`/`mb_parse_str`), files changed since Open (on disk or in the shared cache), and name conflicts, each with
+// the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
+// where no symbol, variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
-	ren, err := ix.rename(rel, pos, name, opts)
+	tx, err := ix.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return agentlsp.Renaming{}, fmt.Errorf("php: rename at %s:%d:%d: %w", pos.File, pos.Line, pos.Column, ix.db.Err(err))
+	}
+	defer tx.Rollback()
+	rix := *ix
+	rix.q = tx
+	ren, err := rix.rename(rel, pos, name, opts)
+	if err == nil {
+		ren.Sums, err = rix.editSums(ren.Edits)
+	}
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: rename at %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
@@ -134,7 +151,7 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 				var p string
 				var sl, sc int
 				var found bool
-				rows, err := ix.db.Query(`SELECT f.path, r.sl, r.sc FROM php2_links r
+				rows, err := ix.q.Query(`SELECT f.path, r.sl, r.sc FROM php2_links r
 					JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 					WHERE x.salt = ?1 AND f.root = ?2 AND r.key = ?3 AND r.fallback != ''
 					ORDER BY f.path, r.sl, r.sc LIMIT 1`, ix.salt, ix.root, newKey)
@@ -194,7 +211,7 @@ func (ix *Index) checkTopLevelLinkConflicts(r *resolver, oldKey, oldName, newNam
 		fallback string
 		unqual   bool
 	}
-	rows, err := ix.db.Query(`SELECT DISTINCT x.id, f.path, r.ns, r.key, r.fallback, r.unqual FROM php2_links r
+	rows, err := ix.q.Query(`SELECT DISTINCT x.id, f.path, r.ns, r.key, r.fallback, r.unqual FROM php2_links r
 		JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE x.salt = ?1 AND f.root = ?2 AND r.esl > 0
 		AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
@@ -224,7 +241,7 @@ func (ix *Index) checkTopLevelLinkConflicts(r *resolver, oldKey, oldName, newNam
 		checked[key] = true
 
 		// Check conflicting `use` imports in the same file and namespace block.
-		impRows, err := ix.db.Query(`SELECT target, sl, sc FROM php2_imports
+		impRows, err := ix.q.Query(`SELECT target, sl, sc FROM php2_imports
 			WHERE facts = ?1 AND ns = ?2 AND kind = ?3 AND alias = ?4`,
 			factsID, ns, importKind, newAlias)
 		var conflictLoc *agentlsp.Location
@@ -250,7 +267,7 @@ func (ix *Index) checkTopLevelLinkConflicts(r *resolver, oldKey, oldName, newNam
 
 		// For class-likes, check conflicting class-like declarations in the same file and namespace block.
 		if isClass {
-			declRows, err := ix.db.Query(`SELECT kind, name, sl, sc FROM php2_decls
+			declRows, err := ix.q.Query(`SELECT kind, name, sl, sc FROM php2_decls
 				WHERE facts = ?1 AND ns = ?2 AND lname = ?3
 				AND kind IN ('class', 'interface', 'trait', 'enum') AND key != ?4 LIMIT 1`,
 				factsID, ns, facts.Fold(newName), oldKey)
@@ -273,7 +290,7 @@ func (ix *Index) checkTopLevelLinkConflicts(r *resolver, oldKey, oldName, newNam
 
 	// A class-like declaration itself also conflicts with an import of the new name in its own file/namespace.
 	if isClass {
-		dRows, err := ix.db.Query(`SELECT DISTINCT x.id, f.path, d.ns FROM php2_decls d
+		dRows, err := ix.q.Query(`SELECT DISTINCT x.id, f.path, d.ns FROM php2_decls d
 			JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE d.key = ?1 AND x.salt = ?2 AND f.root = ?3`, oldKey, ix.salt, ix.root)
 		type declFile struct {
@@ -394,7 +411,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			_, cls, _ := facts.SplitMemberKey(k)
 			ctorKeys[facts.MemberKey(facts.MemberMethod, cls, "__construct")] = true
 			for _, s := range declsByKey[k] {
-				src, err := os.ReadFile(s.File)
+				src, err := ix.source(s.File)
 				if err != nil {
 					return agentlsp.Renaming{}, err
 				}
@@ -431,7 +448,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 
 	lold := facts.Fold(oldName)
 	for _, owner := range aliasOwners {
-		rows, err := ix.db.Query(`SELECT f.path, t.sl, t.sc, t.el, t.ec FROM php2_trait_aliases t
+		rows, err := ix.q.Query(`SELECT f.path, t.sl, t.sc, t.el, t.ec FROM php2_trait_aliases t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE t.class = ?1 AND t.lalias = ?2 AND x.salt = ?3 AND f.root = ?4`,
 			owner, lold, ix.salt, ix.root)
@@ -644,7 +661,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		}
 		var p string
 		var sl, sc int
-		err := ix.db.QueryRow(`SELECT f.path, t.sl, t.sc FROM php2_trait_aliases t
+		err := ix.q.QueryRow(`SELECT f.path, t.sl, t.sc FROM php2_trait_aliases t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE t.class = ?1 AND t.lalias = ?2 AND x.salt = ?3 AND f.root IN (?4, ?5) LIMIT 1`,
 			cls, facts.Fold(newName), ix.salt, ix.root, ix.stubs).Scan(&p, &sl, &sc)
@@ -707,7 +724,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 
 // traitAliasAt returns the class keys and alias name when pos stands on a trait alias identifier (`foo as bar`).
 func (ix *Index) traitAliasAt(rel string, pos agentlsp.Position) ([]string, string, error) {
-	rows, err := ix.db.Query(`SELECT t.class, t.alias FROM php2_files f
+	rows, err := ix.q.Query(`SELECT t.class, t.alias FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_trait_aliases t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec)`,
@@ -739,7 +756,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		name, receiver string
 	}
 	var sites []siteRow
-	rows, err := ix.db.Query(`SELECT t.name, t.receiver FROM php2_files f
+	rows, err := ix.q.Query(`SELECT t.name, t.receiver FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_members t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND t.kind = ?4
@@ -755,7 +772,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 	}); err != nil {
 		return nil, "", ix.db.Err(err)
 	}
-	cRows, err := ix.db.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver FROM php2_files f
+	cRows, err := ix.q.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_candidates t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND t.kind != ?4
@@ -862,7 +879,7 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 	const file = `FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec)`
 	var exists bool
-	if err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 `+file+` JOIN php2_namespaces t ON t.facts = x.id WHERE `+at+`)`,
+	if err := ix.q.QueryRow(`SELECT EXISTS (SELECT 1 `+file+` JOIN php2_namespaces t ON t.facts = x.id WHERE `+at+`)`,
 		ix.salt, ix.root, rel, pos.Line, pos.Column).Scan(&exists); err != nil {
 		return false, ix.db.Err(err)
 	}
@@ -871,7 +888,7 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 	}
 	// Check if pos is on a `use Foo\Bar;` or `use Foo\Bar as B;` where Foo\Bar is a known namespace prefix.
 	var candidates []string
-	rows, err := ix.db.Query(`SELECT t.key `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at+`
+	rows, err := ix.q.Query(`SELECT t.key `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at+`
 		UNION SELECT t.target `+file+` JOIN php2_imports t ON t.facts = x.id WHERE `+at,
 		ix.salt, ix.root, rel, pos.Line, pos.Column)
 	if err := scanRows(rows, err, func() error {
@@ -892,7 +909,7 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 		// Range query on d.key avoids LIKE escaping issues with backslashes and underscores.
 		for _, pfx := range []string{"c:" + prefix, "f:" + prefix, "k:" + prefix} {
 			hi := pfx[:len(pfx)-1] + string(pfx[len(pfx)-1]+1)
-			err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_decls d
+			err := ix.q.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_decls d
 				JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 				WHERE d.key >= ?1 AND d.key < ?2 AND x.salt = ?3 AND f.root IN (?4, ?5))`,
 				pfx, hi, ix.salt, ix.root, ix.stubs).Scan(&hasDecl)
@@ -933,7 +950,7 @@ func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentl
 		at                        agentlsp.Location
 	}
 	var cands []candRow
-	cRows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.receiver,
+	cRows, err := r.ix.q.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.receiver,
 		t.esl, t.esc, t.eel, t.eec
 		FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE t.lname = ?1 AND t.kind != ?2 AND x.salt = ?3 AND f.root = ?4`,
@@ -973,11 +990,65 @@ func formatRenameIssue(file string, err error) error {
 	return err
 }
 
-func varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, error) {
+func (ix *Index) fileSum(path string) (string, [sha256.Size]byte, bool) {
+	rel, ok := ix.rel(path)
+	if !ok {
+		return "", [sha256.Size]byte{}, false
+	}
+	sum, ok := ix.sums[rel]
+	return rel, sum, ok
+}
+
+func (ix *Index) editSums(edits []agentlsp.Edit) (map[string][sha256.Size]byte, error) {
+	if len(edits) == 0 {
+		return nil, nil
+	}
+	sums := make(map[string][sha256.Size]byte)
+	for _, e := range edits {
+		if _, seen := sums[e.File]; seen {
+			continue
+		}
+		rel, want, ok := ix.fileSum(e.File)
+		if !ok {
+			return nil, fmt.Errorf("file changed since Open at %s", e.File)
+		}
+		var hash []byte
+		err := ix.q.QueryRow(`SELECT hash FROM php2_files WHERE root = ?1 AND path = ?2`, ix.root, rel).Scan(&hash)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("file changed since Open at %s", e.File)
+		}
+		if err != nil {
+			return nil, ix.db.Err(err)
+		}
+		if !bytes.Equal(hash, want[:]) {
+			return nil, fmt.Errorf("file changed since Open at %s", e.File)
+		}
+		sums[e.File] = want
+	}
+	return sums, nil
+}
+
+// source reads path from disk and checks that its SHA-256 matches the content recorded at Open.
+func (ix *Index) source(path string) ([]byte, error) {
+	_, want, ok := ix.fileSum(path)
+	if !ok {
+		return nil, fmt.Errorf("file changed since Open at %s", path)
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(src) != want {
+		return nil, fmt.Errorf("file changed since Open at %s", path)
+	}
+	return src, nil
+}
+
+func (ix *Index) varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, error) {
 	if vf, ok := cache[file]; ok {
 		return vf, nil
 	}
-	src, err := os.ReadFile(file)
+	src, err := ix.source(file)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,7 +1100,7 @@ func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newN
 			at     agentlsp.Location
 		}
 		var rowsData []namedRow
-		rows, err := ix.db.Query(`SELECT f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
+		rows, err := ix.q.Query(`SELECT f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE t.name = ?1 AND x.salt = ?2 AND f.root = ?3`, argName, ix.salt, ix.root)
 		if err := scanRows(rows, err, func() error {
@@ -1061,7 +1132,7 @@ func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newN
 
 func (ix *Index) declKeyAt(rel string, pos facts.Position) (string, error) {
 	var key string
-	err := ix.db.QueryRow(`SELECT d.key FROM php2_files f
+	err := ix.q.QueryRow(`SELECT d.key FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND d.sl = ?4 AND d.sc = ?5 AND substr(d.key, 1, 3) != 'c:~' LIMIT 1`,
@@ -1090,7 +1161,7 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 		callee, name string
 	}
 	var found []argRow
-	rows, err := ix.db.Query(`SELECT t.callee, t.name FROM php2_files f
+	rows, err := ix.q.Query(`SELECT t.callee, t.name FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_named_args t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec)`,
@@ -1153,7 +1224,7 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			if _, err := ix.rootSymbols(key, ""); err != nil {
 				return agentlsp.Renaming{}, true, err
 			}
-			vf, err := varFileFor(varFiles, syms[0].File)
+			vf, err := ix.varFileFor(varFiles, syms[0].File)
 			if err != nil {
 				return agentlsp.Renaming{}, true, err
 			}
@@ -1192,16 +1263,11 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 // renameVarAt parses the file at pos on demand (writing nothing to the cache) and renames the local variable or
 // parameter standing at pos.
 func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
-	var indexed bool
-	if err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_files WHERE root = ?1 AND path = ?2)`,
-		ix.root, rel).Scan(&indexed); err != nil {
-		return agentlsp.Renaming{}, ix.db.Err(err)
-	}
-	if !indexed {
+	if _, indexed := ix.sums[rel]; !indexed {
 		return agentlsp.Renaming{}, nil
 	}
 	varFiles := map[string]*facts.VarFile{}
-	vf, err := varFileFor(varFiles, pos.File)
+	vf, err := ix.varFileFor(varFiles, pos.File)
 	if err != nil {
 		return agentlsp.Renaming{}, err
 	}
@@ -1289,7 +1355,7 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 	var edits []agentlsp.Edit
 	var oldNames []string
 	for _, s := range syms {
-		vf, err := varFileFor(varFiles, s.File)
+		vf, err := ix.varFileFor(varFiles, s.File)
 		if err != nil {
 			return nil, err
 		}
@@ -1347,7 +1413,7 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 	var allOldNames []string
 	for _, k := range familyKeys {
 		for _, s := range declsByKey[k] {
-			vf, err := varFileFor(varFiles, s.File)
+			vf, err := ix.varFileFor(varFiles, s.File)
 			if err != nil {
 				return nil, err
 			}

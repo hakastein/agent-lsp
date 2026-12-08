@@ -191,11 +191,19 @@ type Options struct {
 	Vendor []string
 }
 
+// querier is the read interface shared by *cachedb.DB and *sql.Tx.
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
 	root     string
-	vendors  []string // vendor directories relative to root with forward slashes, cleaned
+	vendors  []string                     // vendor directories relative to root with forward slashes, cleaned
+	sums     map[string][sha256.Size]byte // root map at Open: path relative to root with forward slashes → sha256
 	db       *cachedb.DB
+	q        querier
 	salt     []byte
 	stubs    string // the root of the stubs in php2_files
 	stubsDir string // <cache dir>/agent-lsp/php-stubs/<digest>
@@ -250,7 +258,7 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 	if err != nil {
 		return nil, err
 	}
-	ix := &Index{root: root, vendors: explicitVendors, db: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
+	ix := &Index{root: root, vendors: explicitVendors, db: db, q: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
 	if err := ix.open(stubs, opts, vendorDir, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
@@ -259,7 +267,7 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 }
 
 func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(string, ...any)) error {
-	n, parsed, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, logf)
+	n, parsed, _, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, false, logf)
 	if err != nil {
 		return err
 	}
@@ -271,10 +279,12 @@ func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(s
 	if opts.Vendor == nil {
 		ix.vendors = mergeVendors(vendorDir, installed)
 	}
-	n, parsed, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, logf)
+	var sums map[string][sha256.Size]byte
+	n, parsed, sums, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, true, logf)
 	if err != nil {
 		return err
 	}
+	ix.sums = sums
 	logf("php: root: %d files, %d parsed", n, parsed)
 	return nil
 }
@@ -347,12 +357,12 @@ type entry struct {
 }
 
 // index brings the rows of s.key in php2_files up to the files of s and stores the facts the cache does not hold,
-// in one transaction; it returns the number of files and of files parsed. A file that cannot be read fails it and
-// leaves the previous state.
-func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, err error) {
+// in one transaction; it returns the number of files, the number of files parsed, and (when keepSums is true) the
+// path → sha256 map of the indexed files. A file that cannot be read fails it and leaves the previous state.
+func (ix *Index) index(s source, keepSums bool, logf func(string, ...any)) (files, parsed int, sums map[string][sha256.Size]byte, err error) {
 	rows, err := ix.storedFiles(s.key)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	entries := make([]entry, len(s.paths))
 	var g errgroup.Group
@@ -366,20 +376,14 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 
 	tx, err := ix.db.Begin()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-			return
-		}
-		err = tx.Commit()
-	}()
+	defer tx.Rollback()
 	now := time.Now().Unix()
 	for i, p := range s.paths {
 		e := &entries[i]
@@ -395,26 +399,43 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 		if e.facts != nil {
 			parsed++
 			if err := ix.storeFacts(tx, e.hash, *e.facts, now); err != nil {
-				return 0, 0, fmt.Errorf("%s: %w", p, err)
+				return 0, 0, nil, fmt.Errorf("%s: %w", p, err)
 			}
 		}
 		if e.write {
 			if _, err := tx.Exec(`INSERT OR REPLACE INTO php2_files (root, path, size, mtime, hash, used)
 				VALUES (?, ?, ?, ?, ?, ?)`, s.key, p, e.size, e.mtime, e.hash, now); err != nil {
-				return 0, 0, err
+				return 0, 0, nil, err
 			}
 			if _, err := tx.Exec(`UPDATE php2_facts SET used = ? WHERE hash = ? AND salt = ?`,
 				now, e.hash, ix.salt); err != nil {
-				return 0, 0, err
+				return 0, 0, nil, err
 			}
 		}
 	}
 	for p := range rows {
 		if _, err := tx.Exec(`DELETE FROM php2_files WHERE root = ? AND path = ?`, s.key, p); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
-	return files, parsed, ix.touch(tx, s.key, now)
+	if err := ix.touch(tx, s.key, now); err != nil {
+		return 0, 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, nil, err
+	}
+	if keepSums {
+		sums = make(map[string][sha256.Size]byte, files)
+		for i, p := range s.paths {
+			if entries[i].skip {
+				continue
+			}
+			var sum [sha256.Size]byte
+			copy(sum[:], entries[i].hash)
+			sums[p] = sum
+		}
+	}
+	return files, parsed, sums, nil
 }
 
 // storedFiles is the rows of php2_files of root by path.
@@ -441,7 +462,7 @@ func (ix *Index) prepare(s source, p string, r stored, e *entry) error {
 	if e.size, e.mtime, err = s.stat(p); err != nil {
 		return err
 	}
-	if r.hash != nil && r.size == e.size && r.mtime == e.mtime && !r.missing {
+	if len(r.hash) == sha256.Size && r.size == e.size && r.mtime == e.mtime && !r.missing {
 		e.hash = r.hash
 		return nil
 	}
@@ -721,7 +742,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	if err != nil {
 		return nil, fmt.Errorf("php: outline %s: %w", file, err)
 	}
-	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ? AND f.path = ? AND substr(d.key, 3, 1) != '~' ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
@@ -743,7 +764,7 @@ type keyedSymbol struct {
 // symbols is the declarations in the root and the stubs that satisfy cond with arg: those of the root, then those
 // of its vendor directory, then those of the stubs.
 func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
-	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE `+cond+` AND x.salt = ? AND f.root IN (?, ?) ORDER BY f.path, d.sl, d.sc`,
@@ -797,7 +818,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 	const file = `FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`
 	args := []any{ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column}
-	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at, args...)
+	rows, err := ix.q.Query(`SELECT t.key, t.fallback `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at, args...)
 	var linkKeys []string
 	if err := scanRows(rows, err, func() error {
 		var key, fallback string
@@ -814,7 +835,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 			return []string{key}, r.err
 		}
 	}
-	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
+	rows, err = ix.q.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
 		args...)
 	type memberAccess struct {
 		kind, name, receiver string
@@ -861,7 +882,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 		anonFilter = ` AND substr(t.key, 1, 3) != 'c:~'`
 	}
 	var key string
-	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
+	err = ix.q.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
 		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -877,13 +898,22 @@ func (ix *Index) Origin(path string) agentlsp.Origin {
 	if withinDir(ix.stubsDir, path) {
 		return agentlsp.OriginStd
 	}
-	if rel, err := filepath.Rel(ix.root, path); err == nil && filepath.IsLocal(rel) {
-		if ix.isVendor(filepath.ToSlash(rel)) {
+	if rel, ok := ix.rel(path); ok {
+		if ix.isVendor(rel) {
 			return agentlsp.OriginVendor
 		}
 		return agentlsp.OriginRoot
 	}
 	return agentlsp.OriginModule
+}
+
+// rel is path relative to the root with forward slashes, or false when path is not under the root.
+func (ix *Index) rel(path string) (string, bool) {
+	r, err := filepath.Rel(ix.root, path)
+	if err != nil || !filepath.IsLocal(r) {
+		return "", false
+	}
+	return filepath.ToSlash(r), true
 }
 
 // path is the absolute path of the file p of the root.
