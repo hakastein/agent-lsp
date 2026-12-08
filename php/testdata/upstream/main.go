@@ -16,7 +16,7 @@ import (
 func main() {
 	line, _ := strconv.Atoi(os.Args[3])
 	column, _ := strconv.Atoi(os.Args[4])
-	ix, err := php.Open(os.Args[1], nil, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })
+	ix, err := php.Open(os.Args[1], php.Options{}, func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -53,14 +53,14 @@ func cacheAt(t *testing.T, home string) {
 // the test ends.
 func tryOpen(t *testing.T, root string) (*php.Index, string, error) {
 	t.Helper()
-	return tryOpenWith(t, root, nil)
+	return tryOpenWith(t, root, php.Options{})
 }
 
-// tryOpenWith opens the index of root with extra ignore lines and returns it with the diagnostic lines Open wrote.
-func tryOpenWith(t *testing.T, root string, ignore []string) (*php.Index, string, error) {
+// tryOpenWith opens the index of root with opts and returns it with the diagnostic lines Open wrote.
+func tryOpenWith(t *testing.T, root string, opts php.Options) (*php.Index, string, error) {
 	t.Helper()
 	var log strings.Builder
-	ix, err := php.Open(root, ignore, func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) })
+	ix, err := php.Open(root, opts, func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) })
 	if err == nil {
 		t.Cleanup(func() { require.NoError(t, ix.Close()) })
 	}
@@ -76,9 +76,9 @@ func open(t *testing.T, root string) (*php.Index, string) {
 }
 
 // openWith is tryOpenWith of an index that must open.
-func openWith(t *testing.T, root string, ignore []string) (*php.Index, string) {
+func openWith(t *testing.T, root string, opts php.Options) (*php.Index, string) {
 	t.Helper()
-	ix, log, err := tryOpenWith(t, root, ignore)
+	ix, log, err := tryOpenWith(t, root, opts)
 	require.NoError(t, err)
 	return ix, log
 }
