@@ -29,12 +29,34 @@ var reserved = map[string]map[string]bool{
 	functionRef: {},
 }
 
-// The keys of declared names. PHP compares names of classes, functions and methods case-insensitively; a constant
-// by its namespace case-insensitively and by its name case-sensitively. Each key starts with a letter of its kind
+// Fold is s with the bytes A–Z in lower case and every other byte as it is: PHP compares the names of classes,
+// functions, methods, namespaces and keywords so (zend_str_tolower), and git the names of config sections and keys.
+func Fold(s string) string {
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b >= 'A' && b <= 'Z' {
+			var out strings.Builder
+			out.Grow(len(s))
+			out.WriteString(s[:i])
+			out.WriteByte(b + ('a' - 'A'))
+			for j := i + 1; j < len(s); j++ {
+				c := s[j]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				out.WriteByte(c)
+			}
+			return out.String()
+		}
+	}
+	return s
+}
+
+// The keys of declared names. PHP compares names of classes, functions and methods ASCII case-insensitively; a constant
+// by its namespace ASCII case-insensitively and by its name case-sensitively. Each key starts with a letter of its kind
 // and a colon; Qualified drops them. The keys of members are those of MemberKey.
 
-func classKey(fqn string) string    { return "c:" + strings.ToLower(fqn) }
-func functionKey(fqn string) string { return "f:" + strings.ToLower(fqn) }
+func classKey(fqn string) string    { return "c:" + Fold(fqn) }
+func functionKey(fqn string) string { return "f:" + Fold(fqn) }
 
 // anonClassKey is the synthetic key of an anonymous class at byte offset in a file tagged by fileTag. The leading
 // `~` cannot start a PHP identifier and is not a separator in receiver or member encodings.
@@ -59,7 +81,7 @@ func IsAnonKey(key string) bool {
 
 func constKey(fqn string) string {
 	i := strings.LastIndex(fqn, `\`)
-	return "k:" + strings.ToLower(fqn[:i+1]) + fqn[i+1:]
+	return "k:" + Fold(fqn[:i+1]) + fqn[i+1:]
 }
 
 // Qualified is the qualified name of a key: `Ns\Class`, `Ns\Class::method`, `Ns\func`, `Ns\CONST` or
@@ -90,7 +112,7 @@ func ReplaceKeyName(key, newName string) string {
 	if prefix == "k:" {
 		return prefix + ns + newName
 	}
-	return prefix + ns + strings.ToLower(newName)
+	return prefix + ns + Fold(newName)
 }
 
 // ImportKindForKey returns the `use` import kind ("", "function", "const") for a non-member key.
@@ -110,14 +132,14 @@ func ImportAliasForKey(key, alias string) string {
 	if IsConstKey(key) {
 		return alias
 	}
-	return strings.ToLower(alias)
+	return Fold(alias)
 }
 
 func aliasNorm(kind, alias string) string {
 	if kind == constRef {
 		return alias
 	}
-	return strings.ToLower(alias)
+	return Fold(alias)
 }
 
 func keyOf(kind, fqn string) string {
@@ -760,7 +782,7 @@ func (c *collector) lastPartRange(parts []ast.Vertex, full *position.Position) R
 // useKind is the kind of names a use statement of type typ imports: `use function`, `use const` or classes.
 func useKind(typ ast.Vertex) string {
 	if id, ok := typ.(*ast.Identifier); ok {
-		return strings.ToLower(string(id.Value))
+		return Fold(string(id.Value))
 	}
 	return classRef
 }
@@ -801,7 +823,7 @@ func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string
 			single = string(part.Value)
 		}
 	}
-	if reserved[kind][strings.ToLower(single)] {
+	if reserved[kind][Fold(single)] {
 		return "", "", false, false
 	}
 	fqn, err := c.ns.ResolveName(n, kind)

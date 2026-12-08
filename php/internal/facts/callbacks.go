@@ -202,7 +202,7 @@ func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped 
 				walk(t)
 			}
 		case *ast.Identifier:
-			switch strings.ToLower(string(n.Value)) {
+			switch Fold(string(n.Value)) {
 			case "callable":
 				hasCallable = true
 			case "string":
@@ -215,7 +215,7 @@ func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped 
 		case *ast.Name:
 			if len(n.Parts) == 1 {
 				if part, ok := n.Parts[0].(*ast.NamePart); ok {
-					switch strings.ToLower(string(part.Value)) {
+					switch Fold(string(part.Value)) {
 					case "callable":
 						hasCallable = true
 					case "string":
@@ -243,7 +243,7 @@ func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainA
 			plainArr = true
 			continue
 		}
-		lower := strings.ToLower(t)
+		lower := Fold(t)
 		if lower == "callable" || strings.HasPrefix(lower, "callable(") {
 			hasCallable = true
 			continue
@@ -340,7 +340,7 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 		return
 	}
 	if classRaw, constRaw, hasSep := strings.Cut(raw, "::"); hasSep {
-		if !identifier.MatchString(constRaw) || strings.EqualFold(constRaw, "class") {
+		if !identifier.MatchString(constRaw) || Fold(constRaw) == "class" {
 			return
 		}
 		cls, selfRel := c.stringClassKey(classRaw, s.Position)
@@ -365,7 +365,7 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 		}
 		c.sites = append(c.sites, site{
 			kind: MemberConst, name: constRaw,
-			r:      recv{classes: []string{selfRel}, caller: caller, parent: strings.EqualFold(unescapeClassString(classRaw), "parent")},
+			r:      recv{classes: []string{selfRel}, caller: caller, parent: Fold(unescapeClassString(classRaw)) == "parent"},
 			caller: caller, staticAccess: true, at: constRange,
 		})
 		return
@@ -374,7 +374,7 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 	if !qualifiedIdent.MatchString(clean) {
 		return
 	}
-	if !strings.Contains(clean, `\`) && reserved[constRef][strings.ToLower(clean)] {
+	if !strings.Contains(clean, `\`) && reserved[constRef][Fold(clean)] {
 		return
 	}
 	c.links = append(c.links, Link{
@@ -458,7 +458,7 @@ func boolLiteral(e ast.Vertex) (val, ok bool) {
 	if !ok {
 		return false, false
 	}
-	switch strings.ToLower(string(part.Value)) {
+	switch Fold(string(part.Value)) {
 	case "true":
 		return true, true
 	case "false":
@@ -635,7 +635,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			return
 		}
 		isClassConst := false
-		if cc, ok := first.(*ast.ExprClassConstFetch); ok && strings.EqualFold(identName(cc.Const), "class") {
+		if cc, ok := first.(*ast.ExprClassConstFetch); ok && Fold(identName(cc.Const)) == "class" {
 			isClassConst = true
 		}
 		c.cands = append(c.cands, rawCandidate{
@@ -672,7 +672,7 @@ func (c *collector) stringClassKey(raw string, p *position.Position) (cls, selfR
 		return "", ""
 	}
 	if !strings.Contains(clean, `\`) {
-		switch lower := strings.ToLower(clean); {
+		switch lower := Fold(clean); {
 		case lower == "self" || lower == "static":
 			if p != nil {
 				return "", c.classKeyAt(p.StartPos)

@@ -351,7 +351,7 @@ func (r *resolver) member(class, kind, name, caller string, viaExtends, objAcces
 // first. A private member reached while climbing `extends` is visible only when caller is its declaring class-like;
 // otherwise lookup skips it and continues.
 func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, objAccess bool, seen map[string]bool) (key, owner string) {
-	visit := class + "\x00" + strings.ToLower(name)
+	visit := class + "\x00" + facts.Fold(name)
 	if seen[visit] {
 		return "", ""
 	}
@@ -428,7 +428,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 		return ""
 	}
 	rels := info.rels
-	lname := strings.ToLower(name)
+	lname := facts.Fold(name)
 	fallback := ""
 	take := func(key string) bool {
 		if key == "" {
@@ -872,7 +872,7 @@ func (r *resolver) implementations(key string) []agentlsp.Location {
 // in subtypes of its class-like.
 func (r *resolver) methodNames(key string) []string {
 	_, class, name := facts.SplitMemberKey(key)
-	lname := strings.ToLower(name)
+	lname := facts.Fold(name)
 	names := []string{lname}
 	for _, sub := range r.subtypes(class, "", false) {
 		for _, rel := range r.rels(sub) {
@@ -936,7 +936,7 @@ func (r *resolver) linkUses(key string) []useSite {
 // memberUses returns the member accesses under the root that resolve to the member with key.
 func (r *resolver) memberUses(key string, includeAliases bool) []useSite {
 	kind, _, name := facts.SplitMemberKey(key)
-	lnames := []string{strings.ToLower(name)}
+	lnames := []string{facts.Fold(name)}
 	if includeAliases && kind == facts.MemberMethod {
 		lnames = r.methodNames(key)
 	}
@@ -1047,7 +1047,7 @@ func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 		if includeAliases {
 			filters = r.methodNames(key)
 		} else {
-			filters = []string{strings.ToLower(name)}
+			filters = []string{facts.Fold(name)}
 		}
 		checkTargets = true
 	default:

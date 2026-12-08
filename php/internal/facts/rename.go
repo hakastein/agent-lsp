@@ -52,7 +52,7 @@ func ValidIdent(name string) bool {
 
 // ReservedForKind reports whether name is reserved in PHP for declarations of kind.
 func ReservedForKind(kind agentlsp.Kind, name string) bool {
-	lower := strings.ToLower(name)
+	lower := Fold(name)
 	switch kind {
 	case agentlsp.KindClass, agentlsp.KindInterface, agentlsp.KindTrait, agentlsp.KindEnum:
 		return hardKeywords[lower] || reserved[classRef][lower]
@@ -163,7 +163,7 @@ func PromotedParamEdits(src []byte, propPos Position, newName string) ([]Range, 
 	var param paramInfo
 	found := false
 	for _, s := range vf.scopes {
-		if s.kind != varScopeMethod || !strings.EqualFold(s.declName, "__construct") {
+		if s.kind != varScopeMethod || Fold(s.declName) != "__construct" {
 			continue
 		}
 		for _, p := range s.params {
@@ -788,14 +788,14 @@ func (w *paramBodyWalker) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	if !ok {
 		return
 	}
-	switch strings.ToLower(string(part.Value)) {
+	switch fn := Fold(string(part.Value)); fn {
 	case "extract":
 		w.addDynamic(n, "extract")
 	case "get_defined_vars":
 		w.addDynamic(n, "get_defined_vars")
 	case "parse_str", "mb_parse_str":
 		if len(n.Args) < 2 || spreads(n.Args) {
-			w.addDynamic(n, strings.ToLower(string(part.Value)))
+			w.addDynamic(n, fn)
 		}
 	case "compact":
 		for _, a := range n.Args {

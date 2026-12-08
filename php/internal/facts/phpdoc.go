@@ -213,7 +213,7 @@ func (c *collector) docTypes(text string, at int) []string {
 }
 
 func (c *collector) resolveDocValueType(raw string, at int) string {
-	lower := strings.ToLower(raw)
+	lower := Fold(raw)
 	if lower == "$this" || lower == "static" {
 		return Static
 	}
@@ -371,7 +371,7 @@ func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
 func (c *collector) docStaticRecv(class string, at int) recv {
 	caller := c.classKeyAt(at)
 	if !strings.Contains(class, `\`) {
-		switch strings.ToLower(class) {
+		switch Fold(class) {
 		case "self", "static":
 			return recv{classes: classList(caller), caller: caller}
 		case "parent":
@@ -708,7 +708,7 @@ func skipQuoted(doc string, i, limit int) int {
 }
 
 func isThisPrefix(doc string, i, limit int) bool {
-	if i+5 > limit || !strings.EqualFold(doc[i:i+5], "$this") {
+	if i+5 > limit || Fold(doc[i:i+5]) != "$this" {
 		return false
 	}
 	return i+5 == limit || !isIdentChar(doc[i+5])
@@ -771,7 +771,7 @@ func scanTemplateEnd(doc string, start, limit int) int {
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
-	if kw, after := scanIdentAt(doc, i, limit); (strings.EqualFold(kw, "of") || strings.EqualFold(kw, "as")) &&
+	if kw, after := scanIdentAt(doc, i, limit); (Fold(kw) == "of" || Fold(kw) == "as") &&
 		after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 		for after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 			after++
@@ -796,7 +796,7 @@ func parseDocTemplateBounds(doc string, start, limit int, templates map[string]b
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
-	if kw, after := scanIdentAt(doc, i, limit); (strings.EqualFold(kw, "of") || strings.EqualFold(kw, "as")) &&
+	if kw, after := scanIdentAt(doc, i, limit); (Fold(kw) == "of" || Fold(kw) == "as") &&
 		after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 		for after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 			after++
@@ -887,7 +887,7 @@ func parseImportTypeAlias(doc string, start, limit int) string {
 		i++
 	}
 	kw, i := scanIdentAt(doc, i, limit)
-	if !strings.EqualFold(kw, "from") {
+	if Fold(kw) != "from" {
 		return ""
 	}
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
@@ -897,7 +897,7 @@ func parseImportTypeAlias(doc string, start, limit int) string {
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
 	}
-	if asKw, after := scanIdentAt(doc, i, limit); strings.EqualFold(asKw, "as") {
+	if asKw, after := scanIdentAt(doc, i, limit); Fold(asKw) == "as" {
 		for after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 			after++
 		}
@@ -918,7 +918,7 @@ func parseDocImportType(doc string, start, limit int, templates map[string]bool,
 		i++
 	}
 	kw, i := scanIdentAt(doc, i, limit)
-	if !strings.EqualFold(kw, "from") {
+	if Fold(kw) != "from" {
 		return
 	}
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
@@ -944,7 +944,7 @@ func parseDocMethod(doc string, start, limit int, templates map[string]bool, emi
 		i++
 	}
 	// Optional leading `static` modifier (not when part of `static|...` or `static&...`).
-	if kw, after := scanIdentAt(doc, i, limit); strings.EqualFold(kw, "static") &&
+	if kw, after := scanIdentAt(doc, i, limit); Fold(kw) == "static" &&
 		after < limit && (doc[after] == ' ' || doc[after] == '\t') {
 		k := after
 		for k < limit && (doc[k] == ' ' || doc[k] == '\t') {
@@ -1079,7 +1079,7 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 		return
 	}
 	tok := doc[start:end]
-	if strings.Contains(tok, "://") || strings.HasPrefix(strings.ToLower(tok), "mailto:") {
+	if strings.Contains(tok, "://") || strings.HasPrefix(Fold(tok), "mailto:") {
 		return
 	}
 	if sep := strings.Index(tok, "::"); sep >= 0 {
@@ -1088,7 +1088,7 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 		if classPart == "" || memberPart == "" || strings.Contains(memberPart, "::") {
 			return
 		}
-		lowerClass := strings.ToLower(classPart)
+		lowerClass := Fold(classPart)
 		isRelativeClass := lowerClass == "self" || lowerClass == "static" || lowerClass == "parent"
 		if !isRelativeClass {
 			if !isDocClassLink(classPart, templates) {
@@ -1109,7 +1109,7 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 				emit(docRef{kind: MemberProperty, name: mName, class: classPart, start: mOff + 1, end: mOff + 1 + len(mName)})
 			}
 		default:
-			if isPHPIdent(memberPart) && !strings.EqualFold(memberPart, "class") {
+			if isPHPIdent(memberPart) && Fold(memberPart) != "class" {
 				emit(docRef{kind: MemberConst, name: memberPart, class: classPart, start: mOff, end: mOff + len(memberPart)})
 			}
 		}
@@ -1134,7 +1134,7 @@ func isDocClassLink(raw string, templates map[string]bool) bool {
 		return false
 	}
 	if !strings.Contains(raw, `\`) {
-		if docBuiltinTypes[strings.ToLower(raw)] || templates[raw] {
+		if docBuiltinTypes[Fold(raw)] || templates[raw] {
 			return false
 		}
 	}
@@ -1220,11 +1220,11 @@ func (p *docTypeParser) parseConditional() {
 	p.parseUnion()
 	p.skipWS()
 	saved := p.pos
-	if kw, after := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(kw, "is") &&
+	if kw, after := scanIdentAt(p.doc, p.pos, p.end); Fold(kw) == "is" &&
 		after < p.end && isWS(p.doc[after]) {
 		p.pos = after
 		p.skipWS()
-		if notKw, afterNot := scanIdentAt(p.doc, p.pos, p.end); strings.EqualFold(notKw, "not") &&
+		if notKw, afterNot := scanIdentAt(p.doc, p.pos, p.end); Fold(notKw) == "not" &&
 			afterNot < p.end && isWS(p.doc[afterNot]) {
 			p.pos = afterNot
 		}
@@ -1347,7 +1347,7 @@ func (p *docTypeParser) parsePrimary() bool {
 		}
 		nameEnd := p.pos
 		raw := p.doc[nameStart:nameEnd]
-		lower := strings.ToLower(raw)
+		lower := Fold(raw)
 
 		// Class constant fetch: `Foo::CONST`, `Foo::class`, `Foo::PREFIX_*`.
 		if p.pos+2 <= p.end && p.doc[p.pos:p.pos+2] == "::" {
@@ -1362,7 +1362,7 @@ func (p *docTypeParser) parsePrimary() bool {
 				p.emit(docRef{kind: classRef, name: raw, start: nameStart, end: nameEnd})
 			}
 			if (isRelative || isDocClassLink(raw, p.templates)) &&
-				isPHPIdent(constName) && !strings.EqualFold(constName, "class") && p.emit != nil {
+				isPHPIdent(constName) && Fold(constName) != "class" && p.emit != nil {
 				p.emit(docRef{kind: MemberConst, name: constName, class: raw, start: cStart, end: p.pos})
 			}
 			return false
@@ -1534,7 +1534,7 @@ func parseGenericArgs(doc string, start, end int, baseLower string, templates ma
 			continue
 		}
 		// Optional call-site variance keyword (`covariant Foo`, `contravariant Bar`).
-		if kw, after := scanIdentAt(doc, p.pos, it.end); (strings.EqualFold(kw, "covariant") || strings.EqualFold(kw, "contravariant")) &&
+		if kw, after := scanIdentAt(doc, p.pos, it.end); (Fold(kw) == "covariant" || Fold(kw) == "contravariant") &&
 			after < it.end && isWS(doc[after]) {
 			p.pos = after
 			p.skipWS()
@@ -1554,7 +1554,7 @@ func parseGenericArgs(doc string, start, end int, baseLower string, templates ma
 			if tName, after := scanIdentAt(doc, p.pos, it.end); tName != "" {
 				q := docTypeParser{doc: doc, pos: after, end: it.end}
 				q.skipWS()
-				if ofKw, afterOf := scanIdentAt(doc, q.pos, it.end); (strings.EqualFold(ofKw, "of") || strings.EqualFold(ofKw, "as")) &&
+				if ofKw, afterOf := scanIdentAt(doc, q.pos, it.end); (Fold(ofKw) == "of" || Fold(ofKw) == "as") &&
 					afterOf < it.end && isWS(doc[afterOf]) {
 					scope = cloneSet(scope, tName)
 					walkDocType(doc, afterOf, it.end, scope, emit)
@@ -1772,7 +1772,7 @@ func isValidDocName(raw string) bool {
 			return false
 		}
 	}
-	if !strings.HasPrefix(raw, `\`) && len(segs) == 1 && strings.EqualFold(segs[0], "namespace") {
+	if !strings.HasPrefix(raw, `\`) && len(segs) == 1 && Fold(segs[0]) == "namespace" {
 		return false
 	}
 	return true
@@ -1783,7 +1783,7 @@ func docNameVertex(raw string) ast.Vertex {
 	trimmed := strings.TrimPrefix(raw, `\`)
 	segs := strings.Split(trimmed, `\`)
 	relative := false
-	if !fullyQualified && len(segs) > 1 && strings.EqualFold(segs[0], "namespace") {
+	if !fullyQualified && len(segs) > 1 && Fold(segs[0]) == "namespace" {
 		relative = true
 		segs = segs[1:]
 	}

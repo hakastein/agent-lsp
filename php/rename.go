@@ -246,7 +246,7 @@ func (ix *Index) checkTopLevelLinkConflicts(r *resolver, oldKey, oldName, newNam
 			declRows, err := ix.db.Query(`SELECT kind, name, sl, sc FROM php2_decls
 				WHERE facts = ?1 AND ns = ?2 AND lname = ?3
 				AND kind IN ('class', 'interface', 'trait', 'enum') AND key != ?4 LIMIT 1`,
-				factsID, ns, strings.ToLower(newName), oldKey)
+				factsID, ns, facts.Fold(newName), oldKey)
 			var dKind, dName string
 			var sl, sc int
 			found := false
@@ -362,7 +362,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		}
 	}
 
-	sameKey := kind == facts.MemberMethod && strings.EqualFold(oldName, name) || kind != facts.MemberMethod && oldName == name
+	sameKey := kind == facts.MemberMethod && facts.Fold(oldName) == facts.Fold(name) || kind != facts.MemberMethod && oldName == name
 	if !sameKey {
 		if err := ix.checkMemberConflicts(r, familyKeys, aliasOwners, kind, oldName, name); err != nil {
 			return nil, err
@@ -422,7 +422,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		}
 	}
 
-	lold := strings.ToLower(oldName)
+	lold := facts.Fold(oldName)
 	for _, owner := range aliasOwners {
 		rows, err := ix.db.Query(`SELECT f.path, t.sl, t.sc, t.el, t.ec FROM php2_trait_aliases t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
@@ -560,7 +560,7 @@ func (r *resolver) ancestors(cls string) []string {
 }
 
 func (r *resolver) hasTraitAliasNamed(cls, name string) bool {
-	lname := strings.ToLower(name)
+	lname := facts.Fold(name)
 	for _, rel := range r.rels(cls) {
 		if rel.Kind != facts.RelTraitAlias {
 			continue
@@ -594,7 +594,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		err := ix.db.QueryRow(`SELECT f.path, t.sl, t.sc FROM php2_trait_aliases t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE t.class = ?1 AND t.lalias = ?2 AND x.salt = ?3 AND f.root IN (?4, ?5) LIMIT 1`,
-			cls, strings.ToLower(newName), ix.salt, ix.root, ix.stubs).Scan(&p, &sl, &sc)
+			cls, facts.Fold(newName), ix.salt, ix.root, ix.stubs).Scan(&p, &sl, &sc)
 		if err == nil {
 			return fmt.Errorf("would conflict with trait alias %s at %s:%d:%d", newName, ix.path(p), sl, sc)
 		}
@@ -732,7 +732,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 	var owners []string
 	var aliasName string
 	for _, s := range sites {
-		if strings.EqualFold(s.name, origName) {
+		if facts.Fold(s.name) == facts.Fold(origName) {
 			continue
 		}
 		rec := facts.ParseReceiver(s.receiver)
@@ -743,7 +743,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 				continue
 			}
 			_, _, targetName := facts.SplitMemberKey(mKey)
-			if strings.EqualFold(targetName, s.name) {
+			if facts.Fold(targetName) == facts.Fold(s.name) {
 				continue
 			}
 			for _, ao := range r.findAliasOwners(owner, s.name) {
@@ -794,7 +794,7 @@ func (r *resolver) usesTraitAlias(rawReceiver, ownerClass, aliasName string) boo
 			continue
 		}
 		_, _, targetName := facts.SplitMemberKey(mKey)
-		if strings.EqualFold(targetName, aliasName) {
+		if facts.Fold(targetName) == facts.Fold(aliasName) {
 			continue
 		}
 		if slices.Contains(r.findAliasOwners(owner, aliasName), ownerClass) {
@@ -857,7 +857,7 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 // traitAliasUses returns member accesses and callback arguments calling method oldName through any trait alias in
 // aliasOwners.
 func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentlsp.Location {
-	lold := strings.ToLower(oldName)
+	lold := facts.Fold(oldName)
 	var out []agentlsp.Location
 	matchesOwner := func(receiver string) bool {
 		for _, owner := range aliasOwners {
@@ -1263,7 +1263,7 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name string, varFiles map[string]*facts.VarFile) ([]agentlsp.Edit, error) {
 	_, _, methodName := facts.SplitMemberKey(mKey)
 	var familyKeys []string
-	if strings.EqualFold(methodName, "__construct") {
+	if facts.Fold(methodName) == "__construct" {
 		familyKeys = r.ctorFamily(mKey)
 	} else {
 		familyKeys, _ = r.memberFamily([]string{mKey}, nil, facts.MemberMethod, methodName)

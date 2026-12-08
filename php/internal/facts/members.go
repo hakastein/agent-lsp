@@ -51,7 +51,7 @@ const (
 // TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original
 // method name (lower case). ParseTraitAlias decodes it.
 func TraitAlias(alias, trait, orig string) string {
-	alias, orig = strings.ToLower(alias), strings.ToLower(orig)
+	alias, orig = Fold(alias), Fold(orig)
 	if trait == "" {
 		return alias + "=" + orig
 	}
@@ -271,7 +271,7 @@ func ParseReceiver(s string) Receiver {
 			if kind, name, ok := strings.Cut(st, ":"); ok {
 				static := kind == "M" || kind == "P" || kind == "Q"
 				if static {
-					kind = strings.ToLower(kind)
+					kind = Fold(kind)
 				}
 				r.Steps = append(r.Steps, Step{Kind: kind, Name: name, Static: static})
 			}
@@ -377,10 +377,10 @@ const (
 )
 
 // MemberKey is the key of the member of the kind with the name in the class-like with the key class. PHP compares
-// names of methods case-insensitively, names of properties and constants case-sensitively.
+// names of methods ASCII case-insensitively, names of properties and constants case-sensitively.
 func MemberKey(kind, class, name string) string {
 	if kind == MemberMethod {
-		name = strings.ToLower(name)
+		name = Fold(name)
 	}
 	return kind + ":" + class[2:] + "::" + name
 }
@@ -428,7 +428,7 @@ func (r recv) step(kind, name string, static bool) recv {
 		return recv{}
 	}
 	if kind == MemberMethod {
-		name = strings.ToLower(name)
+		name = Fold(name)
 	}
 	r.steps = append(slices.Clone(r.steps), Step{Kind: kind, Name: name, Static: static})
 	return r
@@ -463,7 +463,7 @@ func staticPropName(v ast.Vertex) string {
 
 func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess bool) {
 	name := identName(id)
-	if name == "" || kind == MemberConst && strings.EqualFold(name, "class") {
+	if name == "" || kind == MemberConst && Fold(name) == "class" {
 		return
 	}
 	p := id.GetPosition()
@@ -480,7 +480,7 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 		return
 	}
 	if name := identName(n.Method); name != "" && r.known() {
-		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		callee := rawCallee{r: r, method: Fold(name)}
 		caller := ""
 		if n.Position != nil {
 			caller = c.classKeyAt(n.Position.StartPos)
@@ -500,7 +500,7 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 		return
 	}
 	if name := identName(n.Method); name != "" && r.known() {
-		callee := rawCallee{r: r, method: strings.ToLower(name)}
+		callee := rawCallee{r: r, method: Fold(name)}
 		caller := ""
 		if n.Position != nil {
 			caller = c.classKeyAt(n.Position.StartPos)
@@ -528,7 +528,7 @@ func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 		return
 	}
 	if name := identName(n.Call); name != "" && r.known() {
-		callee := rawCallee{r: r, method: strings.ToLower(name), static: true}
+		callee := rawCallee{r: r, method: Fold(name), static: true}
 		caller := ""
 		if n.Position != nil {
 			caller = c.classKeyAt(n.Position.StartPos)
@@ -615,7 +615,7 @@ func (c *collector) recv(e ast.Vertex) recv {
 		return c.staticRecv(n.Class, n.Position).step(MemberProperty, staticPropName(n.Prop), true)
 	case *ast.ExprClassConstFetch:
 		name := identName(n.Const)
-		if name != "" && !strings.EqualFold(name, "class") {
+		if name != "" && Fold(name) != "class" {
 			return c.staticRecv(n.Class, n.Position).step(MemberConst, name, true)
 		}
 	}
@@ -641,14 +641,14 @@ func isParentName(v ast.Vertex) bool {
 		return false
 	}
 	part, ok := nm.Parts[0].(*ast.NamePart)
-	return ok && strings.EqualFold(string(part.Value), "parent")
+	return ok && Fold(string(part.Value)) == "parent"
 }
 
 // classOrRecv is the receiver of a class name string, `Foo::class`, or an object expression.
 func (c *collector) classOrRecv(e ast.Vertex) recv {
 	switch n := unbracket(e).(type) {
 	case *ast.ExprClassConstFetch:
-		if strings.EqualFold(identName(n.Const), "class") {
+		if Fold(identName(n.Const)) == "class" {
 			return c.staticRecv(n.Class, n.Position)
 		}
 	case *ast.ScalarString:
@@ -680,7 +680,7 @@ func (c *collector) classKeyOf(name ast.Vertex, p *position.Position) string {
 		parts = n.Parts
 	case *ast.NameFullyQualified, *ast.NameRelative:
 	case *ast.Identifier: // `static` in `static::` and `new static`
-		if strings.EqualFold(string(n.Value), "static") {
+		if Fold(string(n.Value)) == "static" {
 			return c.classKeyAt(p.StartPos)
 		}
 		return ""
@@ -692,7 +692,7 @@ func (c *collector) classKeyOf(name ast.Vertex, p *position.Position) string {
 		if part == nil {
 			return ""
 		}
-		switch single := strings.ToLower(string(part.Value)); {
+		switch single := Fold(string(part.Value)); {
 		case single == "self" || single == "static":
 			return c.classKeyAt(p.StartPos)
 		case single == "parent":
@@ -778,12 +778,12 @@ func nativeAllowsAnyClass(v ast.Vertex) bool {
 			}
 		}
 	case *ast.Identifier:
-		s := strings.ToLower(string(n.Value))
+		s := Fold(string(n.Value))
 		return s == "mixed" || s == "object"
 	case *ast.Name:
 		if len(n.Parts) == 1 {
 			if part, ok := n.Parts[0].(*ast.NamePart); ok {
-				s := strings.ToLower(string(part.Value))
+				s := Fold(string(part.Value))
 				return s == "mixed" || s == "object"
 			}
 		}
@@ -854,7 +854,7 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 		slices.Sort(parts)
 		return []string{strings.Join(parts, "&")}
 	case *ast.Identifier: // `static`, `self`, `iterable`, `callable`
-		switch strings.ToLower(string(n.Value)) {
+		switch Fold(string(n.Value)) {
 		case "static":
 			return []string{Static}
 		case "self":
@@ -869,7 +869,7 @@ func (c *collector) nativeTypes(v ast.Vertex, at int) []string {
 	case *ast.Name:
 		if len(n.Parts) == 1 {
 			if part, ok := n.Parts[0].(*ast.NamePart); ok {
-				switch strings.ToLower(string(part.Value)) {
+				switch Fold(string(part.Value)) {
 				case "static":
 					return []string{Static}
 				case "self":

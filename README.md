@@ -214,11 +214,12 @@ from the repository top down to `root`.
   extend, implement or use it, also through others; for a member, the concrete (non-abstract) members of the same kind
   and name through which those class-likes implement or override it (declared directly, brought in from traits or
   inherited from a parent class). Places that cannot be resolved are not returned.
-- `Symbols` takes a bare name (`Cart`, `add`), a name in its class (`Cart::add`) or in its namespace (`Shop\Cart`,
-  `\Shop\Cart::add`); a bare name matches the last segment of every qualified name. Names compare as PHP compares
-  them: case-insensitively but for constants and properties. It searches the root, `vendor/` and the stubs (Go
-  searches the code of the root only); the declarations of the root come first, then those of `vendor/`, then those
-  of the stubs.
+- `Symbols` takes a bare name (`Cart`, `add`), a name in its class (`Cart::add`), a name in its namespace
+  (`Shop\Cart`, `Shop\Cart::add`), or a name with a leading `\` (`\Cart`, `\Shop\Cart`, `\Shop\Cart::add`), which
+  matches only declarations with that full qualified name from the root; without a leading `\`, a name matches the end
+  of a qualified name at a `\` or `::` boundary. Names compare as PHP compares them: ASCII case-insensitively (`A–Z`
+  only) but for constants and properties. It searches the root, `vendor/` and the stubs (Go searches the code of the
+  root only); the declarations of the root come first, then those of `vendor/`, then those of the stubs.
 - `Outline` lists the declarations of a file of the root in the order of their ranges.
 - `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration
   (`"module"` for a path outside the root and the stubs), for the locations of `References` too. The file need not exist.
