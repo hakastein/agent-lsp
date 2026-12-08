@@ -67,3 +67,22 @@ func TestUnreadableGitRuleFileFailsOpen(t *testing.T) {
 		})
 	}
 }
+
+func TestUnsearchableComposerDirFailsOpen(t *testing.T) {
+	skipAsRoot(t, true)
+	cache(t)
+	root := filepath.Join(t.TempDir(), "root")
+	writeTree(t, root, map[string]string{
+		"composer.json":                 `{}`,
+		"tools/composer/installed.json": "{}\n",
+		"tools/Pkg.php":                 walkProbePHP,
+	})
+	composerDir := filepath.Join(root, "tools", "composer")
+	spoil, _ := chmod(t, composerDir, 0o600, 0o755)
+	spoil()
+
+	_, _, err := tryOpen(t, root)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), filepath.Join(composerDir, "installed.json")+": permission denied")
+}

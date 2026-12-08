@@ -207,10 +207,9 @@ from the repository top down to `root`.
   `composer.json`) and every walked directory under the root that contains a regular `composer/installed.json` file; a
   `vendor` path segment means nothing on its own. A non-nil `Options.Vendor` replaces the discovered directories (an
   empty slice disables vendor directories; an absolute path, `.`, or a path escaping the root fails `Open`). A
-  declaration holds its range from its first attribute, modifier
-  or keyword, its signature (the text up to the body of a class-like or a function, the whole text of a method without
-  a body, the first line of a constant or property) and its doc comment `/** … */` when it ends right before the
-  declaration.
+  declaration holds its range from its first attribute, modifier or keyword, its signature (the text up to the body of
+  a class-like or a function, the whole text of a method without a body, the first line of a constant or property) and
+  its doc comment `/** … */` when it ends right before the declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
   above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
   resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that
@@ -240,8 +239,7 @@ from the repository top down to `root`.
   adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. `Rename` writes
   nothing; edits come in file, line and column order without duplicates. It refuses declarations or uses in vendor code,
   in the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved
-  names, and name conflicts, each with the
-  location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  names, and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:

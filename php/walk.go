@@ -79,8 +79,14 @@ type walker struct {
 
 func (w *walker) walkDir(dir, rel string, segs []string, entries []fs.DirEntry, chain []string,
 	gitPatterns, gitReincludes []gitignore.Pattern, inVendor bool) error {
-	if rel != "" && hasComposerInstalled(dir, entries) {
-		w.vendors = append(w.vendors, rel)
+	if rel != "" {
+		ok, err := hasComposerInstalled(dir, entries)
+		if err != nil {
+			return err
+		}
+		if ok {
+			w.vendors = append(w.vendors, rel)
+		}
 	}
 	m := w.matcher(gitPatterns, gitReincludes, inVendor)
 	var gitM gitignore.Matcher
@@ -320,18 +326,36 @@ func hasEntry(entries []fs.DirEntry, name string) bool {
 	return false
 }
 
-func hasComposerInstalled(dir string, entries []fs.DirEntry) bool {
+func hasComposerInstalled(dir string, entries []fs.DirEntry) (bool, error) {
 	for _, e := range entries {
 		if e.Name() != "composer" {
 			continue
 		}
-		if !e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
-			return false
+		if !e.IsDir() {
+			if e.Type()&fs.ModeSymlink == 0 {
+				return false, nil
+			}
+			info, err := os.Stat(filepath.Join(dir, "composer"))
+			if broken(err) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if !info.IsDir() {
+				return false, nil
+			}
 		}
 		info, err := os.Stat(filepath.Join(dir, "composer", "installed.json"))
-		return err == nil && info.Mode().IsRegular()
+		if broken(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return info.Mode().IsRegular(), nil
 	}
-	return false
+	return false, nil
 }
 
 func withinDir(base, target string) bool {

@@ -16,11 +16,11 @@ import (
 // Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
 // Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. It refuses
 // declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`), invalid or reserved
-// names, top-level
-// variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`, `${…}`, `extract`,
-// `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name conflicts, each with
-// the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
-// where no symbol, variable or parameter is and its errors on a position are those of Definition.
+// names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`,
+// `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name
+// conflicts, each with the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported.
+// Its answer to a place where no symbol, variable or parameter is and its errors on a position are those of
+// Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {

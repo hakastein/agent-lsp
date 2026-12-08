@@ -1580,20 +1580,20 @@ func TestRenameVendorRules(t *testing.T) {
 			ix:   defaultIx,
 			at:   place{helpersFile, "shared_helper(): string"},
 			to:   "shared_helper_v2",
-			want: "shared_helper is used in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "Lib.php") + ":7:12",
+			want: "php: rename at " + filepath.Join(root, "src", "helpers.php") + ":8:10: shared_helper is used in vendor code at " + filepath.Join(root, "vendor", "acme", "lib", "src", "Lib.php") + ":7:12",
 		},
 		{
 			name: "function used in explicit vendor directory",
 			ix:   explicitIx,
 			at:   place{helpersFile, "render_input(string"},
 			to:   "render_text_input",
-			want: "render_input is used in vendor code at " + filepath.Join(root, "views", "partner", "vendor", "acme.html.php") + ":5:6",
+			want: "php: rename at " + filepath.Join(root, "src", "helpers.php") + ":3:10: render_input is used in vendor code at " + filepath.Join(root, "views", "partner", "vendor", "acme.html.php") + ":5:6",
 		},
 	}
 	for _, tt := range errTests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := tt.ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to)
-			assert.ErrorContains(t, err, tt.want)
+			assert.EqualError(t, err, tt.want)
 		})
 	}
 }
