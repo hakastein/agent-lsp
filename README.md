@@ -28,14 +28,14 @@ pos := agentlsp.Position{File: "/abs/path/cart/cart.go", Line: 12, Column: 9}
 decls, err := ix.Definition(pos)          // []agentlsp.Declaration
 syms, err := ix.Symbols("cart.Cart.Add")  // []agentlsp.Symbol
 refs, err := ix.References(pos)           // refs.Uses, refs.Implementations
-ren, err := ix.Rename(pos, "Put", agentlsp.RenameOptions{}) // ren.Edits, ren.Dynamic
+ren, err := ix.Rename(pos, "Put", agentlsp.RenameOptions{}) // ren.Edits, ren.Sums, ren.Dynamic
 ```
 
 | Method | Answer |
 |---|---|
 | `Definition(Position)` | the declarations of the symbol at the position |
 | `References(Position)` | its uses and implementations, in separate lists |
-| `Rename(Position, name, RenameOptions)` | the edits of every file and unresolved member accesses; writes nothing |
+| `Rename(Position, name, RenameOptions)` | the edits of every file, their content SHA-256 sums and unresolved member accesses; writes nothing |
 | `Symbols(name)` | the declarations with that qualified name |
 | `Outline(file)` | the symbols of a file |
 | `Origin(path)` | the `Origin` of the file at the absolute path; the file need not exist |
@@ -104,12 +104,15 @@ internal packages of gopls directly, with no LSP server ([`internal/gopls/FORK.m
   and in `x_windows.go`) is found this way only from a file every platform builds.
 - `Rename` gives the edits that rename the symbol in the packages of the root for all three platforms, joined as
   `References` joins its answers: an edit more than one platform makes is in the answer once. Edits come in the order
-  of files, lines and columns and include the name in doc comments. Renaming a method of an interface renames the
+  of files, lines and columns and include the name in doc comments. `Sums` holds, by `Edit.File`, the SHA-256 of the
+  snapshot content each edited file had when its edits were computed (`nil` when `Edits` is empty); every edit of a
+  file is computed from that content. Renaming a method of an interface renames the
   methods of the types the code converts to the interface, as gopls does; a type that implements the interface and is
   never converted to it keeps its method. Go resolves every place, so `Dynamic` is always empty and
   `RenameOptions.Dynamic` has no effect. `Rename` writes nothing.
 - `Rename` refuses with an error that names the place: a new name that conflicts with another symbol (the places
-  gopls reports, with full paths), a symbol declared outside the root (`std`, `module`, `vendor`; the place of the
+  gopls reports, with full paths), a file read with different content by two platforms (`changed while the platforms
+  read it`, naming the file), a symbol declared outside the root (`std`, `module`, `vendor`; the place of the
   declaration), a method of a type the code converts to the interface whose method is renamed, declared in a package
   that does not import the package of the interface (`time.Time` converted to an interface of the root, a type of the
   root converted to it only in a third package; the place of the method), a field or
@@ -243,9 +246,13 @@ from the repository top down to `root`.
   (unknown receiver, supertype without the member, `__call`, undeclared class; for private members, only inside the
   declaring class-like or classes using its trait). Callbacks, string-name calls, PHPDoc, trait adaptations and vendor
   code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic` too; name conflicts at
-  unknown receivers cannot be checked. `Rename` writes nothing; edits and `Dynamic` come in file, line and column order
-  without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or outside the root (naming the
-  origin in the error), magic methods (`__*`), invalid or reserved names, and name conflicts, each with the location;
+  unknown receivers cannot be checked. `Sums` holds, by `Edit.File`, the SHA-256 of each edited file's content at
+  `Open` (`nil` when `Edits` is empty; files of renamed `Dynamic` accesses enter `Sums` only with
+  `RenameOptions.Dynamic`); every edit of a file is computed from that content. `Rename` writes nothing; edits and
+  `Dynamic` come in file, line and column order without duplicates. It refuses declarations or uses in vendor code, in
+  the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names,
+  files changed since `Open` when re-read for variable, parameter or promoted-parameter renames (`file changed since
+  Open`, naming the file), and name conflicts, each with the location;
   renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves

@@ -214,7 +214,8 @@ func TestModuleOfGoWorkOutsideTheRoot(t *testing.T) {
 
 	assert.Equal(t, declarations(t, root, []decl{plus}), defs)
 	assert.Equal(t, agentlsp.References{Uses: locations(t, root, []place{call})}, refs)
-	assert.Equal(t, agentlsp.Renaming{Edits: renames(t, root, []place{{moneyGo, "Plus is"}, plus.name, call}, "Add")}, renaming)
+	wantEdits := renames(t, root, []place{{moneyGo, "Plus is"}, plus.name, call}, "Add")
+	assert.Equal(t, agentlsp.Renaming{Edits: wantEdits, Sums: editSums(t, wantEdits)}, renaming)
 	assert.Equal(t, symbols(t, root, []symbol{{"Plus", "method", "Amount", plus}}), syms)
 	assert.Equal(t, symbols(t, root, []symbol{{"Amount", "type", "", amount}, {"Plus", "method", "Amount", plus}}), outline)
 	assert.Equal(t, symbols(t, root, []symbol{{"Run", "func", "", decl{

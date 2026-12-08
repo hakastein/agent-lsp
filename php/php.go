@@ -194,7 +194,8 @@ type Options struct {
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
 	root     string
-	vendors  []string // vendor directories relative to root with forward slashes, cleaned
+	vendors  []string                     // vendor directories relative to root with forward slashes, cleaned
+	sums     map[string][sha256.Size]byte // root map at Open: path relative to root with forward slashes → sha256
 	db       *cachedb.DB
 	salt     []byte
 	stubs    string // the root of the stubs in php2_files
@@ -259,7 +260,7 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 }
 
 func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(string, ...any)) error {
-	n, parsed, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, logf)
+	n, parsed, _, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, false, logf)
 	if err != nil {
 		return err
 	}
@@ -271,10 +272,12 @@ func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(s
 	if opts.Vendor == nil {
 		ix.vendors = mergeVendors(vendorDir, installed)
 	}
-	n, parsed, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, logf)
+	var sums map[string][sha256.Size]byte
+	n, parsed, sums, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, true, logf)
 	if err != nil {
 		return err
 	}
+	ix.sums = sums
 	logf("php: root: %d files, %d parsed", n, parsed)
 	return nil
 }
@@ -347,12 +350,12 @@ type entry struct {
 }
 
 // index brings the rows of s.key in php2_files up to the files of s and stores the facts the cache does not hold,
-// in one transaction; it returns the number of files and of files parsed. A file that cannot be read fails it and
-// leaves the previous state.
-func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, err error) {
+// in one transaction; it returns the number of files, the number of files parsed, and (when keepSums is true) the
+// path → sha256 map of the indexed files. A file that cannot be read fails it and leaves the previous state.
+func (ix *Index) index(s source, keepSums bool, logf func(string, ...any)) (files, parsed int, sums map[string][sha256.Size]byte, err error) {
 	rows, err := ix.storedFiles(s.key)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	entries := make([]entry, len(s.paths))
 	var g errgroup.Group
@@ -366,20 +369,14 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 
 	tx, err := ix.db.Begin()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
-	defer func() {
-		if err != nil {
-			tx.Rollback()
-			return
-		}
-		err = tx.Commit()
-	}()
+	defer tx.Rollback()
 	now := time.Now().Unix()
 	for i, p := range s.paths {
 		e := &entries[i]
@@ -395,26 +392,43 @@ func (ix *Index) index(s source, logf func(string, ...any)) (files, parsed int, 
 		if e.facts != nil {
 			parsed++
 			if err := ix.storeFacts(tx, e.hash, *e.facts, now); err != nil {
-				return 0, 0, fmt.Errorf("%s: %w", p, err)
+				return 0, 0, nil, fmt.Errorf("%s: %w", p, err)
 			}
 		}
 		if e.write {
 			if _, err := tx.Exec(`INSERT OR REPLACE INTO php2_files (root, path, size, mtime, hash, used)
 				VALUES (?, ?, ?, ?, ?, ?)`, s.key, p, e.size, e.mtime, e.hash, now); err != nil {
-				return 0, 0, err
+				return 0, 0, nil, err
 			}
 			if _, err := tx.Exec(`UPDATE php2_facts SET used = ? WHERE hash = ? AND salt = ?`,
 				now, e.hash, ix.salt); err != nil {
-				return 0, 0, err
+				return 0, 0, nil, err
 			}
 		}
 	}
 	for p := range rows {
 		if _, err := tx.Exec(`DELETE FROM php2_files WHERE root = ? AND path = ?`, s.key, p); err != nil {
-			return 0, 0, err
+			return 0, 0, nil, err
 		}
 	}
-	return files, parsed, ix.touch(tx, s.key, now)
+	if err := ix.touch(tx, s.key, now); err != nil {
+		return 0, 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, nil, err
+	}
+	if keepSums {
+		sums = make(map[string][sha256.Size]byte, files)
+		for i, p := range s.paths {
+			if entries[i].skip {
+				continue
+			}
+			var sum [sha256.Size]byte
+			copy(sum[:], entries[i].hash)
+			sums[p] = sum
+		}
+	}
+	return files, parsed, sums, nil
 }
 
 // storedFiles is the rows of php2_files of root by path.
@@ -441,7 +455,7 @@ func (ix *Index) prepare(s source, p string, r stored, e *entry) error {
 	if e.size, e.mtime, err = s.stat(p); err != nil {
 		return err
 	}
-	if r.hash != nil && r.size == e.size && r.mtime == e.mtime && !r.missing {
+	if len(r.hash) == sha256.Size && r.size == e.size && r.mtime == e.mtime && !r.missing {
 		e.hash = r.hash
 		return nil
 	}
@@ -877,13 +891,22 @@ func (ix *Index) Origin(path string) agentlsp.Origin {
 	if withinDir(ix.stubsDir, path) {
 		return agentlsp.OriginStd
 	}
-	if rel, err := filepath.Rel(ix.root, path); err == nil && filepath.IsLocal(rel) {
-		if ix.isVendor(filepath.ToSlash(rel)) {
+	if rel, ok := ix.rel(path); ok {
+		if ix.isVendor(rel) {
 			return agentlsp.OriginVendor
 		}
 		return agentlsp.OriginRoot
 	}
 	return agentlsp.OriginModule
+}
+
+// rel is path relative to the root with forward slashes, or false when path is not under the root.
+func (ix *Index) rel(path string) (string, bool) {
+	r, err := filepath.Rel(ix.root, path)
+	if err != nil || !filepath.IsLocal(r) {
+		return "", false
+	}
+	return filepath.ToSlash(r), true
 }
 
 // path is the absolute path of the file p of the root.

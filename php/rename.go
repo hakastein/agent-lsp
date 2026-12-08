@@ -2,6 +2,7 @@ package php
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,21 +15,26 @@ import (
 )
 
 // Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
-// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. For a class-like
-// member, Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a
-// private member, only inside its declaring class-like or classes using its trait); with opts.Dynamic, Edits rename
-// them too. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`),
-// invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic
-// scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`),
-// and name conflicts, each with the conflicting or external location; renaming a namespace returns
-// agentlsp.ErrNotSupported. Its answer to a place where no symbol, variable or parameter is and its errors on a
-// position are those of Definition.
+// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. Sums holds, by
+// Edit.File, the SHA-256 of each edited file's content at Open (nil when Edits is empty); every edit of a file is
+// computed from that content. For a class-like member, Dynamic holds direct accesses in root code with the same kind
+// and name that resolve to no symbol (for a private member, only inside its declaring class-like or classes using its
+// trait); with opts.Dynamic, Edits rename them too and their files enter Sums. It refuses declarations or uses in
+// vendor code, the PHP stubs or outside the root, magic methods (`__*`), invalid or reserved names, top-level
+// variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`, `${…}`, `extract`,
+// `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), files changed since Open when
+// re-read for variable, parameter or promoted-parameter renames, and name conflicts, each with the conflicting or
+// external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place where no symbol,
+// variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
 	ren, err := ix.rename(rel, pos, name, opts)
+	if err == nil {
+		ren.Sums, err = ix.editSums(ren.Edits)
+	}
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: rename at %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
@@ -394,7 +400,7 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			_, cls, _ := facts.SplitMemberKey(k)
 			ctorKeys[facts.MemberKey(facts.MemberMethod, cls, "__construct")] = true
 			for _, s := range declsByKey[k] {
-				src, err := os.ReadFile(s.File)
+				src, err := ix.source(s.File)
 				if err != nil {
 					return agentlsp.Renaming{}, err
 				}
@@ -973,11 +979,54 @@ func formatRenameIssue(file string, err error) error {
 	return err
 }
 
-func varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, error) {
+func (ix *Index) fileSum(path string) ([sha256.Size]byte, bool) {
+	rel, ok := ix.rel(path)
+	if !ok {
+		return [sha256.Size]byte{}, false
+	}
+	sum, ok := ix.sums[rel]
+	return sum, ok
+}
+
+func (ix *Index) editSums(edits []agentlsp.Edit) (map[string][sha256.Size]byte, error) {
+	if len(edits) == 0 {
+		return nil, nil
+	}
+	sums := make(map[string][sha256.Size]byte)
+	for _, e := range edits {
+		if _, seen := sums[e.File]; seen {
+			continue
+		}
+		sum, ok := ix.fileSum(e.File)
+		if !ok {
+			return nil, fmt.Errorf("file changed since Open at %s", e.File)
+		}
+		sums[e.File] = sum
+	}
+	return sums, nil
+}
+
+// source reads path from disk and checks that its SHA-256 matches the content recorded at Open.
+func (ix *Index) source(path string) ([]byte, error) {
+	want, ok := ix.fileSum(path)
+	if !ok {
+		return nil, fmt.Errorf("file changed since Open at %s", path)
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if sha256.Sum256(src) != want {
+		return nil, fmt.Errorf("file changed since Open at %s", path)
+	}
+	return src, nil
+}
+
+func (ix *Index) varFileFor(cache map[string]*facts.VarFile, file string) (*facts.VarFile, error) {
 	if vf, ok := cache[file]; ok {
 		return vf, nil
 	}
-	src, err := os.ReadFile(file)
+	src, err := ix.source(file)
 	if err != nil {
 		return nil, err
 	}
@@ -1153,7 +1202,7 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			if _, err := ix.rootSymbols(key, ""); err != nil {
 				return agentlsp.Renaming{}, true, err
 			}
-			vf, err := varFileFor(varFiles, syms[0].File)
+			vf, err := ix.varFileFor(varFiles, syms[0].File)
 			if err != nil {
 				return agentlsp.Renaming{}, true, err
 			}
@@ -1192,16 +1241,11 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 // renameVarAt parses the file at pos on demand (writing nothing to the cache) and renames the local variable or
 // parameter standing at pos.
 func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
-	var indexed bool
-	if err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_files WHERE root = ?1 AND path = ?2)`,
-		ix.root, rel).Scan(&indexed); err != nil {
-		return agentlsp.Renaming{}, ix.db.Err(err)
-	}
-	if !indexed {
+	if _, indexed := ix.sums[rel]; !indexed {
 		return agentlsp.Renaming{}, nil
 	}
 	varFiles := map[string]*facts.VarFile{}
-	vf, err := varFileFor(varFiles, pos.File)
+	vf, err := ix.varFileFor(varFiles, pos.File)
 	if err != nil {
 		return agentlsp.Renaming{}, err
 	}
@@ -1289,7 +1333,7 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 	var edits []agentlsp.Edit
 	var oldNames []string
 	for _, s := range syms {
-		vf, err := varFileFor(varFiles, s.File)
+		vf, err := ix.varFileFor(varFiles, s.File)
 		if err != nil {
 			return nil, err
 		}
@@ -1347,7 +1391,7 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 	var allOldNames []string
 	for _, k := range familyKeys {
 		for _, s := range declsByKey[k] {
-			vf, err := varFileFor(varFiles, s.File)
+			vf, err := ix.varFileFor(varFiles, s.File)
 			if err != nil {
 				return nil, err
 			}

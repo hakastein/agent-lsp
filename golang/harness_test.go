@@ -1,6 +1,7 @@
 package golang_test
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -204,6 +205,24 @@ func renames(t *testing.T, root string, places []place, name string) []agentlsp.
 	var out []agentlsp.Edit
 	for _, p := range places {
 		out = append(out, agentlsp.Edit{Location: p.location(t, root), NewText: name})
+	}
+	return out
+}
+
+// editSums is the SHA-256 of each unique file in edits, or nil when edits is empty.
+func editSums(t *testing.T, edits []agentlsp.Edit) map[string][sha256.Size]byte {
+	t.Helper()
+	if len(edits) == 0 {
+		return nil
+	}
+	out := make(map[string][sha256.Size]byte)
+	for _, e := range edits {
+		if _, ok := out[e.File]; ok {
+			continue
+		}
+		src, err := os.ReadFile(e.File)
+		require.NoError(t, err)
+		out[e.File] = sha256.Sum256(src)
 	}
 	return out
 }

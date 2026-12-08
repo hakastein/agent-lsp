@@ -1,6 +1,7 @@
 package php_test
 
 import (
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,6 +63,23 @@ func renameEdits(t *testing.T, root string, places []place, name string) []agent
 	var out []agentlsp.Edit
 	for _, p := range places {
 		out = append(out, agentlsp.Edit{Location: identLocation(t, root, p), NewText: name})
+	}
+	return out
+}
+
+func editSums(t *testing.T, edits []agentlsp.Edit) map[string][sha256.Size]byte {
+	t.Helper()
+	if len(edits) == 0 {
+		return nil
+	}
+	out := make(map[string][sha256.Size]byte)
+	for _, e := range edits {
+		if _, ok := out[e.File]; ok {
+			continue
+		}
+		src, err := os.ReadFile(e.File)
+		require.NoError(t, err)
+		out[e.File] = sha256.Sum256(src)
 	}
 	return out
 }
@@ -538,8 +556,10 @@ func TestRename(t *testing.T) {
 
 			got, err := ix.Rename(atPos, tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
+			wantEdits := renameEdits(t, root, tt.edits, tt.to)
 			assert.Equal(t, agentlsp.Renaming{
-				Edits:   renameEdits(t, root, tt.edits, tt.to),
+				Edits:   wantEdits,
+				Sums:    editSums(t, wantEdits),
 				Dynamic: renameLocations(t, root, tt.dynamic),
 			}, got)
 			require.NoError(t, ix.Close())
@@ -888,8 +908,8 @@ func TestRenamePromotedParamFileChanged(t *testing.T) {
 		content string
 		want    string
 	}{
-		{"constructor changed", "<?php\nnamespace Shop;\nclass Order { public function __construct() {} }\n", "promoted constructor parameter not found"},
-		{"syntax error", "<?php\nnamespace Shop;\nclass Order { public function\n", "cannot parse constructor file for promoted parameter"},
+		{"constructor changed", "<?php\nnamespace Shop;\nclass Order { public function __construct() {} }\n", "file changed since Open"},
+		{"syntax error", "<?php\nnamespace Shop;\nclass Order { public function\n", "file changed since Open"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1333,7 +1353,11 @@ func TestRenameVarsAndParams(t *testing.T) {
 			atPos := tt.at.position(t, root)
 			got, err := ix.Rename(atPos, tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
-			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
+			wantEdits := renameEdits(t, root, tt.edits, tt.to)
+			assert.Equal(t, agentlsp.Renaming{
+				Edits: wantEdits,
+				Sums:  editSums(t, wantEdits),
+			}, got)
 			require.NoError(t, ix.Close())
 
 			applyEdits(t, got.Edits)
@@ -1462,12 +1486,12 @@ func TestAnonClassSyntheticKeysNotLeaked(t *testing.T) {
 func TestRenameVarParseErrorPosition(t *testing.T) {
 	cache(t)
 	root := newRoot(t, "rename")
-	ix, _ := open(t, root)
 
 	varsPath := filepath.Join(root, filepath.FromSlash(renVars))
 	at := startPos(identLocation(t, root, place{renVars, "val = $raw;"}))
 	broken := "<?php\nnamespace Shop\\Vars;\nfunction ok() {}\nfunction broken( { }\n" + strings.Repeat(strings.Repeat(" ", 20)+"\n", 40)
 	require.NoError(t, os.WriteFile(varsPath, []byte(broken), 0o600))
+	ix, _ := open(t, root)
 
 	_, err := ix.Rename(at, "item", agentlsp.RenameOptions{})
 	assert.ErrorContains(t, err, "cannot parse file for variable rename at "+varsPath+":4:")
@@ -1764,8 +1788,10 @@ func TestRenameDynamic(t *testing.T) {
 
 			got, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, tt.opts)
 			require.NoError(t, err)
+			wantEdits := renameEdits(t, root, tt.edits, tt.to)
 			assert.Equal(t, agentlsp.Renaming{
-				Edits:   renameEdits(t, root, tt.edits, tt.to),
+				Edits:   wantEdits,
+				Sums:    editSums(t, wantEdits),
 				Dynamic: renameLocations(t, root, tt.dynamic),
 			}, got)
 			require.NoError(t, ix.Close())
@@ -1775,4 +1801,68 @@ func TestRenameDynamic(t *testing.T) {
 			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
 		})
 	}
+}
+
+// overwriteSameStat replaces old with replacement of the same byte length in path and restores its mtime,
+// returning the SHA-256 of the new content.
+func overwriteSameStat(t *testing.T, path, old, replacement string) [sha256.Size]byte {
+	t.Helper()
+	require.Equal(t, len(old), len(replacement))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	src, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(src), old))
+	changed := []byte(strings.Replace(string(src), old, replacement, 1))
+	require.NoError(t, os.WriteFile(path, changed, 0o600))
+	require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+	return sha256.Sum256(changed)
+}
+
+// TestRenameSumsAfterDiskChange verifies that after a file changes on disk with the same size and mtime following
+// Open, method Rename returns the Open SHA-256 in Sums (not the disk digest), while variable Rename refuses with
+// "file changed since Open".
+func TestRenameSumsAfterDiskChange(t *testing.T) {
+	t.Run("method rename reports Open digest", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "rename")
+		ix, _ := open(t, root)
+
+		at := startPos(identLocation(t, root, place{renCart, "add(int $qty)"}))
+		wantEdits := renameEdits(t, root, []place{
+			{renUsage, "add()\n"},
+			{renUsage, "add(Cart::DEFAULT_QTY)"},
+			{renUsage, "add');"},
+			{renUsage, "add']);\n    call_user_func([Cart"},
+			{renUsage, "add']);\n    call_user_func([$c"},
+			{renUsage, "add']);\n    call_user_func('Shop\\\\Util"},
+			{renCart, "add(int $qty)"},
+			{renStrings, "add');\n    property_exists"},
+		}, "put")
+		wantSums := editSums(t, wantEdits)
+		cartPath := filepath.Join(root, filepath.FromSlash(renCart))
+		diskSum := overwriteSameStat(t, cartPath, "'EUR'", "'USD'")
+		require.NotEqual(t, wantSums[cartPath], diskSum)
+
+		got, err := ix.Rename(at, "put", agentlsp.RenameOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, agentlsp.Renaming{
+			Edits:   wantEdits,
+			Sums:    wantSums,
+			Dynamic: renameLocations(t, root, []place{{renUsage, "add(1)"}}),
+		}, got)
+	})
+
+	t.Run("variable rename refuses changed file", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "rename")
+		ix, _ := open(t, root)
+
+		at := startPos(identLocation(t, root, place{renVars, "val = $raw;"}))
+		varsPath := filepath.Join(root, filepath.FromSlash(renVars))
+		overwriteSameStat(t, varsPath, "= 99;", "= 88;")
+
+		_, err := ix.Rename(at, "item", agentlsp.RenameOptions{})
+		assert.ErrorContains(t, err, "file changed since Open at "+varsPath)
+	})
 }

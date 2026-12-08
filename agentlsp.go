@@ -4,7 +4,10 @@
 // so a consumer declares one interface for them and picks the package by the file extension.
 package agentlsp
 
-import "errors"
+import (
+	"crypto/sha256"
+	"errors"
+)
 
 // ErrNotSupported is the error of an operation a language package does not implement; errors.Is finds it.
 var ErrNotSupported = errors.New("not supported")
@@ -39,10 +42,13 @@ type Edit struct {
 	NewText string
 }
 
-// Renaming is the answer of Rename: the edits of every file and the places Rename could not resolve. Rename writes
-// nothing.
+// Renaming is the answer of Rename: the edits of every file, the SHA-256 of the content of each file with edits the
+// edits are computed from, and the places Rename could not resolve. Rename writes nothing.
 type Renaming struct {
 	Edits []Edit
+	// Sums holds, by Edit.File, the SHA-256 of the content each file of Edits had when the edits were computed. A
+	// program that writes the edits compares it with the file it reads; another digest means the file changed.
+	Sums map[string][sha256.Size]byte
 	// Dynamic holds the accesses to a member with the name and kind of the renamed one that resolve to no symbol, in
 	// the order of files, lines and columns. With RenameOptions.Dynamic, Edits rename them too.
 	Dynamic []Location

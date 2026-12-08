@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -31,6 +32,7 @@ import (
 	"github.com/hakastein/agent-lsp/internal/gopls/cache"
 	"github.com/hakastein/agent-lsp/internal/gopls/cache/metadata"
 	"github.com/hakastein/agent-lsp/internal/gopls/cache/parsego"
+	"github.com/hakastein/agent-lsp/internal/gopls/file"
 	"github.com/hakastein/agent-lsp/internal/gopls/filecache"
 	gopls "github.com/hakastein/agent-lsp/internal/gopls/golang"
 	"github.com/hakastein/agent-lsp/internal/gopls/protocol"
@@ -572,18 +574,28 @@ func isInterface(ctx context.Context, snapshot *cache.Snapshot, uri protocol.Doc
 	return false, nil
 }
 
-// mappers turn the places gopls gives into locations; they read each file once.
-type mappers map[protocol.DocumentURI]*protocol.Mapper
+// mappers turn the places gopls gives into locations; they read each file once through read (os.ReadFile when nil).
+type mappers struct {
+	read  func(protocol.DocumentURI) ([]byte, error)
+	byURI map[protocol.DocumentURI]*protocol.Mapper
+}
 
-func (ms mappers) location(loc protocol.Location) (agentlsp.Location, error) {
-	m := ms[loc.URI]
+func (ms *mappers) location(loc protocol.Location) (agentlsp.Location, error) {
+	if ms.byURI == nil {
+		ms.byURI = map[protocol.DocumentURI]*protocol.Mapper{}
+	}
+	m := ms.byURI[loc.URI]
 	if m == nil {
-		src, err := os.ReadFile(loc.URI.Path())
+		read := ms.read
+		if read == nil {
+			read = func(uri protocol.DocumentURI) ([]byte, error) { return os.ReadFile(uri.Path()) }
+		}
+		src, err := read(loc.URI)
 		if err != nil {
 			return agentlsp.Location{}, err
 		}
 		m = protocol.NewMapper(loc.URI, src)
-		ms[loc.URI] = m
+		ms.byURI[loc.URI] = m
 	}
 	start, end, err := m.RangeOffsets(loc.Range)
 	if err != nil {
@@ -597,7 +609,7 @@ func (ms mappers) location(loc protocol.Location) (agentlsp.Location, error) {
 
 // locations is the places gopls found as locations, each once, in the order of files, lines and columns.
 func locations(locs []protocol.Location) ([]agentlsp.Location, error) {
-	ms := mappers{}
+	var ms mappers
 	var out []agentlsp.Location
 	for _, loc := range locs {
 		l, err := ms.location(loc)
@@ -619,75 +631,78 @@ func compareLocations(a, b agentlsp.Location) int {
 // as targets says: a symbol declared for the platforms apart is renamed in every declaration. An interface method is
 // renamed with the methods gopls couples to it, those of the types converted to the interface. Rename writes nothing.
 // An edit made under more than one platform is in the answer once. Edits come in the order of files, lines and
-// columns. Go resolves every place, so Dynamic is always empty and opts has no effect. A name that conflicts with
-// another symbol is an error that names the place, as is a symbol declared outside the root (the standard library, a
-// dependency, a vendored copy), a method coupled to the renamed one in a package that does not import the package of
-// the declaration, a method fmt finds through any (String, Error, Format), the old name in a file no platform builds
-// (see unbuilt), and, asked from a file not every platform builds, a field or method of a type without a name at the
-// package level; a package is not supported. Its answer to a place where no symbol is and its errors on a position are
-// those of Definition.
+// columns. Sums holds, by Edit.File, the SHA-256 of the snapshot content each edited file had when its edits were
+// computed (nil when Edits is empty), and positions are translated against that same content. Go resolves every place,
+// so Dynamic is always empty and opts has no effect. A name that conflicts with another symbol is an error that names
+// the place, as is a file read with different content by two platforms, a symbol declared outside the root (the
+// standard library, a dependency, a vendored copy), a method coupled to the renamed one in a package that does not
+// import the package of the declaration, a method fmt finds through any (String, Error, Format), the old name in a
+// file no platform builds (see unbuilt), and, asked from a file not every platform builds, a field or method of a type
+// without a name at the package level; a package is not supported. Its answer to a place where no symbol is and its
+// errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	ctx := context.Background()
 	q, err := ix.ask(ctx, pos)
 	if err != nil {
 		return agentlsp.Renaming{}, err
 	}
-	edits, err := ix.rename(ctx, q, name)
+	edits, sums, err := ix.rename(ctx, q, name)
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("go: rename at %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
-	return agentlsp.Renaming{Edits: edits}, nil
+	return agentlsp.Renaming{Edits: edits, Sums: sums}, nil
 }
 
-func (ix *Index) rename(ctx context.Context, q question, name string) ([]agentlsp.Edit, error) {
+func (ix *Index) rename(ctx context.Context, q question, name string) ([]agentlsp.Edit, map[string][sha256.Size]byte, error) {
 	if q.views == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	pkg, pgf, id, err := identAt(ctx, q.views[0], q.uri, q.at)
 	if err != nil || id == nil {
-		return nil, err
+		return nil, nil, err
 	}
 	obj := pkg.TypesInfo().ObjectOf(id)
 	if _, imported := obj.(*types.PkgName); imported || id == pgf.File.Name {
-		return nil, fmt.Errorf("package %s: %w", id.Name, agentlsp.ErrNotSupported)
+		return nil, nil, fmt.Errorf("package %s: %w", id.Name, agentlsp.ErrNotSupported)
 	}
 	if _, ok := memberOf(pkg, obj); !ok && obj != nil && obj.Parent() == nil && len(q.views) < len(ix.views) {
 		// targets cannot find it in the views that do not build the file: they would keep the old name.
-		return nil, fmt.Errorf("%s is a field or method of a type without a name at the package level, in a file not every platform builds", id.Name)
+		return nil, nil, fmt.Errorf("%s is a field or method of a type without a name at the package level, in a file not every platform builds", id.Name)
 	}
 	fh, err := q.views[0].ReadFile(ctx, q.uri)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	found, err := gopls.Definition(ctx, q.views[0], fh, q.at)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decls, err := locations(found)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, d := range decls {
 		if origin := ix.Origin(d.File); origin != agentlsp.OriginRoot {
-			return nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d", id.Name, origin, d.File, d.Line, d.Column)
+			return nil, nil, fmt.Errorf("%s is declared outside the root (%s) at %s:%d:%d", id.Name, origin, d.File, d.Line, d.Column)
 		}
 	}
 	if len(decls) > 0 {
 		files, err := ix.unbuilt(obj, filepath.Dir(decls[0].File))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if files != nil {
-			return nil, fmt.Errorf("%s is in files none of %s builds, which the renaming would not edit: %s", id.Name,
+			return nil, nil, fmt.Errorf("%s is in files none of %s builds, which the renaming would not edit: %s", id.Name,
 				strings.Join(platforms, ", "), strings.Join(files, ", "))
 		}
 	}
 	targets, err := ix.targets(ctx, q)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var mu sync.Mutex
 	var changes []protocol.DocumentChange
+	contents := map[protocol.DocumentURI]file.Handle{}
 	var g errgroup.Group
 	for _, t := range targets {
 		g.Go(func() error {
@@ -699,35 +714,71 @@ func (ix *Index) rename(ctx context.Context, q question, name string) ([]agentls
 			if err != nil {
 				return err
 			}
+			handles := make(map[protocol.DocumentURI]file.Handle, len(renamed))
+			for _, c := range renamed {
+				if len(protocol.AsTextEdits(c.TextDocumentEdit.Edits)) == 0 {
+					continue
+				}
+				uri := c.TextDocumentEdit.TextDocument.URI
+				if _, ok := handles[uri]; ok {
+					continue
+				}
+				h, err := t.snapshot.ReadFile(ctx, uri)
+				if err != nil {
+					return err
+				}
+				handles[uri] = h
+			}
 			mu.Lock()
 			defer mu.Unlock()
+			for uri, h := range handles {
+				if prev, ok := contents[uri]; ok && prev.Identity().Hash != h.Identity().Hash {
+					return fmt.Errorf("%s changed while the platforms read it", uri.Path())
+				}
+				contents[uri] = h
+			}
 			changes = append(changes, renamed...)
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return edits(changes)
+	return edits(changes, contents)
 }
 
-// edits is the text edits of the changes gopls made, each once, in the order of files, lines and columns.
-func edits(changes []protocol.DocumentChange) ([]agentlsp.Edit, error) {
-	ms := mappers{}
+// edits is the text edits of the changes gopls made, each once, in the order of files, lines and columns, and the
+// SHA-256 of the snapshot content of each edited file.
+func edits(changes []protocol.DocumentChange, contents map[protocol.DocumentURI]file.Handle) ([]agentlsp.Edit, map[string][sha256.Size]byte, error) {
+	ms := mappers{
+		read: func(uri protocol.DocumentURI) ([]byte, error) {
+			return contents[uri].Content()
+		},
+	}
 	var out []agentlsp.Edit
+	var sums map[string][sha256.Size]byte
 	for _, c := range changes {
-		for _, e := range protocol.AsTextEdits(c.TextDocumentEdit.Edits) {
-			l, err := ms.location(protocol.Location{URI: c.TextDocumentEdit.TextDocument.URI, Range: e.Range})
+		uri := c.TextDocumentEdit.TextDocument.URI
+		textEdits := protocol.AsTextEdits(c.TextDocumentEdit.Edits)
+		if len(textEdits) == 0 {
+			continue
+		}
+		for _, e := range textEdits {
+			l, err := ms.location(protocol.Location{URI: uri, Range: e.Range})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			out = append(out, agentlsp.Edit{Location: l, NewText: e.NewText})
 		}
+		if sums == nil {
+			sums = map[string][sha256.Size]byte{}
+		}
+		sums[uri.Path()] = [sha256.Size]byte(contents[uri].Identity().Hash)
 	}
 	slices.SortFunc(out, func(a, b agentlsp.Edit) int {
 		return cmp.Or(compareLocations(a.Location, b.Location), strings.Compare(a.NewText, b.NewText))
 	})
-	return slices.Compact(out), nil
+	return slices.Compact(out), sums, nil
 }
 
 // unbuilt is the place of the first use of the name of obj, path:line:column, in each .go file of the root none of
