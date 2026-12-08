@@ -672,6 +672,8 @@ func TestRenameRefusals(t *testing.T) {
 			"would conflict with method run at " + filepath.Join(root, "src", "Shop", "TraitsAdapt.php")},
 		{"trait method conflict with existing trait alias on using class", place{renTraits, "quiet(): void"}, "bping",
 			"would conflict with trait alias bping at " + filepath.Join(root, "src", "Shop", "TraitsAdapt.php")},
+		{"private method in nested trait conflict with method on using class", place{renTraits, "nestedPriv(): void"}, "nestedTaken",
+			"would conflict with method nestedTaken at " + filepath.Join(root, "src", "Shop", "TraitsAdapt.php") + ":63:22"},
 		{"property conflict on same class", place{renCart, "note = 'cart'"}, "secret",
 			"would conflict with property secret at " + filepath.Join(root, "src", "Shop", "Cart.php")},
 		{"class const conflict on same class", place{renCart, "DEFAULT_QTY = 1"}, "CURRENCY",

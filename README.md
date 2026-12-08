@@ -244,9 +244,9 @@ from the repository top down to `root`.
   declaring class-like or classes using its trait). Callbacks, string-name calls, PHPDoc, trait adaptations and vendor
   code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic` too; name conflicts at
   unknown receivers cannot be checked. `Rename` writes nothing; edits and `Dynamic` come in file, line and column order
-  without duplicates. It refuses declarations or uses in vendor code,
-  in the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved
-  names, and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or outside the root (naming the
+  origin in the error), magic methods (`__*`), invalid or reserved names, and name conflicts, each with the location;
+  renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:

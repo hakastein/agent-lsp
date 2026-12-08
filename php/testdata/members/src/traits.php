@@ -140,3 +140,31 @@ function useSubclassTraitReturn(SubWidget $d): void
     $d->me()->own();
     $d->meStatic()->own();
 }
+
+trait NestedPrivInner
+{
+    private function nestedPriv(): void
+    {
+    }
+}
+
+trait NestedPrivOuter
+{
+    use NestedPrivInner;
+}
+
+class NestedPrivClass
+{
+    use NestedPrivOuter;
+
+    private function nestedPriv(): void
+    {
+    }
+}
+
+class NestedPrivSub extends NestedPrivClass
+{
+    private function nestedPriv(): void
+    {
+    }
+}

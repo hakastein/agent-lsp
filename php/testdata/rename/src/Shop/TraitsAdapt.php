@@ -43,3 +43,24 @@ class SubAdapted extends Adapted
         $this->bping();
     }
 }
+
+trait NestedPrivInner
+{
+    private function nestedPriv(): void
+    {
+    }
+}
+
+trait NestedPrivOuter
+{
+    use NestedPrivInner;
+}
+
+class NestedPrivUser
+{
+    use NestedPrivOuter;
+
+    private function nestedTaken(): void
+    {
+    }
+}
