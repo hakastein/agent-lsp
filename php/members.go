@@ -500,6 +500,10 @@ func (r *resolver) classes(raw string) []string {
 	r.resolving[raw] = true
 	defer delete(r.resolving, raw)
 	rec := facts.ParseReceiver(raw)
+	if rec.Empty() {
+		r.receivers[raw] = nil
+		return nil
+	}
 	for _, g := range rec.Guards {
 		if !r.guardOK(g) {
 			r.receivers[raw] = nil
@@ -731,6 +735,9 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 		return nil
 	}
 	rec := facts.ParseReceiver(receiver)
+	if rec.Empty() {
+		return nil
+	}
 	viaExtends := rec.Parent && len(rec.Steps) == 0
 	objAccess := !rec.StaticAccess
 	var keys []string
@@ -815,9 +822,7 @@ func (r *resolver) subtypes(class, memberKey string, traitOnly bool) []string {
 				return nil
 			}
 			out = append(out, key)
-			if !traitOnly {
-				queue = append(queue, key)
-			}
+			queue = append(queue, key)
 			return nil
 		}))
 	}
@@ -933,6 +938,37 @@ func (r *resolver) linkUses(key string) []useSite {
 	return out
 }
 
+type memberRow struct {
+	kind, name, receiver string
+	at                   agentlsp.Location
+}
+
+// memberRows reads every member access under the root matching kind, name (folded for methods, exact otherwise) and
+// any folded name in lnames.
+func (r *resolver) memberRows(kind, name string, lnames []string) []memberRow {
+	var found []memberRow
+	for _, lname := range lnames {
+		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
+			JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
+			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
+		r.fail(scanRows(rows, err, func() error {
+			var a memberRow
+			var p string
+			l := &a.at
+			if err := rows.Scan(&p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+				return err
+			}
+			if a.kind != kind || kind != facts.MemberMethod && a.name != name {
+				return nil
+			}
+			l.File = r.ix.path(p)
+			found = append(found, a)
+			return nil
+		}))
+	}
+	return found
+}
+
 // memberUses returns the member accesses under the root that resolve to the member with key.
 func (r *resolver) memberUses(key string, includeAliases bool) []useSite {
 	kind, _, name := facts.SplitMemberKey(key)
@@ -940,34 +976,32 @@ func (r *resolver) memberUses(key string, includeAliases bool) []useSite {
 	if includeAliases && kind == facts.MemberMethod {
 		lnames = r.methodNames(key)
 	}
-	type access struct {
-		kind, name, receiver string
-		at                   agentlsp.Location
-	}
-	var found []access
-	for _, lname := range lnames {
-		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
-			JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
-			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
-		r.fail(scanRows(rows, err, func() error {
-			var a access
-			var p string
-			l := &a.at
-			if err := rows.Scan(&p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-				return err
-			}
-			l.File = r.ix.path(p)
-			found = append(found, a)
-			return nil
-		}))
-	}
 	var out []useSite
-	for _, a := range found {
-		if a.kind != kind || kind != facts.MemberMethod && a.name != name {
-			continue
-		}
+	for _, a := range r.memberRows(kind, name, lnames) {
 		if slices.Contains(r.targets(a.kind, a.name, a.receiver), key) {
 			out = append(out, useSite{loc: a.at, edit: a.at})
+		}
+	}
+	return out
+}
+
+// unresolvedUses returns direct member accesses in root code with kind and name that resolve to no symbol. When
+// privateCallers is non-nil, only accesses whose enclosing class-like is in privateCallers match.
+func (r *resolver) unresolvedUses(kind, name string, privateCallers []string) []agentlsp.Location {
+	var out []agentlsp.Location
+	for _, a := range r.memberRows(kind, name, []string{facts.Fold(name)}) {
+		if r.ix.Origin(a.at.File) != agentlsp.OriginRoot {
+			continue
+		}
+		rec := facts.ParseReceiver(a.receiver)
+		if rec.Indirect {
+			continue
+		}
+		if privateCallers != nil && !slices.Contains(privateCallers, rec.Caller) {
+			continue
+		}
+		if len(r.targets(a.kind, a.name, a.receiver)) == 0 {
+			out = append(out, a.at)
 		}
 	}
 	return out

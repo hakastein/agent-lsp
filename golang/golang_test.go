@@ -202,7 +202,7 @@ func TestModuleOfGoWorkOutsideTheRoot(t *testing.T) {
 		require.NoError(t, err)
 		refs, err = ix.References(plus.name.position(t, root))
 		require.NoError(t, err)
-		renaming, err = ix.Rename(plus.name.position(t, root), "Add")
+		renaming, err = ix.Rename(plus.name.position(t, root), "Add", agentlsp.RenameOptions{})
 		require.NoError(t, err)
 		syms, err = ix.Symbols("money.Amount.Plus")
 		require.NoError(t, err)
@@ -599,7 +599,7 @@ func TestSymlinkedRoot(t *testing.T) {
 		require.NoError(t, err)
 		syms, err = ix.Symbols("Extra")
 		require.NoError(t, err)
-		_, renameErr = ix.Rename(place{cartGo, "MaxItems = 100"}.position(t, root), "Most")
+		_, renameErr = ix.Rename(place{cartGo, "MaxItems = 100"}.position(t, root), "Most", agentlsp.RenameOptions{})
 	})
 
 	assert.Contains(t, log, loaded)

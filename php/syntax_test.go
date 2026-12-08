@@ -113,7 +113,7 @@ func TestSyntaxRename(t *testing.T) {
 			root := newRoot(t, "syntax")
 			ix, _ := open(t, root)
 
-			got, err := ix.Rename(tt.at.position(t, root), tt.to)
+			got, err := ix.Rename(tt.at.position(t, root), tt.to, agentlsp.RenameOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
 		})

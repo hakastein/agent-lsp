@@ -28,14 +28,14 @@ pos := agentlsp.Position{File: "/abs/path/cart/cart.go", Line: 12, Column: 9}
 decls, err := ix.Definition(pos)          // []agentlsp.Declaration
 syms, err := ix.Symbols("cart.Cart.Add")  // []agentlsp.Symbol
 refs, err := ix.References(pos)           // refs.Uses, refs.Implementations
-ren, err := ix.Rename(pos, "Put")         // ren.Edits
+ren, err := ix.Rename(pos, "Put", agentlsp.RenameOptions{}) // ren.Edits, ren.Dynamic
 ```
 
 | Method | Answer |
 |---|---|
 | `Definition(Position)` | the declarations of the symbol at the position |
 | `References(Position)` | its uses and implementations, in separate lists |
-| `Rename(Position, name)` | the edits of every file; writes nothing |
+| `Rename(Position, name, RenameOptions)` | the edits of every file and unresolved member accesses; writes nothing |
 | `Symbols(name)` | the declarations with that qualified name |
 | `Outline(file)` | the symbols of a file |
 | `Origin(path)` | the `Origin` of the file at the absolute path; the file need not exist |
@@ -106,7 +106,8 @@ internal packages of gopls directly, with no LSP server ([`internal/gopls/FORK.m
   `References` joins its answers: an edit more than one platform makes is in the answer once. Edits come in the order
   of files, lines and columns and include the name in doc comments. Renaming a method of an interface renames the
   methods of the types the code converts to the interface, as gopls does; a type that implements the interface and is
-  never converted to it keeps its method. `Rename` writes nothing.
+  never converted to it keeps its method. Go resolves every place, so `Dynamic` is always empty and
+  `RenameOptions.Dynamic` has no effect. `Rename` writes nothing.
 - `Rename` refuses with an error that names the place: a new name that conflicts with another symbol (the places
   gopls reports, with full paths), a symbol declared outside the root (`std`, `module`, `vendor`; the place of the
   declaration), a method of a type the code converts to the interface whose method is renamed, declared in a package
@@ -236,10 +237,16 @@ from the repository top down to `root`.
   their override/implementation hierarchy; private members stay local to their declaring class-like. Promoted
   constructor parameters also rename their parameter variable inside the constructor body and matching named arguments
   on resolved constructor calls and attributes (`#[Attr(…)]`). Trait aliases (`foo as bar`) rename `foo` in the
-  adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. `Rename` writes
-  nothing; edits come in file, line and column order without duplicates. It refuses declarations or uses in vendor code,
-  in the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved
-  names, and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. For a
+  class-like member, `Dynamic` lists direct member accesses in root code with the same kind and name (ASCII
+  case-insensitively for methods, case-sensitively for properties and class constants) that resolve to no symbol
+  (unknown receiver, supertype without the member, `__call`, undeclared class; for private members, only inside the
+  declaring class-like or classes using its trait). Callbacks, string-name calls, PHPDoc, trait adaptations and vendor
+  code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic` too; name conflicts at
+  unknown receivers cannot be checked. `Rename` writes nothing; edits and `Dynamic` come in file, line and column order
+  without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or outside the root (naming the
+  origin in the error), magic methods (`__*`), invalid or reserved names, and name conflicts, each with the location;
+  renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:

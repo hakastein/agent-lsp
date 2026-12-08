@@ -14,51 +14,53 @@ import (
 )
 
 // Rename is the edits that rename the symbol, local variable or parameter at pos to name in the files under the root.
-// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. It refuses
-// declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`), invalid or reserved
-// names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic scopes (`$$`,
-// `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`), and name
-// conflicts, each with the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported.
-// Its answer to a place where no symbol, variable or parameter is and its errors on a position are those of
-// Definition.
-func (ix *Index) Rename(pos agentlsp.Position, name string) (agentlsp.Renaming, error) {
+// Rename writes nothing. Edits come in the order of files, lines and columns, with duplicates merged. For a class-like
+// member, Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a
+// private member, only inside its declaring class-like or classes using its trait); with opts.Dynamic, Edits rename
+// them too. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic methods (`__*`),
+// invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global` or in dynamic
+// scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`),
+// and name conflicts, each with the conflicting or external location; renaming a namespace returns
+// agentlsp.ErrNotSupported. Its answer to a place where no symbol, variable or parameter is and its errors on a
+// position are those of Definition.
+func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
-	edits, err := ix.rename(rel, pos, name)
+	ren, err := ix.rename(rel, pos, name, opts)
 	if err != nil {
 		return agentlsp.Renaming{}, fmt.Errorf("php: rename at %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
-	return agentlsp.Renaming{Edits: edits}, nil
+	return ren, nil
 }
 
-func (ix *Index) rename(rel string, pos agentlsp.Position, name string) ([]agentlsp.Edit, error) {
+func (ix *Index) rename(rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	r := ix.resolver()
 
 	// Check if pos stands on a trait alias name (`foo as bar`).
 	if owners, aliasName, err := ix.traitAliasAt(rel, pos); err != nil {
-		return nil, err
+		return agentlsp.Renaming{}, err
 	} else if len(owners) > 0 {
-		return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name)
+		return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name, opts)
 	}
 
 	keys, err := ix.symbolAt(pos, r, true)
 	if err != nil {
-		return nil, err
+		return agentlsp.Renaming{}, err
 	}
 	if len(keys) == 0 {
 		ns, err := ix.isNamespaceAt(r, rel, pos)
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 		if ns {
-			return nil, fmt.Errorf("namespace: %w", agentlsp.ErrNotSupported)
+			return agentlsp.Renaming{}, fmt.Errorf("namespace: %w", agentlsp.ErrNotSupported)
 		}
-		if edits, handled, err := ix.renameNamedArgAt(r, rel, pos, name); handled || err != nil {
-			return edits, err
+		if ren, handled, err := ix.renameNamedArgAt(r, rel, pos, name, opts); handled || err != nil {
+			return ren, err
 		}
-		return ix.renameVarAt(r, rel, pos, name)
+		return ix.renameVarAt(r, rel, pos, name, opts)
 	}
 
 	// If pos stands on a member access or callback calling a method via a trait alias, rename the alias.
@@ -66,22 +68,26 @@ func (ix *Index) rename(rel string, pos agentlsp.Position, name string) ([]agent
 		kind, _, origName := facts.SplitMemberKey(keys[0])
 		if kind == facts.MemberMethod {
 			if owners, aliasName, err := ix.traitAliasAccessAt(r, rel, pos, origName); err != nil {
-				return nil, err
+				return agentlsp.Renaming{}, err
 			} else if len(owners) > 0 {
-				return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name)
+				return ix.renameMemberFamily(r, nil, owners, facts.MemberMethod, aliasName, name, opts)
 			}
 		}
 		syms, err := ix.symbols(`d.key = ?`, keys[0])
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 		if len(syms) == 0 {
-			return nil, nil
+			return agentlsp.Renaming{}, nil
 		}
-		return ix.renameMemberFamily(r, keys, nil, kind, syms[0].Name, name)
+		return ix.renameMemberFamily(r, keys, nil, kind, syms[0].Name, name, opts)
 	}
 
-	return ix.renameTopLevel(r, keys, name)
+	edits, err := ix.renameTopLevel(r, keys, name)
+	if err != nil {
+		return agentlsp.Renaming{}, err
+	}
+	return agentlsp.Renaming{Edits: edits}, nil
 }
 
 func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agentlsp.Edit, error) {
@@ -329,44 +335,44 @@ func memberAgentKind(kind string) agentlsp.Kind {
 	}
 }
 
-func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []string, kind, oldName, name string) ([]agentlsp.Edit, error) {
+func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []string, kind, oldName, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	if !facts.ValidIdent(name) {
-		return nil, fmt.Errorf("invalid PHP identifier %q", name)
+		return agentlsp.Renaming{}, fmt.Errorf("invalid PHP identifier %q", name)
 	}
 	symKind := memberAgentKind(kind)
 	if symKind == agentlsp.KindMethod && strings.HasPrefix(oldName, "__") {
-		return nil, fmt.Errorf("cannot rename magic method %s", oldName)
+		return agentlsp.Renaming{}, fmt.Errorf("cannot rename magic method %s", oldName)
 	}
 	if facts.ReservedForKind(symKind, name) {
 		if symKind == agentlsp.KindMethod {
-			return nil, fmt.Errorf("cannot rename method to magic name %s", name)
+			return agentlsp.Renaming{}, fmt.Errorf("cannot rename method to magic name %s", name)
 		}
-		return nil, fmt.Errorf("%q is a reserved name for %s", name, symKind)
+		return agentlsp.Renaming{}, fmt.Errorf("%q is a reserved name for %s", name, symKind)
 	}
 
 	familyKeys, aliasOwners := r.memberFamily(seedKeys, seedAliasOwners, kind, oldName)
 	if r.err != nil {
-		return nil, r.err
+		return agentlsp.Renaming{}, r.err
 	}
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
 		syms, err := ix.rootSymbols(k, "")
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 		declsByKey[k] = syms
 	}
 	for _, owner := range aliasOwners {
 		if _, err := ix.rootSymbols(owner, oldName); err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 	}
 
 	sameKey := kind == facts.MemberMethod && facts.Fold(oldName) == facts.Fold(name) || kind != facts.MemberMethod && oldName == name
 	if !sameKey {
 		if err := ix.checkMemberConflicts(r, familyKeys, aliasOwners, kind, oldName, name); err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 	}
 
@@ -390,18 +396,18 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			for _, s := range declsByKey[k] {
 				src, err := os.ReadFile(s.File)
 				if err != nil {
-					return nil, err
+					return agentlsp.Renaming{}, err
 				}
 				ranges, err := facts.PromotedParamEdits(src, facts.Position{Line: s.Line, Column: s.Column}, name)
 				if err != nil {
-					return nil, formatRenameIssue(s.File, err)
+					return agentlsp.Renaming{}, formatRenameIssue(s.File, err)
 				}
 				for _, rng := range ranges {
 					if err := add(agentlsp.Location{
 						File: s.File, Line: rng.Start.Line, Column: rng.Start.Column,
 						EndLine: rng.End.Line, EndColumn: rng.End.Column,
 					}); err != nil {
-						return nil, err
+						return agentlsp.Renaming{}, err
 					}
 				}
 			}
@@ -411,13 +417,13 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 	for _, k := range familyKeys {
 		for _, s := range declsByKey[k] {
 			if err := add(s.edit); err != nil {
-				return nil, err
+				return agentlsp.Renaming{}, err
 			}
 		}
 		for _, u := range r.uses(k, false) {
 			if u.edit.Line > 0 {
 				if err := add(u.edit); err != nil {
-					return nil, err
+					return agentlsp.Renaming{}, err
 				}
 			}
 		}
@@ -438,13 +444,13 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			l.File = ix.path(p)
 			return add(l)
 		}); err != nil {
-			return nil, ix.db.Err(err)
+			return agentlsp.Renaming{}, ix.db.Err(err)
 		}
 	}
 	if kind == facts.MemberMethod && len(aliasOwners) > 0 {
 		for _, l := range r.traitAliasUses(aliasOwners, oldName) {
 			if err := add(l); err != nil {
-				return nil, err
+				return agentlsp.Renaming{}, err
 			}
 		}
 	}
@@ -466,11 +472,57 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			return false
 		})
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 	}
 
-	return sortCompactEdits(edits), r.err
+	var privateCallers []string
+	if len(aliasOwners) == 0 && len(familyKeys) > 0 {
+		allPrivate := true
+		for _, k := range familyKeys {
+			if !r.isPrivate(k) {
+				allPrivate = false
+				break
+			}
+		}
+		if allPrivate {
+			for _, k := range familyKeys {
+				_, cls, _ := facts.SplitMemberKey(k)
+				if !slices.Contains(privateCallers, cls) {
+					privateCallers = append(privateCallers, cls)
+				}
+				for _, sub := range r.subtypes(cls, k, true) {
+					if !slices.Contains(privateCallers, sub) {
+						privateCallers = append(privateCallers, sub)
+					}
+				}
+			}
+		}
+	}
+
+	resolved := make(map[agentlsp.Location]bool, len(edits))
+	for _, e := range edits {
+		resolved[e.Location] = true
+	}
+	var dynamic []agentlsp.Location
+	for _, loc := range r.unresolvedUses(kind, oldName, privateCallers) {
+		if !resolved[loc] {
+			dynamic = append(dynamic, loc)
+		}
+	}
+	slices.SortFunc(dynamic, compareLocations)
+	dynamic = slices.Compact(dynamic)
+	if opts.Dynamic {
+		for _, loc := range dynamic {
+			if err := add(loc); err != nil {
+				return agentlsp.Renaming{}, err
+			}
+		}
+	}
+	if r.err != nil {
+		return agentlsp.Renaming{}, r.err
+	}
+	return agentlsp.Renaming{Edits: sortCompactEdits(edits), Dynamic: dynamic}, nil
 }
 
 // memberFamily computes the connected component of non-private declarations (and trait alias owners for methods)
@@ -869,27 +921,7 @@ func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentl
 		return false
 	}
 
-	type access struct {
-		receiver string
-		at       agentlsp.Location
-	}
-	var accesses []access
-	rows, err := r.ix.db.Query(`SELECT f.path, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
-		JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
-		WHERE m.kind = ?1 AND m.lname = ?2 AND x.salt = ?3 AND f.root = ?4`,
-		facts.MemberMethod, lold, r.ix.salt, r.ix.root)
-	r.fail(scanRows(rows, err, func() error {
-		var a access
-		var p string
-		l := &a.at
-		if err := rows.Scan(&p, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
-			return err
-		}
-		l.File = r.ix.path(p)
-		accesses = append(accesses, a)
-		return nil
-	}))
-	for _, a := range accesses {
+	for _, a := range r.memberRows(facts.MemberMethod, oldName, []string{lold}) {
 		if matchesOwner(a.receiver) {
 			out = append(out, a.at)
 		}
@@ -1040,20 +1072,20 @@ func (ix *Index) declKeyAt(rel string, pos facts.Position) (string, error) {
 	return key, ix.db.Err(err)
 }
 
-func (ix *Index) renamePromotedAt(r *resolver, file string, propPos facts.Position, oldName, newName string) ([]agentlsp.Edit, error) {
+func (ix *Index) renamePromotedAt(r *resolver, file string, propPos facts.Position, oldName, newName string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	propKeys, err := ix.symbolAt(agentlsp.Position{File: file, Line: propPos.Line, Column: propPos.Column}, r, true)
 	if err != nil {
-		return nil, err
+		return agentlsp.Renaming{}, err
 	}
 	if len(propKeys) == 0 {
-		return nil, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d", file, propPos.Line, propPos.Column)
+		return agentlsp.Renaming{}, fmt.Errorf("promoted constructor parameter not found at %s:%d:%d", file, propPos.Line, propPos.Column)
 	}
-	return ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, oldName, newName)
+	return ix.renameMemberFamily(r, propKeys, nil, facts.MemberProperty, oldName, newName, opts)
 }
 
 // renameNamedArgAt handles Rename when pos stands on a named call argument (`f(x: 1)`, `$o->m(x: 1)`,
 // `new C(x: 1)`, `#[Attr(x: 1)]`).
-func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position, name string) ([]agentlsp.Edit, bool, error) {
+func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, bool, error) {
 	type argRow struct {
 		callee, name string
 	}
@@ -1071,10 +1103,10 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 		found = append(found, a)
 		return nil
 	}); err != nil {
-		return nil, false, ix.db.Err(err)
+		return agentlsp.Renaming{}, false, ix.db.Err(err)
 	}
 	if len(found) == 0 {
-		return nil, false, nil
+		return agentlsp.Renaming{}, false, nil
 	}
 
 	varFiles := map[string]*facts.VarFile{}
@@ -1097,32 +1129,33 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			targetKeys = r.targets(facts.MemberMethod, callee.Method, rec.String())
 		}
 		if r.err != nil {
-			return nil, true, r.err
+			return agentlsp.Renaming{}, true, r.err
 		}
 		if len(targetKeys) == 0 {
 			continue
 		}
 
 		var merged []agentlsp.Edit
+		var mergedDyn []agentlsp.Location
 		resolved := false
 		for _, key := range targetKeys {
 			syms, err := ix.symbols(`d.key = ?`, key)
 			if err != nil {
-				return nil, true, err
+				return agentlsp.Renaming{}, true, err
 			}
 			if len(syms) == 0 {
 				continue
 			}
 			resolved = true
 			if !facts.ValidIdent(name) {
-				return nil, true, fmt.Errorf("invalid PHP identifier %q", name)
+				return agentlsp.Renaming{}, true, fmt.Errorf("invalid PHP identifier %q", name)
 			}
 			if _, err := ix.rootSymbols(key, ""); err != nil {
-				return nil, true, err
+				return agentlsp.Renaming{}, true, err
 			}
 			vf, err := varFileFor(varFiles, syms[0].File)
 			if err != nil {
-				return nil, true, err
+				return agentlsp.Renaming{}, true, err
 			}
 			pd, ok := vf.ParamByName(facts.Position{Line: syms[0].Line, Column: syms[0].Column}, a.name)
 			if !ok || pd.Variadic {
@@ -1131,89 +1164,104 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 			var edits []agentlsp.Edit
 			switch {
 			case pd.Promoted:
-				edits, err = ix.renamePromotedAt(r, syms[0].File, pd.PropPos, pd.Name, name)
+				ren, err := ix.renamePromotedAt(r, syms[0].File, pd.PropPos, pd.Name, name, opts)
+				if err != nil {
+					return agentlsp.Renaming{}, true, err
+				}
+				edits = ren.Edits
+				mergedDyn = append(mergedDyn, ren.Dynamic...)
 			case isMethod:
 				edits, err = ix.renameMethodParam(r, key, pd.Pos, name, varFiles)
 			default:
 				edits, err = ix.renameFuncParam(r, key, pd.Pos, name, varFiles)
 			}
 			if err != nil {
-				return nil, true, err
+				return agentlsp.Renaming{}, true, err
 			}
 			merged = append(merged, edits...)
 		}
 		if resolved {
-			return sortCompactEdits(merged), true, nil
+			slices.SortFunc(mergedDyn, compareLocations)
+			mergedDyn = slices.Compact(mergedDyn)
+			return agentlsp.Renaming{Edits: sortCompactEdits(merged), Dynamic: mergedDyn}, true, nil
 		}
 	}
-	return nil, false, nil
+	return agentlsp.Renaming{}, false, nil
 }
 
 // renameVarAt parses the file at pos on demand (writing nothing to the cache) and renames the local variable or
 // parameter standing at pos.
-func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, name string) ([]agentlsp.Edit, error) {
+func (ix *Index) renameVarAt(r *resolver, rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	var indexed bool
 	if err := ix.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM php2_files WHERE root = ?1 AND path = ?2)`,
 		ix.root, rel).Scan(&indexed); err != nil {
-		return nil, ix.db.Err(err)
+		return agentlsp.Renaming{}, ix.db.Err(err)
 	}
 	if !indexed {
-		return nil, nil
+		return agentlsp.Renaming{}, nil
 	}
 	varFiles := map[string]*facts.VarFile{}
 	vf, err := varFileFor(varFiles, pos.File)
 	if err != nil {
-		return nil, err
+		return agentlsp.Renaming{}, err
 	}
 	target, err := vf.VarAt(facts.Position{Line: pos.Line, Column: pos.Column})
 	if err != nil {
-		return nil, formatRenameIssue(pos.File, err)
+		return agentlsp.Renaming{}, formatRenameIssue(pos.File, err)
 	}
 	if target.Kind == facts.VarNone {
-		return nil, nil
+		return agentlsp.Renaming{}, nil
 	}
 	if !facts.ValidIdent(name) {
-		return nil, fmt.Errorf("invalid PHP identifier %q", name)
+		return agentlsp.Renaming{}, fmt.Errorf("invalid PHP identifier %q", name)
 	}
 	if origin := ix.Origin(pos.File); origin != agentlsp.OriginRoot {
-		return nil, fmt.Errorf("$%s is declared %s at %s:%d:%d",
+		return agentlsp.Renaming{}, fmt.Errorf("$%s is declared %s at %s:%d:%d",
 			target.Name, originPlace(origin), pos.File, target.Pos.Line, target.Pos.Column)
 	}
 
 	switch target.Kind {
 	case facts.VarPromotedParam:
-		return ix.renamePromotedAt(r, pos.File, target.PropPos, target.Name, name)
+		return ix.renamePromotedAt(r, pos.File, target.PropPos, target.Name, name, opts)
 
 	case facts.VarLocal, facts.VarClosureParam:
 		ranges, err := target.Edits(name)
 		if err != nil {
-			return nil, formatRenameIssue(pos.File, err)
+			return agentlsp.Renaming{}, formatRenameIssue(pos.File, err)
 		}
-		return sortCompactEdits(appendRangeEdits(nil, pos.File, ranges, name)), nil
+		return agentlsp.Renaming{Edits: sortCompactEdits(appendRangeEdits(nil, pos.File, ranges, name))}, nil
 
 	case facts.VarFuncParam:
 		funcKey, err := ix.declKeyAt(rel, target.DeclPos)
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 		if funcKey == "" {
-			return nil, fmt.Errorf("function declaration not found (file changed since Open) at %s:%d:%d",
+			return agentlsp.Renaming{}, fmt.Errorf("function declaration not found (file changed since Open) at %s:%d:%d",
 				pos.File, target.DeclPos.Line, target.DeclPos.Column)
 		}
-		return ix.renameFuncParam(r, funcKey, target.ParamPos, name, varFiles)
+		edits, err := ix.renameFuncParam(r, funcKey, target.ParamPos, name, varFiles)
+		if err != nil {
+			return agentlsp.Renaming{}, err
+		}
+		return agentlsp.Renaming{Edits: edits}, nil
 
 	case facts.VarMethodParam:
 		mKey, err := ix.declKeyAt(rel, target.DeclPos)
 		if err != nil {
-			return nil, err
+			return agentlsp.Renaming{}, err
 		}
 		if mKey == "" {
-			return nil, fmt.Errorf("method declaration not found (file changed since Open) at %s:%d:%d",
+			return agentlsp.Renaming{}, fmt.Errorf("method declaration not found (file changed since Open) at %s:%d:%d",
 				pos.File, target.DeclPos.Line, target.DeclPos.Column)
 		}
-		return ix.renameMethodParam(r, mKey, target.ParamPos, name, varFiles)
+		edits, err := ix.renameMethodParam(r, mKey, target.ParamPos, name, varFiles)
+		if err != nil {
+			return agentlsp.Renaming{}, err
+		}
+		return agentlsp.Renaming{Edits: edits}, nil
 	}
-	return nil, nil
+	return agentlsp.Renaming{}, nil
 }
 
 func appendRangeEdits(edits []agentlsp.Edit, file string, ranges []facts.Range, newName string) []agentlsp.Edit {

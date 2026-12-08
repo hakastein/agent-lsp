@@ -39,9 +39,19 @@ type Edit struct {
 	NewText string
 }
 
-// Renaming is the answer of Rename: the edits of every file. Rename writes nothing.
+// Renaming is the answer of Rename: the edits of every file and the places Rename could not resolve. Rename writes
+// nothing.
 type Renaming struct {
 	Edits []Edit
+	// Dynamic holds the accesses to a member with the name and kind of the renamed one that resolve to no symbol, in
+	// the order of files, lines and columns. With RenameOptions.Dynamic, Edits rename them too.
+	Dynamic []Location
+}
+
+// RenameOptions are the options of a Rename question.
+type RenameOptions struct {
+	// Dynamic renames the places of Renaming.Dynamic too.
+	Dynamic bool
 }
 
 // Origin says where a declaration lives: under the root, or outside the code of the root (the standard library,

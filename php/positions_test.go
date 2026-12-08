@@ -45,7 +45,7 @@ func TestPositionThatIsNotAPlaceIsAnError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			decls, declsErr := ix.Definition(tt.at)
 			refs, refsErr := ix.References(tt.at)
-			ren, renErr := ix.Rename(tt.at, "x")
+			ren, renErr := ix.Rename(tt.at, "x", agentlsp.RenameOptions{})
 
 			assert.Empty(t, decls)
 			assert.Equal(t, agentlsp.References{}, refs)

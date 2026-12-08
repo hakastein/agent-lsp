@@ -407,6 +407,9 @@ func TestMemberReferences(t *testing.T) {
 			impls: []string{"root src/traits.php:46:21 greet"}}},
 		{"base method ignores abstract trait method in implementations", place{"src/traits.php", "hello(): string\n    {\n        return 'base-hello';"}, shownRefs{
 			uses: []string{"root src/traits.php:82:23 hello"}}},
+		{"private method in nested trait includes override in using class only",
+			place{"src/traits.php", "nestedPriv(): void\n    {\n    }\n}\n\ntrait NestedPrivOuter"}, shownRefs{
+				impls: []string{"root src/traits.php:160:22 nestedPriv"}}},
 		{"variadic callable references fn2", place{"src/global.php", "fn2(): void"}, shownRefs{
 			uses: []string{"root src/flow.php:107:15 fn2"}}},
 		{"variadic callable references fn3", place{"src/global.php", "fn3(): void"}, shownRefs{

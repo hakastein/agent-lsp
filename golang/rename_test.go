@@ -36,49 +36,54 @@ func TestRename(t *testing.T) {
 		name  string
 		at    place
 		to    string
+		opts  agentlsp.RenameOptions
 		edits []place // in the order of files, lines and columns
 	}{
-		{"method, from a call", place{"main.go", "Add(cart.Item"}, "Put", []place{
+		{"method, from a call", place{"main.go", "Add(cart.Item"}, "Put", agentlsp.RenameOptions{}, []place{
 			{cartGo, "Add puts"}, {cartGo, "Add(it Item)"}, {discountGo, "Add(it)"}, {restockGo, "Add(c.Items[0])"},
 			{"main.go", "Add(cart.Item"},
 		}},
-		{"interface method and the implementation converted to it", place{cartGo, "Price(it Item)"}, "Cost", []place{
+		{"method with Dynamic option leaves Dynamic empty and edits unchanged", place{"main.go", "Add(cart.Item"}, "Put", agentlsp.RenameOptions{Dynamic: true}, []place{
+			{cartGo, "Add puts"}, {cartGo, "Add(it Item)"}, {discountGo, "Add(it)"}, {restockGo, "Add(c.Items[0])"},
+			{"main.go", "Add(cart.Item"},
+		}},
+		{"interface method and the implementation converted to it", place{cartGo, "Price(it Item)"}, "Cost", agentlsp.RenameOptions{}, []place{
 			{cartGo, "Price is the price"}, {cartGo, "Price(it Item)"}, {discountGo, "Price(it)"},
 			{listGo, "Price is the price"}, {listGo, "Price(it Item)"}, {listGo, "Price(it)"},
 		}},
-		{"interface type, without the types that implement it", place{cartGo, "Pricer interface"}, "Quoter", []place{
+		{"interface type, without the types that implement it", place{cartGo, "Pricer interface"}, "Quoter", agentlsp.RenameOptions{}, []place{
 			{cartGo, "Pricer prices"}, {cartGo, "Pricer interface"}, {discountGo, "Pricer, it"}, {listGo, "Pricer, it"},
 			{pricersGo, "Pricer{List"},
 		}},
-		{"interface method, an implementation not converted to it", place{namerGo, "String() string"}, "Name", []place{
+		{"interface method, an implementation not converted to it", place{namerGo, "String() string"}, "Name", agentlsp.RenameOptions{}, []place{
 			{namerGo, "String() string"},
 		}},
-		{"function of the tests, from a file built for windows only", place{"cart/backup_windows_test.go", "fill()"}, "empty",
+		{"function of the tests, from a file built for windows only", place{"cart/backup_windows_test.go", "fill()"}, "empty", agentlsp.RenameOptions{},
 			[]place{{"cart/backup_windows_test.go", "fill()"}, {fillTestGo, "fill is"}, {fillTestGo, "fill() *Cart"},
 				{"cart/save_other_test.go", "fill()"}}},
-		{"whitespace", place{"main.go", "\tbasket.Add"}, "x", nil},
-		{"function declared for the platforms apart", place{storeOtherGo, "store(c *Cart"}, "keep", []place{
+		{"whitespace", place{"main.go", "\tbasket.Add"}, "x", agentlsp.RenameOptions{}, nil},
+		{"function declared for the platforms apart", place{storeOtherGo, "store(c *Cart"}, "keep", agentlsp.RenameOptions{}, []place{
 			{saveGo, "store(c, c.path())"}, {storeOtherGo, "store keeps"}, {storeOtherGo, "store(c *Cart"},
 			{storeWindowsGo, "store keeps"}, {storeWindowsGo, "store(c *Cart"}, {storeWindowsGo, "store(c, c.path()+"},
 		}},
-		{"method declared for the platforms apart", place{storeWindowsGo, "path() string"}, "file", []place{
+		{"method declared for the platforms apart", place{storeWindowsGo, "path() string"}, "file", agentlsp.RenameOptions{}, []place{
 			{saveGo, "path())"}, {storeOtherGo, "path is the file"}, {storeOtherGo, "path() string"},
 			{storeWindowsGo, "path is the file"}, {storeWindowsGo, "path() string"}, {storeWindowsGo, "path()+"},
 		}},
 		{"files no platform builds without the name: in a comment, a string, another package, of the same name too, not after the import name",
-			place{cartGo, "MinItems = 0"}, "Least", []place{{cartGo, "MinItems = 0"}}},
-		{"local variable with the name of a local in a file no platform builds", place{"cart/save_other_test.go", "t *testing"}, "tb",
+			place{cartGo, "MinItems = 0"}, "Least", agentlsp.RenameOptions{}, []place{{cartGo, "MinItems = 0"}}},
+		{"local variable with the name of a local in a file no platform builds", place{"cart/save_other_test.go", "t *testing"}, "tb", agentlsp.RenameOptions{},
 			[]place{{"cart/save_other_test.go", "t *testing"}, {"cart/save_other_test.go", "t.Fatal"}}},
-		{"doc comment edits only the leading name and doc links, not prose", place{linksGo, "Links = 0"}, "HardLinks", []place{
+		{"doc comment edits only the leading name and doc links, not prose", place{linksGo, "Links = 0"}, "HardLinks", agentlsp.RenameOptions{}, []place{
 			{linksGo, "Links counts"}, {linksGo, "Links] for"}, {linksGo, "Links = 0"}, {linksGo, "Links]."}, {linksGo, "Links + 1"},
 		}},
-		{"doc comment whose first word is not the name is not edited", place{linksGo, "Notes = Links"}, "Memos", []place{
+		{"doc comment whose first word is not the name is not edited", place{linksGo, "Notes = Links"}, "Memos", agentlsp.RenameOptions{}, []place{
 			{linksGo, "Notes = Links"},
 		}},
-		{"doc comment after a directive edits only the leading name of the next comment", place{linksGo, "Tags = 0"}, "Markers", []place{
+		{"doc comment after a directive edits only the leading name of the next comment", place{linksGo, "Tags = 0"}, "Markers", agentlsp.RenameOptions{}, []place{
 			{linksGo, "Tags marks"}, {linksGo, "Tags = 0"},
 		}},
-		{"doc comment starting with a longer word with the name as prefix is not edited", place{linksGo, "Kind = 0"}, "Sort", []place{
+		{"doc comment starting with a longer word with the name as prefix is not edited", place{linksGo, "Kind = 0"}, "Sort", agentlsp.RenameOptions{}, []place{
 			{linksGo, "Kind = 0"},
 		}},
 	}
@@ -88,7 +93,7 @@ func TestRename(t *testing.T) {
 			var got agentlsp.Renaming
 			var err error
 			session(t, root, func(ix *golang.Index) {
-				got, err = ix.Rename(tt.at.position(t, root), tt.to)
+				got, err = ix.Rename(tt.at.position(t, root), tt.to, tt.opts)
 			})
 			require.NoError(t, err)
 			assert.Equal(t, agentlsp.Renaming{Edits: renames(t, root, tt.edits, tt.to)}, got)
@@ -133,7 +138,7 @@ func TestRenameRefusals(t *testing.T) {
 	errs := make([]error, len(tests))
 	session(t, root, func(ix *golang.Index) {
 		for i, tt := range tests {
-			_, errs[i] = ix.Rename(tt.at.position(t, root), tt.to)
+			_, errs[i] = ix.Rename(tt.at.position(t, root), tt.to, agentlsp.RenameOptions{})
 		}
 	})
 	for i, tt := range tests {
@@ -149,8 +154,8 @@ func TestRenameOfAPackageIsNotSupported(t *testing.T) {
 	root := newRoot(t)
 	var clauseErr, importErr error
 	session(t, root, func(ix *golang.Index) {
-		_, clauseErr = ix.Rename(place{cartGo, "cart\n\nimport"}.position(t, root), "basket")
-		_, importErr = ix.Rename(place{"main.go", "cart.Item"}.position(t, root), "basket")
+		_, clauseErr = ix.Rename(place{cartGo, "cart\n\nimport"}.position(t, root), "basket", agentlsp.RenameOptions{})
+		_, importErr = ix.Rename(place{"main.go", "cart.Item"}.position(t, root), "basket", agentlsp.RenameOptions{})
 	})
 	assert.ErrorIs(t, clauseErr, agentlsp.ErrNotSupported)
 	assert.ErrorIs(t, importErr, agentlsp.ErrNotSupported)
@@ -162,7 +167,7 @@ func TestRenameInVendor(t *testing.T) {
 	root := filepath.Join(filepath.Dir(newRoot(t)), "vendored")
 	var err error
 	session(t, root, func(ix *golang.Index) {
-		_, err = ix.Rename(place{"main.go", "Amount(300)"}.position(t, root), "Sum")
+		_, err = ix.Rename(place{"main.go", "Amount(300)"}.position(t, root), "Sum", agentlsp.RenameOptions{})
 	})
 	assert.ErrorContains(t, err, "Amount is declared outside the root (vendor) at "+
 		filepath.Join(root, "vendor", "example.com", "money", "money.go")+":5:6")
