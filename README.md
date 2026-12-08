@@ -248,12 +248,14 @@ from the repository top down to `root`.
   code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic` too; name conflicts at
   unknown receivers cannot be checked. `Sums` holds, by `Edit.File`, the SHA-256 of each edited file's content at
   `Open` (`nil` when `Edits` is empty; files of renamed `Dynamic` accesses enter `Sums` only with
-  `RenameOptions.Dynamic`); every edit of a file is computed from that content. `Rename` writes nothing; edits and
-  `Dynamic` come in file, line and column order without duplicates. It refuses declarations or uses in vendor code, in
-  the PHP stubs or outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names,
-  files changed since `Open` when re-read for variable, parameter or promoted-parameter renames (`file changed since
-  Open`, naming the file), and name conflicts, each with the location;
-  renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  `RenameOptions.Dynamic`); every edit of a file is computed from that content. `Rename` runs all index reads in one
+  read-only transaction and verifies that each edited file's root-map row in that transaction still matches the hash
+  recorded at `Open`, and checks fresh disk reads (variables, parameters, promoted parameters) against that same hash.
+  `Rename` writes nothing; edits and `Dynamic` come in file, line and column order without duplicates. It refuses
+  declarations or uses in vendor code, in the PHP stubs or outside the root (naming the origin in the error), magic
+  methods (`__*`), invalid or reserved names, files changed since `Open` on disk or in the shared cache (`file changed
+  since Open`, naming the file), and name conflicts, each with the location; renaming a namespace fails with
+  `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:

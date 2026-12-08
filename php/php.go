@@ -191,12 +191,19 @@ type Options struct {
 	Vendor []string
 }
 
+// querier is the read interface shared by *cachedb.DB and *sql.Tx.
+type querier interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
 // Index is the index of the .php files under one root and of the stubs.
 type Index struct {
 	root     string
 	vendors  []string                     // vendor directories relative to root with forward slashes, cleaned
 	sums     map[string][sha256.Size]byte // root map at Open: path relative to root with forward slashes → sha256
 	db       *cachedb.DB
+	q        querier
 	salt     []byte
 	stubs    string // the root of the stubs in php2_files
 	stubsDir string // <cache dir>/agent-lsp/php-stubs/<digest>
@@ -251,7 +258,7 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 	if err != nil {
 		return nil, err
 	}
-	ix := &Index{root: root, vendors: explicitVendors, db: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
+	ix := &Index{root: root, vendors: explicitVendors, db: db, q: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
 	if err := ix.open(stubs, opts, vendorDir, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
@@ -735,7 +742,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	if err != nil {
 		return nil, fmt.Errorf("php: outline %s: %w", file, err)
 	}
-	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ? AND f.path = ? AND substr(d.key, 3, 1) != '~' ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
@@ -757,7 +764,7 @@ type keyedSymbol struct {
 // symbols is the declarations in the root and the stubs that satisfy cond with arg: those of the root, then those
 // of its vendor directory, then those of the stubs.
 func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
-	rows, err := ix.db.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE `+cond+` AND x.salt = ? AND f.root IN (?, ?) ORDER BY f.path, d.sl, d.sc`,
@@ -811,7 +818,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 	const file = `FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`
 	args := []any{ix.salt, ix.root, rel, ix.stubs, pos.Line, pos.Column}
-	rows, err := ix.db.Query(`SELECT t.key, t.fallback `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at, args...)
+	rows, err := ix.q.Query(`SELECT t.key, t.fallback `+file+` JOIN php2_links t ON t.facts = x.id WHERE `+at, args...)
 	var linkKeys []string
 	if err := scanRows(rows, err, func() error {
 		var key, fallback string
@@ -828,7 +835,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 			return []string{key}, r.err
 		}
 	}
-	rows, err = ix.db.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
+	rows, err = ix.q.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
 		args...)
 	type memberAccess struct {
 		kind, name, receiver string
@@ -875,7 +882,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 		anonFilter = ` AND substr(t.key, 1, 3) != 'c:~'`
 	}
 	var key string
-	err = ix.db.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
+	err = ix.q.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
 		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

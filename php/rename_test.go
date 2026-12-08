@@ -2,6 +2,7 @@ package php_test
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1864,5 +1865,26 @@ func TestRenameSumsAfterDiskChange(t *testing.T) {
 
 		_, err := ix.Rename(at, "item", agentlsp.RenameOptions{})
 		assert.ErrorContains(t, err, "file changed since Open at "+varsPath)
+	})
+
+	t.Run("method rename refuses file rewritten in shared cache by another Open", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "rename")
+		usagePath := filepath.Join(root, filepath.FromSlash(renUsage))
+		v1, err := os.ReadFile(usagePath)
+		require.NoError(t, err)
+		at := startPos(identLocation(t, root, place{renCart, "add(int $qty)"}))
+
+		ix1, _ := open(t, root)
+		v2 := []byte(strings.Replace(string(v1), "    $c->add(", "        $c->add(", 1))
+		require.NotEqual(t, v1, v2)
+		require.NoError(t, os.WriteFile(usagePath, v2, 0o600))
+		ix2, _ := open(t, root)
+		require.NoError(t, ix2.Close())
+		require.NoError(t, os.WriteFile(usagePath, v1, 0o600))
+
+		_, err = ix1.Rename(at, "put", agentlsp.RenameOptions{})
+		assert.EqualError(t, err, fmt.Sprintf("php: rename at %s:%d:%d: file changed since Open at %s",
+			at.File, at.Line, at.Column, usagePath))
 	})
 }

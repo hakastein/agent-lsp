@@ -50,7 +50,7 @@ func (r *resolver) isDeclared(key string) bool {
 	if seen || r.err != nil {
 		return ok
 	}
-	if err := r.ix.db.QueryRow(`SELECT `+declared(`?3`), r.ix.salt, r.ix.root, key, r.ix.stubs).Scan(&ok); err != nil {
+	if err := r.ix.q.QueryRow(`SELECT `+declared(`?3`), r.ix.salt, r.ix.root, key, r.ix.stubs).Scan(&ok); err != nil {
 		r.err = r.ix.db.Err(err)
 	}
 	r.declared[key] = ok
@@ -63,7 +63,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	if info, seen := r.keys[key]; seen || r.err != nil {
 		return info
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT d.facts, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
+	rows, err := r.ix.q.Query(`SELECT DISTINCT d.facts, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
 		FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		LEFT JOIN php2_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
@@ -316,7 +316,7 @@ func (r *resolver) declParams(key string) []facts.Param {
 	if ps, seen := r.params[key]; seen || r.err != nil {
 		return ps
 	}
-	rows, err := r.ix.db.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php2_params t
+	rows, err := r.ix.q.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php2_params t
 		JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	var ps []facts.Param
@@ -801,12 +801,12 @@ func (r *resolver) subtypes(class, memberKey string, traitOnly bool) []string {
 		var rows *sql.Rows
 		var err error
 		if traitOnly {
-			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php2_relations t
+			rows, err = r.ix.q.Query(`SELECT DISTINCT t.key FROM php2_relations t
 				JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 				WHERE t.target = ?1 AND t.kind = ?2 AND x.salt = ?3 AND f.root IN (?4, ?5)`,
 				queue[0], facts.RelTrait, r.ix.salt, r.ix.root, r.ix.stubs)
 		} else {
-			rows, err = r.ix.db.Query(`SELECT DISTINCT t.key FROM php2_relations t
+			rows, err = r.ix.q.Query(`SELECT DISTINCT t.key FROM php2_relations t
 				JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 				WHERE t.target = ?1 AND t.kind IN (?2, ?3, ?4) AND x.salt = ?5 AND f.root IN (?6, ?7)`,
 				queue[0], facts.RelTrait, facts.RelExtends, facts.RelImplements, r.ix.salt, r.ix.root, r.ix.stubs)
@@ -915,7 +915,7 @@ func (r *resolver) uses(key string, includeAliases bool) []useSite {
 }
 
 func (r *resolver) linkUses(key string) []useSite {
-	rows, err := r.ix.db.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec, r.esl, r.esc, r.eel, r.eec FROM php2_links r
+	rows, err := r.ix.q.Query(`SELECT f.path, r.sl, r.sc, r.el, r.ec, r.esl, r.esc, r.eel, r.eec FROM php2_links r
 		JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE x.salt = ?1 AND f.root = ?2 AND (r.key = ?3 OR r.fallback = ?3 AND NOT `+declared(`r.key`)+`)`,
 		r.ix.salt, r.ix.root, key, r.ix.stubs)
@@ -948,7 +948,7 @@ type memberRow struct {
 func (r *resolver) memberRows(kind, name string, lnames []string) []memberRow {
 	var found []memberRow
 	for _, lname := range lnames {
-		rows, err := r.ix.db.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
+		rows, err := r.ix.q.Query(`SELECT f.path, m.kind, m.name, m.receiver, m.sl, m.sc, m.el, m.ec FROM php2_members m
 			JOIN php2_facts x ON x.id = m.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
@@ -1009,7 +1009,7 @@ func (r *resolver) unresolvedUses(kind, name string, privateCallers []string) []
 
 // candidateAt resolves a callback candidate at pos in the root file rel to the declaration key(s) it names.
 func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, error) {
-	rows, err := r.ix.db.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.kind, t.target, t.name, t.receiver,
+	rows, err := r.ix.q.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.kind, t.target, t.name, t.receiver,
 		t.sl, t.sc, t.el, t.ec, t.csl, t.csc, t.cel, t.cec
 		FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_candidates t ON t.facts = x.id
@@ -1094,7 +1094,7 @@ func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 	}
 	var found []candUse
 	for _, filter := range filters {
-		rows, err := r.ix.db.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver, `+cols+`
+		rows, err := r.ix.q.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver, `+cols+`
 			FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, filter, kindArg, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
