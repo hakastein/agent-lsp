@@ -4,10 +4,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	agentlsp "github.com/hakastein/agent-lsp"
 )
 
 // The syntax root holds valid PHP that the parser must not lose: a class named Enum and its subclass, strings
-// with the b prefix, and a real enum next to them.
+// with the b prefix, a real enum next to them, and simple string interpolation with a literal tail.
 var (
 	enumLabel  = place{"src/Shop/Enum.php", "label(string $lang)"}
 	enumCall   = place{"src/enums.php", "label('en')"}
@@ -21,6 +24,16 @@ var (
 		{"src/bytes.php", "add(b'bin')"},
 		{"src/bytes.php", `add(b"x{$y}")`},
 	}
+
+	interpInnerLabel = place{"src/interp.php", "label = 'in'"}
+	interpOuterName  = place{"src/interp.php", "name = 'n'"}
+	interpNameTail   = place{"src/interp.php", "name->x {"}
+	interpTailX      = place{"src/interp.php", "x {$this->inner->label}"}
+	interpLabelUse   = place{"src/interp.php", "label}"}
+	interpNameIndex  = place{"src/interp.php", "name[0]"}
+	interpVarDecl    = place{"src/interp.php", "o = new Outer()"}
+	interpVarUse     = place{"src/interp.php", `o->name->x"`}
+	interpVarName    = place{"src/interp.php", `name->x"`}
 )
 
 func TestSyntaxDefinition(t *testing.T) {
@@ -39,6 +52,10 @@ func TestSyntaxDefinition(t *testing.T) {
 		{"call with an interpolated b string argument", bytesAddCalls[1], []place{syntaxAdd}},
 		{"method of a class with b strings", packCall, []place{bytesPack}},
 		{"method of a real enum, asked at its declaration", suitColor, []place{suitColor}},
+		{"property in simple interpolation followed by ->x tail", interpNameTail, []place{interpOuterName}},
+		{"literal ->x tail after simple interpolation resolves to nothing", interpTailX, nil},
+		{"member in brace interpolation after simple interpolation with ->x tail", interpLabelUse, []place{interpInnerLabel}},
+		{"property in simple interpolation followed by [0] tail", interpNameIndex, []place{interpOuterName}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -60,10 +77,45 @@ func TestSyntaxReferences(t *testing.T) {
 		{"method of a class named Enum", enumLabel, []place{enumCall, methodCall}},
 		{"method called with b string arguments", syntaxAdd, bytesAddCalls},
 		{"method of a class with b strings", bytesPack, []place{packCall}},
+		{"property used inside brace interpolation after simple interpolation with ->x tail", interpInnerLabel, []place{interpLabelUse}},
+		{"property used in simple interpolations with literal tails", interpOuterName, []place{interpNameTail, interpNameIndex, interpVarName}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.ElementsMatch(t, locations(t, root, tt.want), uses(t, ix, root, tt.at))
+		})
+	}
+}
+
+func TestSyntaxRename(t *testing.T) {
+	tests := []struct {
+		name  string
+		at    place
+		to    string
+		edits []place
+	}{
+		{
+			name:  "property in brace interpolation after simple interpolation with ->x tail",
+			at:    interpInnerLabel,
+			to:    "title",
+			edits: []place{interpInnerLabel, interpLabelUse},
+		},
+		{
+			name:  "variable in simple interpolation with ->x tail leaves tail untouched",
+			at:    interpVarUse,
+			to:    "item",
+			edits: []place{interpVarDecl, interpVarUse},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "syntax")
+			ix, _ := open(t, root)
+
+			got, err := ix.Rename(tt.at.position(t, root), tt.to)
+			require.NoError(t, err)
+			assert.Equal(t, agentlsp.Renaming{Edits: renameEdits(t, root, tt.edits, tt.to)}, got)
 		})
 	}
 }

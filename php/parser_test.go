@@ -86,7 +86,7 @@ func TestIndexOfAnotherParserIsNotReused(t *testing.T) {
 			got, log := tt.second(t, root, enumLabel)
 
 			assert.ElementsMatch(t, locations(t, root, tt.want), got)
-			assert.Contains(t, log, indexed(6, 6))
+			assert.Contains(t, log, indexed(7, 7))
 		})
 	}
 }

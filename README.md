@@ -390,7 +390,7 @@ program that imports agent-lsp copies both `replace` lines into its own `go.mod`
 
 ```
 replace (
-	github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261203163711-18a1b3420854
+	github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261208150447-3b994a33ee02
 	github.com/go-git/go-git/v6 => github.com/hakastein/go-git/v6 v6.0.0-20261204120950-4eab87ae5321
 )
 ```
@@ -400,9 +400,10 @@ replace (
   class constants, property hooks (including with default values and on promoted constructor parameters), asymmetric
   visibility (`private(set)`, `protected(set)`, `public(set)`), `new` without parentheses before `->`, `::` and `[`,
   `readonly` anonymous classes, attributes on `const`, reserved words as enum `case` names, and `exit`/`die`/`clone`
-  declarations in the stubs. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was
+  declarations in the stubs; simple string interpolation takes a single property or index, leaving a trailing `->x` or
+  `[0]` as literal text. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was
   already a parse error; only the recovered tree changes). Without the `replace` line the program is built with the
-  upstream parser, which loses classes that use this syntax.
+  upstream parser, which loses code that uses this syntax.
 - **gitignore matcher** (`github.com/go-git/go-git/v6`): beyond upstream `go-git/v6`, the fork's
   `plumbing/format/gitignore` matches git's directory-first evaluation, exact-path pattern matching, `[!x]` wildmatch
   brackets, and trailing segment alignment after `**` (such as `a/**/*` with `!a/b`). Without the `replace` line the
