@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.15.0
+
+- PHP: `php.Open(root, php.Options{Ignore, Vendor}, logf)` вместо `php.Open(root, ignore, logf)`. Несовместимое
+  изменение API: вызов передаёт прежние правила игнора полем `Ignore` (#65).
+- PHP: vendor — каталог `config.vendor-dir` и каталоги, где Composer оставил `composer/installed.json`; `Options.Vendor`
+  задаёт каталоги явно и заменяет найденные, неверный путь — ошибка `Open`. Каталог проекта с именем `vendor` без
+  установки Composer — код корня: `Rename` правит его, а не отказывает (#65).
+- PHP: отказ `Rename` называет причину: `in vendor code`, `in the PHP stubs` или `outside the root` (#65).
+
 ## v0.14.1
 
 - PHP: простая интерполяция в строке берёт одно свойство или один индекс, хвост `->x`/`[0]` — текст, как в PHP.
