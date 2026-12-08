@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 3"
+const rules = "php2 rules 4"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -460,7 +460,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	defer param.Close()
 	for _, d := range f.Decls {
 		n, e, r := d.NameRange, d.EditRange, d.Range
-		if _, err := decl.Exec(id, d.Key, strings.ToLower(d.Name), string(d.Kind), d.Name, d.Container, d.NS,
+		if _, err := decl.Exec(id, d.Key, facts.Fold(d.Name), string(d.Kind), d.Name, d.Container, d.NS,
 			n.Start.Line, n.Start.Column, n.End.Line, n.End.Column,
 			e.Start.Line, e.Start.Column, e.End.Line, e.End.Column,
 			r.Start.Line, r.Start.Column, r.End.Line, r.End.Column, d.Signature, d.Doc); err != nil {
@@ -484,7 +484,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	}
 	defer member.Close()
 	for _, m := range f.Members {
-		if _, err := member.Exec(id, m.Kind, strings.ToLower(m.Name), m.Name, m.Receiver.String(), m.Range.Start.Line,
+		if _, err := member.Exec(id, m.Kind, facts.Fold(m.Name), m.Name, m.Receiver.String(), m.Range.Start.Line,
 			m.Range.Start.Column, m.Range.End.Line, m.Range.End.Column); err != nil {
 			return err
 		}
@@ -497,7 +497,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 	}
 	defer cand.Close()
 	for _, c := range f.Candidates {
-		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Form, c.Kind, c.Target, strings.ToLower(c.Name),
+		if _, err := cand.Exec(id, c.Callee.String(), c.ArgPos, c.ArgName, c.Form, c.Kind, c.Target, facts.Fold(c.Name),
 			c.Name, c.Receiver.String(), c.Range.Start.Line, c.Range.Start.Column, c.Range.End.Line, c.Range.End.Column,
 			c.Edit.Start.Line, c.Edit.Start.Column, c.Edit.End.Line, c.Edit.End.Column,
 			c.ClassRange.Start.Line, c.ClassRange.Start.Column, c.ClassRange.End.Line, c.ClassRange.End.Column,
@@ -553,7 +553,7 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		}
 		defer ta.Close()
 		for _, a := range f.TraitAliases {
-			if _, err := ta.Exec(id, a.Class, strings.ToLower(a.Alias), a.Alias, strings.Join(a.Traits, "|"), a.Orig,
+			if _, err := ta.Exec(id, a.Class, facts.Fold(a.Alias), a.Alias, strings.Join(a.Traits, "|"), a.Orig,
 				a.Range.Start.Line, a.Range.Start.Column, a.Range.End.Line, a.Range.End.Column); err != nil {
 				return err
 			}
@@ -649,14 +649,17 @@ func declared(key string) string {
 }
 
 // Symbols is the declarations with the name: a bare name (Cart, add), a name in its class (Cart::add), a name in
-// its namespace (Shop\Cart, \Shop\Cart, Shop\Cart::add). A bare name matches the last segment of every qualified
-// name. Names compare as PHP compares them: case-insensitively, but for the names of constants, class constants and
-// properties. Declarations of the root, its vendor directory and the stubs are searched; those of the root come
-// first, then those of its vendor directory, then those of the stubs, each in the order of their files and lines.
+// its namespace (Shop\Cart, Shop\Cart::add), or a name with a leading `\` (\Cart, \Shop\Cart, \Shop\Cart::add)
+// matching only declarations with that full qualified name from the root. Without a leading `\`, a name matches the
+// end of a qualified name at a `\` or `::` boundary. Names compare as PHP compares them: ASCII case-insensitively,
+// but for the names of constants, class constants and properties. Declarations of the root, its vendor directory and
+// the stubs are searched; those of the root come first, then those of its vendor directory, then those of the stubs,
+// each in the order of their files and lines.
 func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
+	full := strings.HasPrefix(name, `\`)
 	q := strings.TrimPrefix(name, `\`)
 	i := strings.LastIndexAny(q, `\:`) + 1
-	lower, constant := strings.ToLower(q), strings.ToLower(q[:i])+q[i:]
+	lower, constant := facts.Fold(q), facts.Fold(q[:i])+q[i:]
 	syms, err := ix.symbols(`d.lname = ? AND substr(d.key, 3, 1) != '~'`, lower[i:])
 	var out []agentlsp.Symbol
 	for _, s := range syms {
@@ -664,7 +667,7 @@ func (ix *Index) Symbols(name string) ([]agentlsp.Symbol, error) {
 		if s.Kind == agentlsp.KindConst || s.Kind == agentlsp.KindClassConst || s.Kind == agentlsp.KindProperty {
 			want = constant
 		}
-		if qualified == want || strings.HasSuffix(qualified, `\`+want) || strings.HasSuffix(qualified, "::"+want) {
+		if qualified == want || !full && (strings.HasSuffix(qualified, `\`+want) || strings.HasSuffix(qualified, "::"+want)) {
 			out = append(out, s.Symbol)
 		}
 	}

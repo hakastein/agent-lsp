@@ -692,7 +692,7 @@ func (c *collector) setParamDoc(params []ast.Vertex, pd *parsedDoc) {
 
 func hasModifier(mods []ast.Vertex, want string) bool {
 	for _, m := range mods {
-		if strings.EqualFold(identName(m), want) {
+		if Fold(identName(m)) == Fold(want) {
 			return true
 		}
 	}
@@ -983,7 +983,7 @@ func (c *collector) ExprFunctionCall(n *ast.ExprFunctionCall) {
 	}
 	skipCandidates := false
 	if part, ok := parts[len(parts)-1].(*ast.NamePart); ok {
-		fnName := strings.ToLower(string(part.Value))
+		fnName := Fold(string(part.Value))
 		switch fnName {
 		case "extract":
 			c.event(n, event{kind: dynamic})

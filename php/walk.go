@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
+
+	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
 // phpFiles lists the .php files under root, relative, with forward slashes, sorted, following git ignore rules,
@@ -632,7 +634,7 @@ func readCoreExcludesFile(path string) (val string, found bool, err error) {
 			if end < 0 {
 				continue
 			}
-			inCore = strings.EqualFold(s[1:end], "core")
+			inCore = facts.Fold(s[1:end]) == "core"
 			s = strings.TrimLeft(s[end+1:], " \t")
 			if s == "" || s[0] == '#' || s[0] == ';' {
 				continue
@@ -646,7 +648,7 @@ func readCoreExcludesFile(path string) (val string, found bool, err error) {
 			continue
 		}
 		key := strings.TrimSpace(s[:eq])
-		if !strings.EqualFold(key, "excludesfile") {
+		if facts.Fold(key) != "excludesfile" {
 			continue
 		}
 		val = parseGitConfigValue(s[eq+1:])

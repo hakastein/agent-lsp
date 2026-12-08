@@ -107,8 +107,15 @@ func (p place) location(t *testing.T, root string) agentlsp.Location {
 	text := string(src)
 	require.Equal(t, 1, strings.Count(text, p.needle), "needle %q in %s", p.needle, p.file)
 	at := strings.Index(text, p.needle)
-	word := len(p.needle) - len(strings.TrimLeft(p.needle,
-		`abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_\`))
+	word := 0
+	for word < len(p.needle) {
+		b := p.needle[word]
+		if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '\\' || b >= 0x80 {
+			word++
+			continue
+		}
+		break
+	}
 	line := strings.Count(text[:at], "\n") + 1
 	column := at - strings.LastIndex(text[:at], "\n")
 	return agentlsp.Location{File: path, Line: line, Column: column, EndLine: line, EndColumn: column + word}
