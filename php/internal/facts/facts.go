@@ -516,10 +516,16 @@ func (c *collector) stmtHint(st ast.Vertex, blockEnd int) {
 		if len(cs) == 0 {
 			continue
 		}
+		after := p.StartPos
+		if fe, ok := st.(*ast.StmtForeach); ok && fe.AmpersandTkn == nil && variable(fe.Var) == tag.name {
+			if vp := fe.Var.GetPosition(); vp != nil {
+				after = vp.EndPos
+			}
+		}
 		c.events = append(c.events, event{
 			kind:  varHint,
 			at:    p.StartPos,
-			after: p.StartPos,
+			after: after,
 			end:   blockEnd,
 			name:  tag.name,
 			r:     recv{classes: cs, caller: selfClass},

@@ -310,6 +310,15 @@ func TestMemberDefinition(t *testing.T) {
 		{"B7 class with differing hierarchy gives unknown receiver (B)", place{"src/dup_b.php", "bOnly();\n    $sh->aOnly"}, nil},
 		{"B7 class with identical hierarchy resolves", place{"src/dup_b.php", "aOnly();\n}"},
 			[]string{"root src/dup_a.php:6:21 aOnly"}},
+		// #49: inline @var before foreach by value
+		{"inline @var before foreach by value resolves loop variable", place{"src/foreach_var.php", "target(); // before-foreach"},
+			[]string{"root src/foreach_var.php:7:21 target"}},
+		{"inline @var inside foreach body resolves loop variable", place{"src/foreach_var.php", "target(); // inside-foreach"},
+			[]string{"root src/foreach_var.php:7:21 target"}},
+		{"inline @var before foreach by reference is ignored", place{"src/foreach_var.php", "target(); // ref-foreach"}, nil},
+		{"inline @var before foreach cleared by write in body", place{"src/foreach_var.php", "target(); // after-overwrite"}, nil},
+		{"inline @var before foreach does not type key variable", place{"src/foreach_var.php", "target(); // key-foreach"}, nil},
+		{"inline @var before foreach does not type destructured variable", place{"src/foreach_var.php", "target(); // list-foreach"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -477,6 +486,13 @@ func TestMemberReferences(t *testing.T) {
 			place{"src/visibility.php", "release(): void;\n\n    public function block"}, shownRefs{
 				uses:  []string{"root src/visibility.php:149:16 release"},
 				impls: []string{"root src/visibility.php:155:21 release"}}},
+		// #49: Link::target references include @var before foreach and inside foreach, excluding ref/overwrite/key/list
+		{"inline @var before foreach enters References",
+			place{"src/foreach_var.php", "target(): void"}, shownRefs{
+				uses: []string{
+					"root src/foreach_var.php:16:16 target",
+					"root src/foreach_var.php:24:16 target",
+				}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
