@@ -373,9 +373,6 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 	if r.err != nil {
 		return agentlsp.Renaming{}, r.err
 	}
-	if ambigClass != "" {
-		return agentlsp.Renaming{}, ix.ambiguousClassError(ix.memberLabel(seedKeys, seedAliasOwners, oldName), ambigClass)
-	}
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
@@ -389,6 +386,9 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		if _, err := ix.rootSymbols(owner, oldName); err != nil {
 			return agentlsp.Renaming{}, err
 		}
+	}
+	if ambigClass != "" {
+		return agentlsp.Renaming{}, ix.ambiguousClassError(ix.memberLabel(seedKeys, seedAliasOwners, oldName), ambigClass)
 	}
 
 	sameKey := kind == facts.MemberMethod && facts.Fold(oldName) == facts.Fold(name) || kind != facts.MemberMethod && oldName == name
@@ -1503,9 +1503,6 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 	if r.err != nil {
 		return nil, r.err
 	}
-	if ambigClass != "" {
-		return nil, ix.ambiguousClassError(ix.memberLabel([]string{mKey}, nil, methodName), ambigClass)
-	}
 
 	declsByKey := map[string][]keyedSymbol{}
 	for _, k := range familyKeys {
@@ -1514,6 +1511,13 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 			return nil, err
 		}
 		declsByKey[k] = syms
+	}
+	if ambigClass != "" {
+		displayName := methodName
+		if syms := declsByKey[mKey]; len(syms) > 0 {
+			displayName = syms[0].Name
+		}
+		return nil, ix.ambiguousClassError(ix.memberLabel([]string{mKey}, nil, displayName), ambigClass)
 	}
 
 	var edits []agentlsp.Edit
