@@ -109,7 +109,9 @@ func TestNamedFunctionClassScope(t *testing.T) {
 		want []place
 	}{
 		{"$this in named function inside method", place{"src/Report.php", "title();\n        }"}, nil},
-		{"self:: in named function inside method", place{"src/Report.php", "X;\n"}, nil},
+		{"constant('self::X') in named function inside method", place{"src/Report.php", "X');"}, nil},
+		{"@var self in named function inside method", place{"src/Report.php", "title(); // doc-self"}, nil},
+		{"private member in named function inside method", place{"src/Report.php", "secret(); // private-in-func"}, nil},
 		{"$this in closure inside method", place{"src/Report.php", "title(); // closure"}, []place{reportTitle}},
 		{"$this in arrow function inside method", place{"src/Report.php", "title()); // arrow"}, []place{reportTitle}},
 		{"$this in class declared inside named function inside method", place{"src/Report.php", "label();\n"}, []place{innerLabel}},
@@ -133,10 +135,11 @@ func TestNamedFunctionClassScope(t *testing.T) {
 			"class Report: root src/Report.php:3:13 Report",
 			"classconst Report::X: root src/Report.php:5:18 X",
 			"method Report::title: root src/Report.php:7:21 title",
-			"method Report::register: root src/Report.php:12:21 register",
-			"func report_title: root src/Report.php:14:18 report_title",
-			"class InnerReport: root src/Report.php:18:19 InnerReport",
-			"method InnerReport::label: root src/Report.php:20:33 label",
+			"method Report::secret: root src/Report.php:12:22 secret",
+			"method Report::register: root src/Report.php:16:21 register",
+			"func report_title: root src/Report.php:18:18 report_title",
+			"class InnerReport: root src/Report.php:25:19 InnerReport",
+			"method InnerReport::label: root src/Report.php:27:33 label",
 		}, shownSymbols(t, root, syms))
 	})
 }

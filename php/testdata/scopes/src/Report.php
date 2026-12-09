@@ -9,11 +9,18 @@ final class Report
         return 'report';
     }
 
-    public function register(): void
+    private function secret(): void
     {
-        function report_title(): string
+    }
+
+    public function register(Report $other): void
+    {
+        function report_title(Report $other): string
         {
-            $_ = self::X;
+            $_ = constant('self::X');
+            /** @var self $selfVar */
+            $selfVar->title(); // doc-self
+            $other->secret(); // private-in-func
 
             class InnerReport
             {
