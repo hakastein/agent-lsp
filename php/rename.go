@@ -23,7 +23,8 @@ import (
 // file's php2_files row in that transaction still matches the content hash recorded at Open; fresh disk reads for
 // variable, parameter and promoted-parameter renames are verified against that hash too. For a class-like member,
 // Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a private
-// member, only inside its declaring class-like or classes using its trait); with opts.Dynamic, Edits rename them too
+// member, only inside its declaring class-like, traits it uses, classes using its trait, or closures with unknown
+// class scope); with opts.Dynamic, Edits rename them too
 // and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
 // methods (`__*`), invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global`
 // or in dynamic scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg
@@ -503,14 +504,21 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 			}
 		}
 		if allPrivate {
+			addCaller := func(c string) {
+				if !slices.Contains(privateCallers, c) {
+					privateCallers = append(privateCallers, c)
+				}
+			}
 			for _, k := range familyKeys {
 				_, cls, _ := facts.SplitMemberKey(k)
-				if !slices.Contains(privateCallers, cls) {
-					privateCallers = append(privateCallers, cls)
+				addCaller(cls)
+				for _, tr := range r.usedTraits(cls) {
+					addCaller(tr)
 				}
 				for _, sub := range r.subtypes(cls, k, true) {
-					if !slices.Contains(privateCallers, sub) {
-						privateCallers = append(privateCallers, sub)
+					addCaller(sub)
+					for _, tr := range r.usedTraits(sub) {
+						addCaller(tr)
 					}
 				}
 			}
@@ -607,6 +615,26 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 	return familyKeys, aliasOwners
 }
 
+// usedTraits returns all traits used by cls, directly or through nested traits.
+func (r *resolver) usedTraits(cls string) []string {
+	var out []string
+	queue := []string{cls}
+	seen := map[string]bool{cls: true}
+	for len(queue) > 0 && r.err == nil {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, rel := range r.rels(cur) {
+			if rel.Kind != facts.RelTrait || seen[rel.Target] {
+				continue
+			}
+			seen[rel.Target] = true
+			out = append(out, rel.Target)
+			queue = append(queue, rel.Target)
+		}
+	}
+	return out
+}
+
 // ancestors returns all class-likes reachable from cls via extends, implements, or use-trait.
 func (r *resolver) ancestors(cls string) []string {
 	var out []string
@@ -679,7 +707,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		if err := checkAliasConflict(cls); err != nil {
 			return err
 		}
-		if conflictKey := r.member(cls, kind, newName, "", false, false, map[string]bool{}); conflictKey != "" {
+		if conflictKey := r.member(cls, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" {
 			return reportKey(conflictKey)
 		}
 		if privateMember {
@@ -701,7 +729,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 			if conflictKey := facts.MemberKey(kind, sub, newName); r.isDeclared(conflictKey) {
 				return reportKey(conflictKey)
 			}
-			if conflictKey := r.member(sub, kind, newName, "", false, false, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
+			if conflictKey := r.member(sub, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
 				return reportKey(conflictKey)
 			}
 		}
@@ -807,8 +835,9 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		}
 		rec := facts.ParseReceiver(s.receiver)
 		viaExtends := rec.Parent && len(rec.Steps) == 0
+		caller := r.effectiveCaller(rec)
 		for _, cls := range r.classes(s.receiver) {
-			mKey, owner := r.memberOwner(cls, facts.MemberMethod, s.name, rec.Caller, viaExtends, !rec.StaticAccess, map[string]bool{})
+			mKey, owner := r.memberOwner(cls, facts.MemberMethod, s.name, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
 			if mKey == "" || owner == "" {
 				continue
 			}
@@ -858,8 +887,9 @@ func (r *resolver) usesTraitAlias(rawReceiver, ownerClass, aliasName string) boo
 	}
 	rec := facts.ParseReceiver(rawReceiver)
 	viaExtends := rec.Parent && len(rec.Steps) == 0
+	caller := r.effectiveCaller(rec)
 	for _, cls := range r.classes(rawReceiver) {
-		mKey, owner := r.memberOwner(cls, facts.MemberMethod, aliasName, rec.Caller, viaExtends, !rec.StaticAccess, map[string]bool{})
+		mKey, owner := r.memberOwner(cls, facts.MemberMethod, aliasName, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
 		if mKey == "" || owner == "" {
 			continue
 		}

@@ -1746,7 +1746,7 @@ func TestRenameDynamic(t *testing.T) {
 			},
 		},
 		{
-			name: "private class method includes unresolved call inside declaring class only",
+			name: "private class method includes unresolved calls in declaring class, its traits and @param-closure-this closures, excluding outside typed and untyped calls",
 			at:   place{dynPrivate, "secret(int $n = 0): void"},
 			to:   "hidden",
 			edits: []place{
@@ -1754,7 +1754,10 @@ func TestRenameDynamic(t *testing.T) {
 				{dynPrivate, "secret(0);"},
 			},
 			dynamic: []place{
+				{dynPrivate, "secret(5);"},
 				{dynPrivate, "secret(1);"},
+				{dynPrivate, "secret(6);"},
+				{dynPrivate, "secret(7);"},
 			},
 		},
 		{

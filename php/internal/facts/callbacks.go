@@ -110,6 +110,7 @@ type rawCandidate struct {
 	r            recv
 	caller       string
 	staticAccess bool
+	offset       int
 	at           Range
 	edit         Range
 	classRange   Range
@@ -286,6 +287,7 @@ func (c *collector) recordNamedArgs(callee rawCallee, caller string, args []ast.
 			callee: callee,
 			caller: caller,
 			name:   name,
+			offset: p.StartPos,
 			at:     c.lines.span(p),
 		})
 	}
@@ -359,14 +361,14 @@ func (c *collector) constStringArg(args []ast.Vertex, param string) {
 			})
 			c.sites = append(c.sites, site{
 				kind: MemberConst, name: constRaw,
-				r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, indirect: true, at: constRange,
+				r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, indirect: true, offset: from, at: constRange,
 			})
 			return
 		}
 		c.sites = append(c.sites, site{
 			kind: MemberConst, name: constRaw,
 			r:      recv{classes: []string{selfRel}, caller: caller, parent: Fold(unescapeClassString(classRaw)) == "parent"},
-			caller: caller, staticAccess: true, indirect: true, at: constRange,
+			caller: caller, staticAccess: true, indirect: true, offset: from, at: constRange,
 		})
 		return
 	}
@@ -487,6 +489,8 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		caller:       c.classKeyAt(from),
 		staticAccess: true,
 		indirect:     true,
+		anyScope:     true,
+		offset:       from,
 		at:           Range{Start: c.lines.at(from), End: c.lines.at(end)},
 	})
 }
@@ -567,7 +571,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableString,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, offset: from,
 					at: methodRange, edit: methodRange, classRange: classRange, classEdit: classEdit,
 				})
 				return
@@ -575,7 +579,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableString,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, edit: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, offset: from, at: methodRange, edit: methodRange,
 			})
 			return
 		}
@@ -586,7 +590,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		c.cands = append(c.cands, rawCandidate{
 			callee: callee, argPos: argPos, argName: argName, form: CallableString,
 			kind: CandFunc, target: functionKey(clean), name: clean[strings.LastIndex(clean, `\`)+1:],
-			caller: caller, at: Range{Start: c.lines.at(from), End: c.lines.at(end)}, edit: c.stringLastSegment(from, end, raw),
+			caller: caller, offset: from, at: Range{Start: c.lines.at(from), End: c.lines.at(end)}, edit: c.stringLastSegment(from, end, raw),
 		})
 	case *ast.ExprArray:
 		if len(n.Items) != 2 {
@@ -619,7 +623,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 				c.cands = append(c.cands, rawCandidate{
 					callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 					kind: CandClassMethod, target: cls, name: methodRaw,
-					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true,
+					r: recv{classes: []string{cls}, caller: caller}, caller: caller, staticAccess: true, offset: mFrom,
 					at: methodRange, edit: methodRange, classRange: classRange, classEdit: classEdit,
 				})
 				return
@@ -627,7 +631,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 			c.cands = append(c.cands, rawCandidate{
 				callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 				kind: CandRecvMethod, name: methodRaw,
-				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, at: methodRange, edit: methodRange,
+				r: recv{classes: []string{selfRel}, caller: caller}, caller: caller, staticAccess: true, offset: mFrom, at: methodRange, edit: methodRange,
 			})
 			return
 		}
@@ -642,7 +646,7 @@ func (c *collector) candidate(callee rawCallee, argPos int, argName string, expr
 		c.cands = append(c.cands, rawCandidate{
 			callee: callee, argPos: argPos, argName: argName, form: CallableArray,
 			kind: CandRecvMethod, name: methodRaw,
-			r: r, caller: caller, staticAccess: isClassConst, at: methodRange, edit: methodRange,
+			r: r, caller: caller, staticAccess: isClassConst, offset: mFrom, at: methodRange, edit: methodRange,
 		})
 	}
 }

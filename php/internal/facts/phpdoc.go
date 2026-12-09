@@ -362,6 +362,7 @@ func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
 				caller:       selfClass,
 				staticAccess: true,
 				indirect:     true,
+				offset:       at,
 				at:           span,
 			})
 		}

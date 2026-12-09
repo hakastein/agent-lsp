@@ -168,6 +168,7 @@ type rawNamedArg struct {
 	callee rawCallee
 	caller string
 	name   string
+	offset int
 	at     Range
 }
 
@@ -251,6 +252,8 @@ func (c *collector) facts() Facts {
 		}
 		rec.StaticAccess = s.staticAccess
 		rec.Indirect = s.indirect
+		rec.AnyScope = s.anyScope
+		rec.Scope = fl.scopeAt(s.offset)
 		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
 	}
 	for _, rc := range c.cands {
@@ -258,8 +261,12 @@ func (c *collector) facts() Facts {
 		if !ok {
 			continue
 		}
-		if callee.Method != "" && callee.Receiver.Caller == "" {
-			callee.Receiver.Caller = rc.caller
+		scope := fl.scopeAt(rc.offset)
+		if callee.Method != "" {
+			if callee.Receiver.Caller == "" {
+				callee.Receiver.Caller = rc.caller
+			}
+			callee.Receiver.Scope = scope
 		}
 		var rec Receiver
 		if rc.kind != CandFunc {
@@ -271,6 +278,7 @@ func (c *collector) facts() Facts {
 				rec.Caller = rc.caller
 			}
 			rec.StaticAccess = rc.staticAccess
+			rec.Scope = scope
 		}
 		f.Candidates = append(f.Candidates, Candidate{
 			Callee: callee, ArgPos: rc.argPos, ArgName: rc.argName, Form: rc.form,
@@ -283,8 +291,11 @@ func (c *collector) facts() Facts {
 		if !ok {
 			continue
 		}
-		if callee.Method != "" && callee.Receiver.Caller == "" {
-			callee.Receiver.Caller = na.caller
+		if callee.Method != "" {
+			if callee.Receiver.Caller == "" {
+				callee.Receiver.Caller = na.caller
+			}
+			callee.Receiver.Scope = fl.scopeAt(na.offset)
 		}
 		f.NamedArgs = append(f.NamedArgs, NamedArg{Callee: callee, Name: na.name, Range: na.at})
 	}
@@ -390,6 +401,29 @@ func (f *flow) thisAt(at int) Receiver {
 		fallback = []string{caller}
 	}
 	return Receiver{This: chain, Classes: fallback, Caller: caller}
+}
+
+// scopeAt returns the call guards of enclosing closures at byte offset at, from innermost to outermost,
+// so query-time resolution can detect `@param-closure-this` or `Closure::bind` that may rebind the class scope.
+func (f *flow) scopeAt(at int) []Guard {
+	if f.scopes == nil {
+		return nil
+	}
+	var chain []Guard
+	for s := innermost(f.scopes, at); s != nil; s = s.parent {
+		if s.opaque || !s.closure {
+			break
+		}
+		if s.closureArg == nil {
+			continue
+		}
+		callee, ok := f.callee(s.closureArg.callee)
+		if !ok {
+			continue
+		}
+		chain = append(chain, Guard{Callee: callee, ArgPos: s.closureArg.argPos, ArgName: s.closureArg.argName})
+	}
+	return chain
 }
 
 // final is the receiver r with its variable or `$this` resolved; empty when it is not known.
@@ -761,10 +795,8 @@ func (c *collector) StmtFunction(n *ast.StmtFunction) {
 func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 	c.collectDoc(n, true)
 	s := &scope{arrow: true, closure: true, staticClosure: n.StaticTkn != nil}
-	if !s.staticClosure {
-		if g, ok := c.closureCall[n]; ok {
-			s.closureArg = &g
-		}
+	if g, ok := c.closureCall[n]; ok {
+		s.closureArg = &g
 	}
 	c.scope(n, s)
 }
@@ -772,10 +804,8 @@ func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 func (c *collector) ExprClosure(n *ast.ExprClosure) {
 	c.collectDoc(n, true)
 	s := &scope{imports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
-	if !s.staticClosure {
-		if g, ok := c.closureCall[n]; ok {
-			s.closureArg = &g
-		}
+	if g, ok := c.closureCall[n]; ok {
+		s.closureArg = &g
 	}
 	for _, u := range n.Uses {
 		if use, ok := u.(*ast.ExprClosureUse); ok {

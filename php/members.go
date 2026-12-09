@@ -277,7 +277,7 @@ func (r *resolver) isCallableClass(cls string) bool {
 	if cls == "c:closure" {
 		return true
 	}
-	return r.member(cls, facts.MemberMethod, "__invoke", "", false, false, map[string]bool{}) != ""
+	return r.member(cls, facts.MemberMethod, "__invoke", "", false, false, false, map[string]bool{}) != ""
 }
 
 // isSubtypeOf reports whether class-like sub is sup or extends/implements sup (transitively).
@@ -339,8 +339,8 @@ func (r *resolver) fail(err error) {
 }
 
 // member is the key of the member of the kind with the name that the class-like class has.
-func (r *resolver) member(class, kind, name, caller string, viaExtends, objAccess bool, seen map[string]bool) string {
-	key, _ := r.memberOwner(class, kind, name, caller, viaExtends, objAccess, seen)
+func (r *resolver) member(class, kind, name, caller string, viaExtends, objAccess, anyScope bool, seen map[string]bool) string {
+	key, _ := r.memberOwner(class, kind, name, caller, viaExtends, objAccess, anyScope, seen)
 	return key
 }
 
@@ -348,9 +348,10 @@ func (r *resolver) member(class, kind, name, caller string, viaExtends, objAcces
 // when declared directly or brought in by its traits, or the ancestor class that declared or used the trait).
 // For object accesses (`->`/`?->`), when caller is an ancestor class of class and declares a private method or
 // property with that name, PHP binds directly to caller's private member; static accesses (`::`) look up on class
-// first. A private member reached while climbing `extends` is visible only when caller is its declaring class-like;
-// otherwise lookup skips it and continues.
-func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, objAccess bool, seen map[string]bool) (key, owner string) {
+// first. A private member is visible only when caller is its declaring class-like or the class using its trait;
+// with anyScope (method_exists/property_exists and internal lookups), own and trait private members match while
+// inherited private members never do.
+func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, objAccess, anyScope bool, seen map[string]bool) (key, owner string) {
 	visit := class + "\x00" + facts.Fold(name)
 	if seen[visit] {
 		return "", ""
@@ -370,9 +371,14 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, obj
 		if k == "" {
 			return false
 		}
-		if inherited && r.isPrivate(k) {
+		if r.isPrivate(k) {
 			_, declClass, _ := facts.SplitMemberKey(k)
-			if caller == "" || (caller != o && caller != declClass) {
+			switch {
+			case anyScope: // method_exists/property_exists and trait/internal lookups: own and trait members, never an inherited private
+				if inherited {
+					return false
+				}
+			case caller == "" || (caller != o && caller != declClass):
 				return false
 			}
 		}
@@ -399,7 +405,7 @@ func (r *resolver) memberOwner(class, kind, name, caller string, viaExtends, obj
 			if rel.Kind != via {
 				continue
 			}
-			if k, o := r.memberOwner(rel.Target, kind, name, caller, nextExt, false, seen); take(k, o, false) {
+			if k, o := r.memberOwner(rel.Target, kind, name, caller, nextExt, false, anyScope, seen); take(k, o, false) {
 				return k, o
 			}
 		}
@@ -452,7 +458,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 				continue
 			}
 			if trait != "" {
-				if key := r.member(trait, kind, orig, "", false, false, seen); take(key) {
+				if key := r.member(trait, kind, orig, "", false, false, true, seen); take(key) {
 					return key
 				}
 			} else if orig != lname {
@@ -480,7 +486,7 @@ func (r *resolver) traitMember(class, kind, name string, seen map[string]bool) s
 		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
 			continue
 		}
-		if key := r.member(rel.Target, kind, name, "", false, false, seen); take(key) {
+		if key := r.member(rel.Target, kind, name, "", false, false, true, seen); take(key) {
 			return key
 		}
 	}
@@ -546,12 +552,13 @@ func (r *resolver) classes(raw string) []string {
 	}
 	slices.Sort(cs)
 	cs = slices.Compact(cs)
+	stepCaller := r.effectiveCaller(rec)
 	for i, step := range rec.Steps {
 		viaExtends := i == 0 && rec.Parent
 		objAccess := !step.Static
 		var next []string
 		for _, c := range cs {
-			m, owner := r.memberOwner(c, step.Kind, step.Name, rec.Caller, viaExtends, objAccess, map[string]bool{})
+			m, owner := r.memberOwner(c, step.Kind, step.Name, stepCaller, viaExtends, objAccess, false, map[string]bool{})
 			if m == "" {
 				continue
 			}
@@ -620,8 +627,9 @@ func (r *resolver) closureThisAt(guards []facts.Guard, idx int, fallback []strin
 		if len(cs) == 0 {
 			return nil
 		}
+		caller := r.effectiveCaller(rec)
 		for _, c := range cs {
-			m, owner := r.memberOwner(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, !g.Callee.Static, map[string]bool{})
+			m, owner := r.memberOwner(c, facts.MemberMethod, g.Callee.Method, caller, viaExtends, !g.Callee.Static, false, map[string]bool{})
 			if m == "" {
 				if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
 					hasUnbound = true
@@ -713,8 +721,9 @@ func (r *resolver) guardOK(g facts.Guard) bool {
 	if len(cs) == 0 {
 		return false
 	}
+	caller := r.effectiveCaller(rec)
 	for _, c := range cs {
-		key := r.member(c, facts.MemberMethod, g.Callee.Method, rec.Caller, viaExtends, !g.Callee.Static, map[string]bool{})
+		key := r.member(c, facts.MemberMethod, g.Callee.Method, caller, viaExtends, !g.Callee.Static, false, map[string]bool{})
 		if key == "" {
 			if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.loadKey(c).ambigHier {
 				continue
@@ -726,6 +735,44 @@ func (r *resolver) guardOK(g facts.Guard) bool {
 		}
 	}
 	return true
+}
+
+// scopeUnknown reports whether any enclosing closure in scope is passed to a callee parameter declaring
+// `@param-closure-this` or to `Closure::bind`/`bindTo`/`call`/`fromCallable`, leaving its class scope unknown.
+func (r *resolver) scopeUnknown(scope []facts.Guard) bool {
+	for _, g := range scope {
+		if g.Callee.Method == "" {
+			if g.Callee.Func == "" {
+				continue
+			}
+			fn := g.Callee.Func
+			if !r.isDeclared(fn) {
+				if g.Callee.Fallback == "" || !r.isDeclared(g.Callee.Fallback) {
+					continue
+				}
+				fn = g.Callee.Fallback
+			}
+			if len(r.paramClosureThis(fn, g.ArgPos, g.ArgName)) > 0 {
+				return true
+			}
+			continue
+		}
+		rec := g.Callee.Receiver
+		rec.StaticAccess = g.Callee.Static
+		for _, m := range r.targets(facts.MemberMethod, g.Callee.Method, rec.String()) {
+			if isClosureRebind(m) || len(r.paramClosureThis(m, g.ArgPos, g.ArgName)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *resolver) effectiveCaller(rec facts.Receiver) string {
+	if r.scopeUnknown(rec.Scope) {
+		return ""
+	}
+	return rec.Caller
 }
 
 // targets is the keys of the members an access of the kind with the name on the encoded receiver names; none when
@@ -740,9 +787,10 @@ func (r *resolver) targets(kind, name, receiver string) []string {
 	}
 	viaExtends := rec.Parent && len(rec.Steps) == 0
 	objAccess := !rec.StaticAccess
+	caller := r.effectiveCaller(rec)
 	var keys []string
 	for _, c := range r.classes(receiver) {
-		if key := r.member(c, kind, name, rec.Caller, viaExtends, objAccess, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
+		if key := r.member(c, kind, name, caller, viaExtends, objAccess, rec.AnyScope, map[string]bool{}); key != "" && !slices.Contains(keys, key) {
 			keys = append(keys, key)
 		}
 	}
@@ -851,7 +899,7 @@ func (r *resolver) implementations(key string) []agentlsp.Location {
 	for _, sub := range subs {
 		implKey := sub
 		if kind != "" {
-			implKey = r.member(sub, kind, name, "", false, false, map[string]bool{})
+			implKey = r.member(sub, kind, name, "", false, false, true, map[string]bool{})
 			if implKey == "" || implKey == key || kind == facts.MemberMethod && r.isAbstract(implKey) {
 				continue
 			}
@@ -997,7 +1045,7 @@ func (r *resolver) unresolvedUses(kind, name string, privateCallers []string) []
 		if rec.Indirect {
 			continue
 		}
-		if privateCallers != nil && !slices.Contains(privateCallers, rec.Caller) {
+		if privateCallers != nil && !slices.Contains(privateCallers, rec.Caller) && !r.scopeUnknown(rec.Scope) {
 			continue
 		}
 		if len(r.targets(a.kind, a.name, a.receiver)) == 0 {
