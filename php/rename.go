@@ -28,7 +28,8 @@ import (
 // and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
 // methods (`__*`), invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global`
 // or in dynamic scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg
-// `parse_str`/`mb_parse_str`), files changed since Open (on disk or in the shared cache), and name conflicts, each with
+// `parse_str`/`mb_parse_str`), files changed since Open (on disk or in the shared cache), members whose family
+// includes a class-like with several declarations of differing hierarchy, and name conflicts, each with
 // the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
 // where no symbol, variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
@@ -368,9 +369,12 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		return agentlsp.Renaming{}, fmt.Errorf("%q is a reserved name for %s", name, symKind)
 	}
 
-	familyKeys, aliasOwners := r.memberFamily(seedKeys, seedAliasOwners, kind, oldName)
+	familyKeys, aliasOwners, ambigClass := r.memberFamily(seedKeys, seedAliasOwners, kind, oldName)
 	if r.err != nil {
 		return agentlsp.Renaming{}, r.err
+	}
+	if ambigClass != "" {
+		return agentlsp.Renaming{}, ix.ambiguousClassError(ix.memberLabel(seedKeys, seedAliasOwners, oldName), ambigClass)
 	}
 
 	declsByKey := map[string][]keyedSymbol{}
@@ -476,13 +480,13 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 	// Named arguments on resolved constructor calls for promoted properties.
 	if len(ctorKeys) > 0 {
 		var err error
-		edits, err = ix.appendNamedArgEdits(edits, []string{oldName}, name, oldName, func(callee facts.Callee, _ string) bool {
+		edits, err = ix.appendNamedArgEdits(edits, []string{oldName}, name, oldName, func(at place, callee facts.Callee, _ string) bool {
 			if callee.Method != "__construct" {
 				return false
 			}
 			rec := callee.Receiver
 			rec.StaticAccess = callee.Static
-			for _, t := range r.targets(facts.MemberMethod, "__construct", rec.String()) {
+			for _, t := range r.targets(at, facts.MemberMethod, "__construct", rec.String()) {
 				if ctorKeys[t] {
 					return true
 				}
@@ -551,13 +555,21 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 }
 
 // memberFamily computes the connected component of non-private declarations (and trait alias owners for methods)
-// linked through extends/implements/use-trait for the member kind and name. Private seed keys stay alone.
-func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name string) (familyKeys, aliasOwners []string) {
+// linked through extends/implements/use-trait for the member kind and name, and reports any class-like in that
+// family (or trait with a private member used by other classes) whose multiple declarations disagree on hierarchy.
+// Private seed keys stay alone.
+func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name string) (familyKeys, aliasOwners []string, ambigClass string) {
 	inFamily := map[string]bool{}
 	aliasSet := map[string]bool{}
 	expanded := map[string]bool{}
 	var queue []string
+	var ambig []string
 
+	checkAmbig := func(cls string) {
+		if r.loadKey(cls).ambigHier && !slices.Contains(ambig, cls) {
+			ambig = append(ambig, cls)
+		}
+	}
 	enqueue := func(cls string) {
 		if !expanded[cls] {
 			expanded[cls] = true
@@ -569,9 +581,11 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 			inFamily[k] = true
 			familyKeys = append(familyKeys, k)
 		}
+		_, cls, _ := facts.SplitMemberKey(k)
 		if !r.isPrivate(k) {
-			_, cls, _ := facts.SplitMemberKey(k)
 			enqueue(cls)
+		} else if len(r.subtypes(cls, k, true)) > 0 {
+			checkAmbig(cls)
 		}
 	}
 	for _, owner := range seedAliasOwners {
@@ -602,17 +616,58 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 	for len(queue) > 0 && r.err == nil {
 		cls := queue[0]
 		queue = queue[1:]
+		checkAmbig(cls)
 		for _, anc := range r.ancestors(cls) {
+			checkAmbig(anc)
 			consider(anc)
 		}
 		for _, sub := range r.subtypes(cls, "", false) {
+			checkAmbig(sub)
 			consider(sub)
 			for _, anc := range r.ancestors(sub) {
+				checkAmbig(anc)
 				consider(anc)
 			}
 		}
 	}
-	return familyKeys, aliasOwners
+	if len(ambig) > 0 {
+		slices.Sort(ambig)
+		ambigClass = ambig[0]
+	}
+	return familyKeys, aliasOwners, ambigClass
+}
+
+func (ix *Index) memberLabel(seedKeys, seedAliasOwners []string, name string) string {
+	if len(seedKeys) > 0 {
+		if syms, err := ix.symbols(`d.key = ?`, seedKeys[0]); err == nil && len(syms) > 0 && syms[0].Container != "" {
+			return syms[0].Container + "::" + name
+		}
+	}
+	if len(seedAliasOwners) > 0 {
+		if syms, err := ix.symbols(`d.key = ?`, seedAliasOwners[0]); err == nil && len(syms) > 0 {
+			return syms[0].Name + "::" + name
+		}
+	}
+	return name
+}
+
+func (ix *Index) ambiguousClassError(memberLabel, cls string) error {
+	syms, err := ix.symbols(`d.key = ?`, cls)
+	if err != nil {
+		return err
+	}
+	if len(syms) == 0 {
+		return fmt.Errorf("%s: the class %s has several declarations", memberLabel, facts.Qualified(cls))
+	}
+	locs := make([]string, len(syms))
+	for i, s := range syms {
+		locs[i] = fmt.Sprintf("%s:%d:%d", s.File, s.Line, s.Column)
+	}
+	where := strings.Join(locs, ", ")
+	if len(locs) >= 2 {
+		where = strings.Join(locs[:len(locs)-1], ", ") + " and " + locs[len(locs)-1]
+	}
+	return fmt.Errorf("%s: the %s %s has several declarations, at %s", memberLabel, syms[0].Kind, syms[0].Name, where)
 }
 
 // usedTraits returns all traits used by cls, directly or through nested traits.
@@ -707,7 +762,10 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		if err := checkAliasConflict(cls); err != nil {
 			return err
 		}
-		if conflictKey := r.member(cls, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" {
+		if conflictKey := facts.MemberKey(kind, cls, newName); r.isDeclared(conflictKey) {
+			return reportKey(conflictKey)
+		}
+		if conflictKey := r.member(place{}, cls, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" {
 			return reportKey(conflictKey)
 		}
 		if privateMember {
@@ -729,7 +787,7 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 			if conflictKey := facts.MemberKey(kind, sub, newName); r.isDeclared(conflictKey) {
 				return reportKey(conflictKey)
 			}
-			if conflictKey := r.member(sub, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
+			if conflictKey := r.member(place{}, sub, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
 				return reportKey(conflictKey)
 			}
 		}
@@ -781,10 +839,11 @@ func (ix *Index) traitAliasAt(rel string, pos agentlsp.Position) ([]string, stri
 // with a different name, returning the class-like(s) declaring the alias and the alias name.
 func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Position, origName string) ([]string, string, error) {
 	type siteRow struct {
+		facts          int64
 		name, receiver string
 	}
 	var sites []siteRow
-	rows, err := ix.q.Query(`SELECT t.name, t.receiver FROM php2_files f
+	rows, err := ix.q.Query(`SELECT x.id, t.name, t.receiver FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_members t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND t.kind = ?4
@@ -792,7 +851,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		ix.salt, ix.root, rel, facts.MemberMethod, pos.Line, pos.Column)
 	if err := scanRows(rows, err, func() error {
 		var s siteRow
-		if err := rows.Scan(&s.name, &s.receiver); err != nil {
+		if err := rows.Scan(&s.facts, &s.name, &s.receiver); err != nil {
 			return err
 		}
 		sites = append(sites, s)
@@ -800,20 +859,21 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 	}); err != nil {
 		return nil, "", ix.db.Err(err)
 	}
-	cRows, err := ix.q.Query(`SELECT t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver FROM php2_files f
+	cRows, err := ix.q.Query(`SELECT x.id, t.callee, t.arg_pos, t.arg_name, t.form, t.name, t.receiver FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_candidates t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND t.kind != ?4
 		AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`,
 		ix.salt, ix.root, rel, facts.CandFunc, pos.Line, pos.Column)
 	type candSite struct {
+		facts                           int64
 		callee, argName, name, receiver string
 		argPos, form                    int
 	}
 	var cands []candSite
 	if err := scanRows(cRows, err, func() error {
 		var c candSite
-		if err := cRows.Scan(&c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver); err != nil {
+		if err := cRows.Scan(&c.facts, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver); err != nil {
 			return err
 		}
 		cands = append(cands, c)
@@ -822,8 +882,8 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		return nil, "", ix.db.Err(err)
 	}
 	for _, c := range cands {
-		if r.isCallableArg(c.callee, c.argPos, c.argName, c.form) {
-			sites = append(sites, siteRow{name: c.name, receiver: c.receiver})
+		if r.isCallableArg(place{facts: c.facts}, c.callee, c.argPos, c.argName, c.form) {
+			sites = append(sites, siteRow{facts: c.facts, name: c.name, receiver: c.receiver})
 		}
 	}
 
@@ -833,11 +893,12 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		if facts.Fold(s.name) == facts.Fold(origName) {
 			continue
 		}
+		at := place{facts: s.facts}
 		rec := facts.ParseReceiver(s.receiver)
 		viaExtends := rec.Parent && len(rec.Steps) == 0
-		caller := r.effectiveCaller(rec)
-		for _, cls := range r.classes(s.receiver) {
-			mKey, owner := r.memberOwner(cls, facts.MemberMethod, s.name, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
+		caller := r.effectiveCaller(at, rec)
+		for _, cls := range r.classes(at, s.receiver) {
+			mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, s.name, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
 			if mKey == "" || owner == "" {
 				continue
 			}
@@ -881,15 +942,15 @@ func (r *resolver) findAliasOwners(owner, aliasName string) []string {
 }
 
 // usesTraitAlias reports whether an access of method aliasName on rawReceiver resolves through ownerClass's trait alias.
-func (r *resolver) usesTraitAlias(rawReceiver, ownerClass, aliasName string) bool {
+func (r *resolver) usesTraitAlias(at place, rawReceiver, ownerClass, aliasName string) bool {
 	if rawReceiver == "" {
 		return false
 	}
 	rec := facts.ParseReceiver(rawReceiver)
 	viaExtends := rec.Parent && len(rec.Steps) == 0
-	caller := r.effectiveCaller(rec)
-	for _, cls := range r.classes(rawReceiver) {
-		mKey, owner := r.memberOwner(cls, facts.MemberMethod, aliasName, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
+	caller := r.effectiveCaller(at, rec)
+	for _, cls := range r.classes(at, rawReceiver) {
+		mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, aliasName, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
 		if mKey == "" || owner == "" {
 			continue
 		}
@@ -959,9 +1020,9 @@ func (ix *Index) isNamespaceAt(r *resolver, rel string, pos agentlsp.Position) (
 func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentlsp.Location {
 	lold := facts.Fold(oldName)
 	var out []agentlsp.Location
-	matchesOwner := func(receiver string) bool {
+	matchesOwner := func(at place, receiver string) bool {
 		for _, owner := range aliasOwners {
-			if r.usesTraitAlias(receiver, owner, oldName) {
+			if r.usesTraitAlias(at, receiver, owner, oldName) {
 				return true
 			}
 		}
@@ -969,18 +1030,19 @@ func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentl
 	}
 
 	for _, a := range r.memberRows(facts.MemberMethod, oldName, []string{lold}) {
-		if matchesOwner(a.receiver) {
+		if matchesOwner(place{facts: a.facts}, a.receiver) {
 			out = append(out, a.at)
 		}
 	}
 
 	type candRow struct {
+		facts                     int64
 		callee, argName, receiver string
 		argPos, form              int
 		at                        agentlsp.Location
 	}
 	var cands []candRow
-	cRows, err := r.ix.q.Query(`SELECT f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.receiver,
+	cRows, err := r.ix.q.Query(`SELECT x.id, f.path, t.callee, t.arg_pos, t.arg_name, t.form, t.receiver,
 		t.esl, t.esc, t.eel, t.eec
 		FROM php2_candidates t JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE t.lname = ?1 AND t.kind != ?2 AND x.salt = ?3 AND f.root = ?4`,
@@ -989,7 +1051,7 @@ func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentl
 		var c candRow
 		var p string
 		l := &c.at
-		if err := cRows.Scan(&p, &c.callee, &c.argPos, &c.argName, &c.form, &c.receiver,
+		if err := cRows.Scan(&c.facts, &p, &c.callee, &c.argPos, &c.argName, &c.form, &c.receiver,
 			&l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 			return err
 		}
@@ -998,7 +1060,8 @@ func (r *resolver) traitAliasUses(aliasOwners []string, oldName string) []agentl
 		return nil
 	}))
 	for _, c := range cands {
-		if r.isCallableArg(c.callee, c.argPos, c.argName, c.form) && matchesOwner(c.receiver) {
+		at := place{facts: c.facts}
+		if r.isCallableArg(at, c.callee, c.argPos, c.argName, c.form) && matchesOwner(at, c.receiver) {
 			out = append(out, c.at)
 		}
 	}
@@ -1123,21 +1186,22 @@ func (ix *Index) rootSymbols(key, label string) ([]keyedSymbol, error) {
 
 // appendNamedArgEdits finds all named argument locations under the root matching names and match, rejects any not in
 // the root, and appends their rename edits.
-func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newName, label string, match func(callee facts.Callee, name string) bool) ([]agentlsp.Edit, error) {
+func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newName, label string, match func(at place, callee facts.Callee, name string) bool) ([]agentlsp.Edit, error) {
 	for _, argName := range names {
 		type namedRow struct {
+			facts  int64
 			callee string
 			at     agentlsp.Location
 		}
 		var rowsData []namedRow
-		rows, err := ix.q.Query(`SELECT f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
+		rows, err := ix.q.Query(`SELECT x.id, f.path, t.callee, t.sl, t.sc, t.el, t.ec FROM php2_named_args t
 			JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
 			WHERE t.name = ?1 AND x.salt = ?2 AND f.root = ?3`, argName, ix.salt, ix.root)
 		if err := scanRows(rows, err, func() error {
 			var nr namedRow
 			var p string
 			l := &nr.at
-			if err := rows.Scan(&p, &nr.callee, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+			if err := rows.Scan(&nr.facts, &p, &nr.callee, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 				return err
 			}
 			l.File = ix.path(p)
@@ -1147,7 +1211,7 @@ func (ix *Index) appendNamedArgEdits(edits []agentlsp.Edit, names []string, newN
 			return nil, ix.db.Err(err)
 		}
 		for _, nr := range rowsData {
-			if !match(facts.ParseCallee(nr.callee), argName) {
+			if !match(place{facts: nr.facts}, facts.ParseCallee(nr.callee), argName) {
 				continue
 			}
 			if origin := ix.Origin(nr.at.File); origin != agentlsp.OriginRoot {
@@ -1188,17 +1252,18 @@ func (ix *Index) renamePromotedAt(r *resolver, file string, propPos facts.Positi
 // `new C(x: 1)`, `#[Attr(x: 1)]`).
 func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, bool, error) {
 	type argRow struct {
+		facts        int64
 		callee, name string
 	}
 	var found []argRow
-	rows, err := ix.q.Query(`SELECT t.callee, t.name FROM php2_files f
+	rows, err := ix.q.Query(`SELECT x.id, t.callee, t.name FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1
 		JOIN php2_named_args t ON t.facts = x.id
 		WHERE f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?4, ?5) AND (?4, ?5) <= (t.el, t.ec)`,
 		ix.salt, ix.root, rel, pos.Line, pos.Column)
 	if err := scanRows(rows, err, func() error {
 		var a argRow
-		if err := rows.Scan(&a.callee, &a.name); err != nil {
+		if err := rows.Scan(&a.facts, &a.callee, &a.name); err != nil {
 			return err
 		}
 		found = append(found, a)
@@ -1227,7 +1292,7 @@ func (ix *Index) renameNamedArgAt(r *resolver, rel string, pos agentlsp.Position
 		} else {
 			rec := callee.Receiver
 			rec.StaticAccess = callee.Static
-			targetKeys = r.targets(facts.MemberMethod, callee.Method, rec.String())
+			targetKeys = r.targets(place{facts: a.facts}, facts.MemberMethod, callee.Method, rec.String())
 		}
 		if r.err != nil {
 			return agentlsp.Renaming{}, true, r.err
@@ -1400,7 +1465,7 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 	}
 
 	if len(oldNames) > 0 {
-		edits, err = ix.appendNamedArgEdits(edits, oldNames, name, "parameter", func(callee facts.Callee, _ string) bool {
+		edits, err = ix.appendNamedArgEdits(edits, oldNames, name, "parameter", func(_ place, callee facts.Callee, _ string) bool {
 			if callee.Method != "" || callee.Func == "" {
 				return false
 			}
@@ -1420,13 +1485,26 @@ func (ix *Index) renameFuncParam(r *resolver, funcKey string, paramPos int, name
 func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name string, varFiles map[string]*facts.VarFile) ([]agentlsp.Edit, error) {
 	_, _, methodName := facts.SplitMemberKey(mKey)
 	var familyKeys []string
+	var ambigClass string
 	if facts.Fold(methodName) == "__construct" {
 		familyKeys = r.ctorFamily(mKey)
+		if !r.isPrivate(mKey) {
+			for _, k := range familyKeys {
+				_, cls, _ := facts.SplitMemberKey(k)
+				if r.loadKey(cls).ambigHier {
+					ambigClass = cls
+					break
+				}
+			}
+		}
 	} else {
-		familyKeys, _ = r.memberFamily([]string{mKey}, nil, facts.MemberMethod, methodName)
+		familyKeys, _, ambigClass = r.memberFamily([]string{mKey}, nil, facts.MemberMethod, methodName)
 	}
 	if r.err != nil {
 		return nil, r.err
+	}
+	if ambigClass != "" {
+		return nil, ix.ambiguousClassError(ix.memberLabel([]string{mKey}, nil, methodName), ambigClass)
 	}
 
 	declsByKey := map[string][]keyedSymbol{}
@@ -1465,13 +1543,13 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 
 	if len(allOldNames) > 0 {
 		var err error
-		edits, err = ix.appendNamedArgEdits(edits, allOldNames, name, "parameter", func(callee facts.Callee, argName string) bool {
+		edits, err = ix.appendNamedArgEdits(edits, allOldNames, name, "parameter", func(at place, callee facts.Callee, argName string) bool {
 			if callee.Method == "" {
 				return false
 			}
 			rec := callee.Receiver
 			rec.StaticAccess = callee.Static
-			for _, t := range r.targets(facts.MemberMethod, callee.Method, rec.String()) {
+			for _, t := range r.targets(at, facts.MemberMethod, callee.Method, rec.String()) {
 				if slices.Contains(oldNamesByKey[t], argName) {
 					return true
 				}

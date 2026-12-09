@@ -1810,6 +1810,74 @@ func TestRenameDynamic(t *testing.T) {
 	}
 }
 
+// TestRenameDuplicateClass verifies that Rename renames a private method of a class with a differing duplicate
+// declaration (including its $this calls), while refusing non-private members whose family contains an ambiguous
+// class, reporting both declaration locations.
+func TestRenameDuplicateClass(t *testing.T) {
+	t.Run("private method of class with duplicate renames declaration and $this call", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "dupclass")
+		ix, _ := open(t, root)
+
+		got, err := ix.Rename(startPos(identLocation(t, root, place{"src/Order.php", "archive(): void"})), "moveToArchive", agentlsp.RenameOptions{})
+		require.NoError(t, err)
+		wantEdits := renameEdits(t, root, []place{
+			{"src/Order.php", "archive();"},
+			{"src/Order.php", "archive(): void"},
+		}, "moveToArchive")
+		assert.Equal(t, agentlsp.Renaming{
+			Edits: wantEdits,
+			Sums:  editSums(t, wantEdits),
+		}, got)
+		require.NoError(t, ix.Close())
+
+		applyEdits(t, got.Edits)
+		_, logs := open(t, root)
+		assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
+	})
+
+	refusals := []struct {
+		name      string
+		at        place
+		to        string
+		wantParts []string
+	}{
+		{
+			name: "public method on duplicated class refuses with both locations",
+			at:   place{"src/Order.php", "close(): int"},
+			to:   "finish",
+			wantParts: []string{
+				"Order::close: the class Order has several declarations, at ",
+				filepath.Join("src", "Order.php") + ":3:7",
+				filepath.Join("tests", "OrderDouble.php") + ":3:7",
+			},
+		},
+		{
+			name: "public method on parent of duplicated class refuses with both locations",
+			at:   place{"src/Model.php", "touch(): void"},
+			to:   "mark",
+			wantParts: []string{
+				"Model::touch: the class Order has several declarations, at ",
+				filepath.Join("src", "Order.php") + ":3:7",
+				filepath.Join("tests", "OrderDouble.php") + ":3:7",
+			},
+		},
+	}
+	for _, tt := range refusals {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "dupclass")
+			ix, _ := open(t, root)
+
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
+			require.Error(t, err)
+			for _, part := range tt.wantParts {
+				assert.Contains(t, err.Error(), part)
+			}
+		})
+	}
+}
+
 // overwriteSameStat replaces old with replacement of the same byte length in path and restores its mtime,
 // returning the SHA-256 of the new content.
 func overwriteSameStat(t *testing.T, path, old, replacement string) [sha256.Size]byte {

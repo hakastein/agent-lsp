@@ -570,3 +570,36 @@ func TestPropertySymbolsAndOutline(t *testing.T) {
 		}, shownSymbols(t, root, syms))
 	})
 }
+
+// Inside a class body, $this/self/static/same-class receivers read that class's declaration from the access's file
+// even when another file declares the same class with a different hierarchy; accesses from outside still see the
+// ambiguity.
+func TestDuplicateClassScope(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "dupclass")
+	ix, _ := open(t, root)
+
+	tests := []struct {
+		name string
+		at   place
+		want []string
+	}{
+		{"$this inherited method resolves via local class declaration", place{"src/Order.php", "touch();"},
+			[]string{"root src/Model.php:5:21 touch"}},
+		{"$this private method resolves via local class declaration", place{"src/Order.php", "archive();"},
+			[]string{"root src/Order.php:15:22 archive"}},
+		{"self:: class const resolves via local class declaration", place{"src/Order.php", "STATUS_CLOSED;\n"},
+			[]string{"root src/Order.php:5:18 STATUS_CLOSED"}},
+		{"external class const access remains empty with differing duplicate", place{"src/Other.php", "STATUS_CLOSED;"}, nil},
+		{"same-file duplicate declarations with differing hierarchy remain ambiguous", place{"src/BranchDouble.php", "ping(); // branch-a"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, shownDefinition(t, ix, root, tt.at))
+		})
+	}
+	t.Run("references on private method include $this call", func(t *testing.T) {
+		assert.Equal(t, shownRefs{uses: []string{"root src/Order.php:10:16 archive"}},
+			references(t, ix, root, place{"src/Order.php", "archive(): void"}))
+	})
+}

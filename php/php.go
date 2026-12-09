@@ -835,15 +835,16 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 			return []string{key}, r.err
 		}
 	}
-	rows, err = ix.q.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
+	rows, err = ix.q.Query(`SELECT x.id, t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
 		args...)
 	type memberAccess struct {
+		facts                int64
 		kind, name, receiver string
 	}
 	var accesses []memberAccess
 	if err := scanRows(rows, err, func() error {
 		var a memberAccess
-		if err := rows.Scan(&a.kind, &a.name, &a.receiver); err != nil {
+		if err := rows.Scan(&a.facts, &a.kind, &a.name, &a.receiver); err != nil {
 			return err
 		}
 		accesses = append(accesses, a)
@@ -853,7 +854,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 	}
 	var keys []string
 	for _, a := range accesses {
-		for _, k := range r.targets(a.kind, a.name, a.receiver) {
+		for _, k := range r.targets(place{facts: a.facts}, a.kind, a.name, a.receiver) {
 			if (!includeAnon && facts.IsAnonKey(k)) || slices.Contains(keys, k) {
 				continue
 			}
