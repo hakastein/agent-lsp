@@ -1659,7 +1659,7 @@ func TestRenameDynamic(t *testing.T) {
 		dynamic []place
 	}{
 		{
-			name: "method without Dynamic lists unresolved calls including case-folded and static, skips User, property, callback, method_exists, PHPDoc and vendor",
+			name: "method without Dynamic lists unresolved calls including case-folded, static and named function in method, skips User, property, callback, method_exists, PHPDoc and vendor",
 			at:   place{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
 			to:   "persist",
 			edits: []place{
@@ -1667,6 +1667,7 @@ func TestRenameDynamic(t *testing.T) {
 				{dynRun, "save();\n    $user"},
 			},
 			dynamic: []place{
+				{dynOrder, "save(); // named-func"},
 				{dynRun, "save();\n        $work->SAVE"},
 				{dynRun, "SAVE();"},
 				{dynRun, "save();\n}"},
@@ -1678,6 +1679,7 @@ func TestRenameDynamic(t *testing.T) {
 			to:   "persist",
 			opts: agentlsp.RenameOptions{Dynamic: true},
 			edits: []place{
+				{dynOrder, "save(); // named-func"},
 				{dynOrder, "save(): void\n    {\n    }\n}\n\nclass User"},
 				{dynRun, "save();\n    $user"},
 				{dynRun, "save();\n        $work->SAVE"},
@@ -1685,6 +1687,7 @@ func TestRenameDynamic(t *testing.T) {
 				{dynRun, "save();\n}"},
 			},
 			dynamic: []place{
+				{dynOrder, "save(); // named-func"},
 				{dynRun, "save();\n        $work->SAVE"},
 				{dynRun, "SAVE();"},
 				{dynRun, "save();\n}"},

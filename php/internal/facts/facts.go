@@ -148,6 +148,7 @@ type collector struct {
 	docs            map[int]*parsedDoc         // parsed docblocks keyed by the byte offset of `/**`
 
 	classes        []classDecl
+	funcs          []funcDecl
 	templateScopes []templateScope
 	decls          []Decl
 	members        []member
@@ -177,6 +178,10 @@ type classDecl struct {
 	key        string // classKey(name) for named class-likes, anonClassKey for anonymous classes
 	parent     string // the key of the class it extends
 	decl       int    // its index in decls, -1 for none
+}
+
+type funcDecl struct {
+	start, end int
 }
 
 // member is a method, a property or a class constant at a byte offset: its class is the innermost class-like there.
@@ -450,7 +455,8 @@ func innermost(scopes []*scope, at int) *scope {
 	return scopes[0]
 }
 
-// classDeclAt is the innermost class-like that contains offset at, nil outside one.
+// classDeclAt is the class-like whose scope the code at offset at runs in: the innermost class-like containing at,
+// unless a named function declared inside it contains at, which runs with no class scope; nil then and outside one.
 func (c *collector) classDeclAt(at int) *classDecl {
 	best := -1
 	for i, k := range c.classes {
@@ -460,6 +466,12 @@ func (c *collector) classDeclAt(at int) *classDecl {
 	}
 	if best < 0 {
 		return nil
+	}
+	clsStart := c.classes[best].start
+	for _, f := range c.funcs {
+		if f.start <= at && at < f.end && f.start >= clsStart {
+			return nil
+		}
 	}
 	return &c.classes[best]
 }
@@ -725,6 +737,9 @@ func (c *collector) StmtClassMethod(n *ast.StmtClassMethod) {
 }
 
 func (c *collector) StmtFunction(n *ast.StmtFunction) {
+	if p := n.GetPosition(); p != nil {
+		c.funcs = append(c.funcs, funcDecl{start: p.StartPos, end: p.EndPos})
+	}
 	pd := c.collectDoc(n, true)
 	if d, ok := c.declaration(agentlsp.KindFunc, n.Name, n, startOf(n.OpenCurlyBracketTkn)); ok {
 		d.Key = functionKey(c.qualify(d.Name))

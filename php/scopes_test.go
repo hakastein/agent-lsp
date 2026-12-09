@@ -1,9 +1,11 @@
 package php_test
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // knownScopeCalls is every call in testdata/scopes whose receiver class is known to be Shop\Cart.
@@ -88,5 +90,53 @@ func TestReceiverScopes(t *testing.T) {
 	}
 	t.Run("uses from the declaration", func(t *testing.T) {
 		assert.ElementsMatch(t, locations(t, root, knownScopeCalls), uses(t, ix, root, cartAdd))
+	})
+}
+
+// A named function runs with no class scope even when declared inside a method; closures, arrow functions and a
+// class declared inside that function keep their own class scope.
+func TestNamedFunctionClassScope(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "scopes")
+	ix, _ := open(t, root)
+
+	reportTitle := place{"src/Report.php", "title(): string\n    {\n        return 'report'"}
+	innerLabel := place{"src/Report.php", "label(): string"}
+
+	tests := []struct {
+		name string
+		at   place
+		want []place
+	}{
+		{"$this in named function inside method", place{"src/Report.php", "title();\n        }"}, nil},
+		{"self:: in named function inside method", place{"src/Report.php", "X;\n"}, nil},
+		{"$this in closure inside method", place{"src/Report.php", "title(); // closure"}, []place{reportTitle}},
+		{"$this in arrow function inside method", place{"src/Report.php", "title()); // arrow"}, []place{reportTitle}},
+		{"$this in class declared inside named function inside method", place{"src/Report.php", "label();\n"}, []place{innerLabel}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.ElementsMatch(t, locations(t, root, tt.want), definition(t, ix, root, tt.at))
+		})
+	}
+	t.Run("references on Report::title exclude named function", func(t *testing.T) {
+		want := []place{
+			{"src/Report.php", "title(); // closure"},
+			{"src/Report.php", "title()); // arrow"},
+		}
+		assert.ElementsMatch(t, locations(t, root, want), uses(t, ix, root, reportTitle))
+	})
+	t.Run("outline includes class declared inside named function inside method", func(t *testing.T) {
+		syms, err := ix.Outline(filepath.Join(root, "src", "Report.php"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"class Report: root src/Report.php:3:13 Report",
+			"classconst Report::X: root src/Report.php:5:18 X",
+			"method Report::title: root src/Report.php:7:21 title",
+			"method Report::register: root src/Report.php:12:21 register",
+			"func report_title: root src/Report.php:14:18 report_title",
+			"class InnerReport: root src/Report.php:18:19 InnerReport",
+			"method InnerReport::label: root src/Report.php:20:33 label",
+		}, shownSymbols(t, root, syms))
 	})
 }
