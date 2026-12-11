@@ -130,7 +130,11 @@ status: accepted
   каждого члена; родной `iterable` — реализует `Traversable`; родной `callable` — `\Closure` или класс с `__invoke`;
   `static`/`$this`/`self` — при совместимом родном `static`/`self`/надклассе), иначе родной тип; проверка иерархии идёт
   при вопросе. В PHPDoc обобщённый класс берётся без параметров
-  (`Collection<int, X>` — `Collection`), массивы и скаляры классами не считаются. `self` в классе — класс-подобное
+  (`Collection<int, X>` — `Collection`), массивы и скаляры классами не считаются. Восемь псевдотипов PHPDoc
+  (`integer`, `boolean`, `double`, `number`, `numeric`, `scalar`, `resource`, `noreturn`, без учёта регистра)
+  перекрываются одноимённым импортом `use` или — в пространстве имён без `use` — объявленным классом-подобным
+  `<ns>\<имя>`, как в `TypeNodeResolver::tryResolvePseudoTypeClassType` PHPStan (`never` и `empty` в PHP не могут
+  быть именем класса). `self` в классе — класс-подобное
   объявления, `self` в трейте — класс-подобное, использующее этот трейт, `parent` — его родитель, `static` и `$this` —
   класс получателя (а для пересылающего вызова `parent::` — класс-подобное вокруг места вызова). Параметр принимает
   кандидат-колбэк формы строки (или массива), только если его родной тип или `@param` включает `callable` (`?callable`,
@@ -172,7 +176,10 @@ status: accepted
   связями слова прозы и описаний после типа, обычные комментарии (`//`, `/*`), встроенные типы и псевдотипы PHPStan
   (`int`, `positive-int`, `non-empty-string`, `array-key`, `list`, `class-string`, `callable-string`, `numeric`,
   `scalar`, `mixed`, `never`, `void`, `resource`, `iterable`, `object`, `self`, `static`, `$this`, `parent`, `true`,
-  `false`, `null` и остальные из `TypeNodeResolver` PHPStan), имена шаблонов из `@template`/`@template-covariant`/
+  `false`, `null` и остальные из `TypeNodeResolver` PHPStan; восемь псевдотипов `integer`, `boolean`, `double`,
+  `number`, `numeric`, `scalar`, `resource`, `noreturn` без учёта регистра считаются классом при одноимённом импорте
+  `use` или в пространстве имён при объявленном `<ns>\<имя>`, как в `TypeNodeResolver::tryResolvePseudoTypeClassType`
+  PHPStan), имена шаблонов из `@template`/`@template-covariant`/
   `@template-contravariant` и локальных псевдонимов из `@phpstan-type`/`@psalm-type`/`@phan-type`/
   `@phpstan-import-type`/`@psalm-import-type` в своей области (докблок и тело класс-подобного, функции, метода,
   замыкания или стрелочной функции), ключи shape (`array{a: Foo}`, кроме `Foo::KEY`), имена параметров `$x`.

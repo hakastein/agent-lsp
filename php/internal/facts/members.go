@@ -46,7 +46,33 @@ const (
 	Self     = "self"
 	Iterable = "iterable"
 	Callable = "callable"
+
+	conditionalPrefix = "~"
 )
+
+// ConditionalKey marks a class key that came from a PHPDoc pseudo-type in a namespace without a `use` import:
+// the resolver keeps it only when the class-like is declared, and drops it (as a pseudo-type) otherwise.
+func ConditionalKey(key string) string {
+	if key == "" {
+		return ""
+	}
+	return conditionalPrefix + key
+}
+
+// ParseConditionalKey strips the conditional marker from key and reports whether it was present.
+func ParseConditionalKey(key string) (raw string, conditional bool) {
+	return strings.CutPrefix(key, conditionalPrefix)
+}
+
+// HasConditionalKey reports whether a union branch contains any conditional class key.
+func HasConditionalKey(branch string) bool {
+	for _, part := range strings.Split(branch, "&") {
+		if strings.HasPrefix(part, conditionalPrefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original
 // method name (lower case). ParseTraitAlias decodes it.

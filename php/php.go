@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 7"
+const rules = "php2 rules 8"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -96,9 +96,9 @@ func executableSum() ([sha256.Size]byte, error) {
 //
 // php2_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
-// php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params, php2_links,
-// php2_members, php2_candidates, php2_imports, php2_namespaces, php2_trait_aliases and php2_named_args are those
-// facts, deleted with their row of php2_facts.
+// php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params,
+// php2_param_conds, php2_links, php2_members, php2_candidates, php2_imports, php2_namespaces, php2_trait_aliases and
+// php2_named_args are those facts, deleted with their row of php2_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php2_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -147,6 +147,11 @@ CREATE TABLE IF NOT EXISTS php2_params (
 	callable INTEGER NOT NULL, byref INTEGER NOT NULL, variadic INTEGER NOT NULL, closure_this TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS php2_params_facts ON php2_params (facts);
 CREATE INDEX IF NOT EXISTS php2_params_key ON php2_params (key);
+CREATE TABLE IF NOT EXISTS php2_param_conds (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	key TEXT NOT NULL, pos INTEGER NOT NULL, class_key TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_param_conds_facts ON php2_param_conds (facts);
+CREATE INDEX IF NOT EXISTS php2_param_conds_key ON php2_param_conds (key);
 CREATE TABLE IF NOT EXISTS php2_candidates (
 	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	callee TEXT NOT NULL, arg_pos INTEGER NOT NULL, arg_name TEXT NOT NULL, form INTEGER NOT NULL,
@@ -518,6 +523,11 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		return err
 	}
 	defer param.Close()
+	paramCond, err := tx.Prepare(`INSERT INTO php2_param_conds (facts, key, pos, class_key) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer paramCond.Close()
 	for _, d := range f.Decls {
 		n, e, r := d.NameRange, d.EditRange, d.Range
 		if _, err := decl.Exec(id, d.Key, facts.Fold(d.Name), string(d.Kind), d.Name, d.Container, d.NS,
@@ -534,6 +544,11 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		for _, p := range d.Params {
 			if _, err := param.Exec(id, d.Key, p.Pos, p.Name, p.Callable, p.ByRef, p.Variadic, p.ClosureThis); err != nil {
 				return err
+			}
+			if p.CallableIfDecl != "" {
+				if _, err := paramCond.Exec(id, d.Key, p.Pos, p.CallableIfDecl); err != nil {
+					return err
+				}
 			}
 		}
 	}

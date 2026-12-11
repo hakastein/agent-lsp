@@ -320,7 +320,10 @@ through its receiver:
   intersection `A&B` requires a subtype of every member; `iterable` accepts `Traversable` subtypes; `callable` accepts
   `\Closure` and classes with `__invoke`; `static`/`$this`/`self` require a compatible native type), and the native
   type otherwise; hierarchy compatibility is checked at query time. A generic
-  class in PHPDoc counts without its parameters; arrays and scalars are no classes. `static` and `$this` are the class
+  class in PHPDoc counts without its parameters; arrays and scalars are no classes, except that the eight PHPDoc
+  pseudo-types (`integer`, `boolean`, `double`, `number`, `numeric`, `scalar`, `resource`, `noreturn`,
+  case-insensitively) resolve to a class-like when imported by `use` or when `<namespace>\<name>` is declared in a
+  namespace (matching PHPStan). `static` and `$this` are the class
   of the receiver (or the enclosing class for `parent::`); `self` in a trait is the class-like that uses the trait.
 - The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
   parents and its interfaces. For `->`/`?->` accesses inside an ancestor class that declares a private method or
