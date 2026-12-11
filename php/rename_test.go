@@ -1752,12 +1752,12 @@ func TestRenameDynamic(t *testing.T) {
 			edits: []place{
 				{dynPrivate, "secret(int $n = 0): void"},
 				{dynPrivate, "secret(0);"},
+				{dynPrivate, "secret(11);"},
 			},
 			dynamic: []place{
 				{dynPrivate, "secret(5);"},
 				{dynPrivate, "secret(1);"},
 				{dynPrivate, "secret(6);"},
-				{dynPrivate, "secret(11);"},
 				{dynPrivate, "secret(7);"},
 			},
 		},
@@ -1928,14 +1928,47 @@ func TestRenamePrivateScope(t *testing.T) {
 			edits: []place{
 				{ps, "mark = 'stored'"},
 				{ps, "mark; // inside-other-prop"},
+				{ps, "mark; // closure-bindto-other-prop"},
 				{ps, "mark'); // outside-prop-exists"},
 			},
 			dynamic: []place{
 				{ps, "mark; // closure-this-prop"},
 				{ps, "mark; // closure-other-prop"},
 				{ps, "mark; // closure-call-other-prop"},
-				{ps, "mark; // closure-bindto-other-prop"},
 				{ps, "mark)->call($x); // arrow-call-other-prop"},
+			},
+		},
+		{
+			name: "rebind const rename edits lexical union and skips purely rebound closure",
+			at:   place{"src/rebind.php", "N = 'A'"},
+			to:   "NAME",
+			edits: []place{
+				{"src/rebind.php", "N = 'A'"},
+				{"src/rebind.php", "N; // rebind-bindto-keep-self"},
+				{"src/rebind.php", "N; // rebind-var-both"},
+				{"src/rebind.php", "N; // rebind-static-fn-self"},
+			},
+			dynamic: []place{
+				{"src/rebind.php", "N; // rebind-var-scope"},
+				{"src/rebind.php", "N; // rebind-null-scope"},
+				{"src/rebind.php", "N; // rebind-two-writes-1"},
+				{"src/rebind.php", "N; // rebind-two-writes-2"},
+				{"src/rebind.php", "N; // rebind-tag-self"},
+			},
+		},
+		{
+			name: "private property in saved closure renames directly and unknown rebind goes to Dynamic",
+			at:   place{"src/rebind.php", "secret = 'a-secret'"},
+			to:   "hidden",
+			edits: []place{
+				{"src/rebind.php", "secret = 'a-secret'"},
+				{"src/rebind.php", "secret; // rebind-saved-a-secret"},
+				{"src/rebind.php", "secret; // rebind-saved-this-secret"},
+				{"src/rebind.php", "secret; // rebind-unresolved-a-secret"},
+			},
+			dynamic: []place{
+				{"src/rebind.php", "secret; // rebind-call-a-secret-unknown"},
+				{"src/rebind.php", "secret; // rebind-tag-this-secret"},
 			},
 		},
 	}

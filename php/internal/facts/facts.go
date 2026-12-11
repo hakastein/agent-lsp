@@ -125,6 +125,9 @@ func Parse(src []byte) (Facts, []string) {
 		kinds:           map[ast.Vertex]string{},
 		paramDoc:        map[ast.Vertex]*parsedDoc{},
 		closureCall:     map[ast.Vertex]rawGuard{},
+		closureBind:     map[ast.Vertex]rawBind{},
+		closureScopes:   map[ast.Vertex]*scope{},
+		ignoreVarRead:   map[ast.Vertex]bool{},
 		docs:            map[int]*parsedDoc{},
 	}
 	traverser.NewTraverser(c).Traverse(root)
@@ -145,6 +148,9 @@ type collector struct {
 	kinds           map[ast.Vertex]string      // names of functions and constants; any other name is of a class
 	paramDoc        map[ast.Vertex]*parsedDoc  // parsed doc comment of the enclosing function/method for each Parameter node
 	closureCall     map[ast.Vertex]rawGuard    // call and argument position receiving a closure or arrow function
+	closureBind     map[ast.Vertex]rawBind     // visible direct rebinding on a closure or arrow-function literal
+	closureScopes   map[ast.Vertex]*scope      // scope created for each closure or arrow-function literal
+	ignoreVarRead   map[ast.Vertex]bool        // ExprVariable nodes that are write targets or rebind targets, not other reads
 	docs            map[int]*parsedDoc         // parsed docblocks keyed by the byte offset of `/**`
 
 	classes        []classDecl
@@ -193,13 +199,15 @@ type member struct {
 
 // event is something at a byte offset that changes what the enclosing scope knows of its variables.
 type event struct {
-	kind  eventKind
-	at    int
-	end   int      // write: end of the write; catchBind/varHint: end of the enclosing block
-	after int      // catchBind/varHint: start of the range where the binding applies
-	name  string   // the variable
-	r     recv     // write/catchBind/varHint: what the variable gets
-	guard rawGuard // pass: the call and argument through which the variable was passed
+	kind    eventKind
+	at      int
+	end     int        // write: end of the write; catchBind/varHint: end of the enclosing block
+	after   int        // catchBind/varHint: start of the range where the binding applies
+	name    string     // the variable
+	r       recv       // write/catchBind/varHint: what the variable gets
+	guard   rawGuard   // pass: the call and argument through which the variable was passed
+	bind    rawBind    // closureRebind: visible rebinding applied to the variable
+	closure ast.Vertex // closureWrite: closure or arrow-function literal assigned to the variable
 }
 
 type rawGuard struct {
@@ -212,13 +220,16 @@ type rawGuard struct {
 type eventKind int
 
 const (
-	write     eventKind = iota // the variable gets a known receiver
-	spoil                      // the variable gets something else or may be rebound
-	refSpoil                   // the variable is bound by reference (&, global, static, use (&...))
-	pass                       // the variable was passed as a call argument: valid unless parameter is by-reference
-	dynamic                    // any variable of the scope may be rebound
-	catchBind                  // catch (T $e) { ... }: scoped to the catch block
-	varHint                    // inline /** @var T $z */ before a statement: scoped to the block
+	write         eventKind = iota // the variable gets a known receiver
+	spoil                          // the variable gets something else or may be rebound
+	refSpoil                       // the variable is bound by reference (&, global, static, use (&...))
+	pass                           // the variable was passed as a call argument: valid unless parameter is by-reference
+	dynamic                        // any variable of the scope may be rebound
+	catchBind                      // catch (T $e) { ... }: scoped to the catch block
+	varHint                        // inline /** @var T $z */ before a statement: scoped to the block
+	closureWrite                   // the variable is assigned a closure or arrow-function literal
+	closureRebind                  // the variable is visibly rebound via Closure::bind / ->bindTo / ->call
+	varRead                        // any other read of the variable in its scope
 )
 
 func (c *collector) facts() Facts {
@@ -253,7 +264,7 @@ func (c *collector) facts() Facts {
 		rec.StaticAccess = s.staticAccess
 		rec.Indirect = s.indirect
 		rec.MemberScope = s.memberScope
-		rec.Scope = fl.scopeAt(s.offset)
+		rec.Levels = fl.levelsAt(s.offset)
 		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
 	}
 	for _, rc := range c.cands {
@@ -261,12 +272,12 @@ func (c *collector) facts() Facts {
 		if !ok {
 			continue
 		}
-		scope := fl.scopeAt(rc.offset)
+		levels := fl.levelsAt(rc.offset)
 		if callee.Method != "" {
 			if callee.Receiver.Caller == "" {
 				callee.Receiver.Caller = rc.caller
 			}
-			callee.Receiver.Scope = scope
+			callee.Receiver.Levels = levels
 		}
 		var rec Receiver
 		if rc.kind != CandFunc {
@@ -278,7 +289,7 @@ func (c *collector) facts() Facts {
 				rec.Caller = rc.caller
 			}
 			rec.StaticAccess = rc.staticAccess
-			rec.Scope = scope
+			rec.Levels = levels
 		}
 		f.Candidates = append(f.Candidates, Candidate{
 			Callee: callee, ArgPos: rc.argPos, ArgName: rc.argName, Form: rc.form,
@@ -295,7 +306,7 @@ func (c *collector) facts() Facts {
 			if callee.Receiver.Caller == "" {
 				callee.Receiver.Caller = na.caller
 			}
-			callee.Receiver.Scope = fl.scopeAt(na.offset)
+			callee.Receiver.Levels = fl.levelsAt(na.offset)
 		}
 		f.NamedArgs = append(f.NamedArgs, NamedArg{Callee: callee, Name: na.name, Range: na.at})
 	}
@@ -329,6 +340,7 @@ func (c *collector) flow() *flow {
 				s.spoilRef(u.name, s.start)
 			} else {
 				s.imports[u.name] = true
+				s.parent.markRead(u.name)
 			}
 		}
 	}
@@ -351,83 +363,164 @@ func (c *collector) flow() *flow {
 			s.catches = append(s.catches, scopedBind{name: e.name, r: e.r, after: e.after, end: e.end})
 		case varHint:
 			s.hints = append(s.hints, scopedBind{name: e.name, r: e.r, after: e.after, end: e.end})
+		case closureWrite:
+			if cs := c.closureScopes[e.closure]; cs != nil {
+				s.closureWrite(e.name, cs)
+			}
+		case closureRebind:
+			s.closureRebind(e.name, e.bind)
+		case varRead:
+			s.markRead(e.name)
 		}
 	}
-	return &flow{scopes: scopes, busy: map[*binding]bool{}, busyGuard: map[*binding]bool{}, classKeyAt: c.classKeyAt}
+	for i := len(scopes) - 1; i >= 1; i-- {
+		s := scopes[i]
+		if !s.arrow || s.parent == nil {
+			continue
+		}
+		for name, b := range s.vars {
+			if b.hasOtherRead && len(b.writePos) == 0 && !b.ref {
+				s.parent.markRead(name)
+			}
+		}
+	}
+	for _, s := range scopes {
+		if s.dynamic {
+			hasRebind := false
+			for _, b := range s.vars {
+				if len(b.rebinds) > 0 {
+					hasRebind = true
+					break
+				}
+			}
+			if hasRebind {
+				for _, b := range s.vars {
+					for _, cs := range b.closureWrites {
+						cs.unknown = true
+					}
+				}
+			}
+		}
+		for _, b := range s.vars {
+			if len(b.rebinds) == 0 || len(b.closureWrites) == 0 {
+				continue
+			}
+			if s.opaque || s.dynamic || b.ref || len(b.writePos) != 1 || len(b.closureWrites) != 1 {
+				for _, cs := range b.closureWrites {
+					cs.unknown = true
+				}
+				continue
+			}
+			cs := b.closureWrites[0]
+			for _, rb := range b.rebinds {
+				if rb.unknown {
+					cs.unknown = true
+				} else {
+					cs.rawBinds = append(cs.rawBinds, rb)
+				}
+			}
+			if b.hasOtherRead {
+				cs.lexical = true
+			}
+		}
+	}
+	return &flow{
+		scopes:     scopes,
+		busy:       map[*binding]bool{},
+		busyGuard:  map[*binding]bool{},
+		busyLevel:  map[*scope]bool{},
+		classKeyAt: c.classKeyAt,
+	}
 }
 
-// flow resolves receivers whose base is a variable or `$this` by the scopes; with no scopes, no variable is known.
+// flow resolves receivers whose base is a variable or a closure-dependent base by the scopes; with no scopes, no
+// variable is known.
 type flow struct {
 	scopes     []*scope
 	busy       map[*binding]bool // bindings being resolved: a write that reads its own variable gives nothing
 	busyGuard  map[*binding]bool // bindings whose guards are being resolved: break self-reference like `$x->m($x)`
+	busyLevel  map[*scope]bool   // closure scopes whose bindings are being resolved: break self-reference
 	classKeyAt func(int) string
 }
 
-// thisAt resolves `$this` at byte offset at through enclosing closure scopes.
-func (f *flow) thisAt(at int) Receiver {
-	caller := ""
-	if f.classKeyAt != nil {
-		caller = f.classKeyAt(at)
-	}
-	if f.scopes == nil {
-		return Receiver{Classes: classList(caller), Caller: caller}
-	}
-	var chain []Guard
-	broken := false
-	for s := innermost(f.scopes, at); s != nil; s = s.parent {
-		if s.opaque || !s.closure {
-			break
-		}
-		if s.staticClosure || s.closureArg == nil {
-			broken = true
-			break
-		}
-		callee, ok := f.callee(s.closureArg.callee)
-		if !ok {
-			broken = true
-			break
-		}
-		chain = append(chain, Guard{Callee: callee, ArgPos: s.closureArg.argPos, ArgName: s.closureArg.argName})
-	}
-	if len(chain) == 0 {
-		if broken || caller == "" {
-			return Receiver{}
-		}
-		return Receiver{Classes: []string{caller}, Caller: caller}
-	}
-	var fallback []string
-	if !broken && caller != "" {
-		fallback = []string{caller}
-	}
-	return Receiver{This: chain, Classes: fallback, Caller: caller}
-}
-
-// scopeAt returns the call guards of enclosing closures at byte offset at, from innermost to outermost,
-// so query-time resolution can detect `@param-closure-this` or `Closure::bind` that may rebind the class scope.
-func (f *flow) scopeAt(at int) []Guard {
+// levelsAt returns the chain of enclosing closures at byte offset at, from innermost to outermost, skipping closures
+// that neither change `$this` nor rebind class scope.
+func (f *flow) levelsAt(at int) []Level {
 	if f.scopes == nil {
 		return nil
 	}
-	var chain []Guard
+	var chain []Level
 	for s := innermost(f.scopes, at); s != nil; s = s.parent {
 		if s.opaque || !s.closure {
 			break
 		}
-		if s.closureArg == nil {
+		if f.busyLevel[s] {
+			chain = append(chain, Level{Static: s.staticClosure, Unknown: true})
 			continue
 		}
-		callee, ok := f.callee(s.closureArg.callee)
-		if !ok {
-			continue
+		f.busyLevel[s] = true
+		lv := Level{Static: s.staticClosure, Lexical: s.lexical, Unknown: s.unknown}
+		if !lv.Unknown {
+			if len(s.rawBinds) > 0 {
+				for _, rb := range s.rawBinds {
+					if rb.unknown {
+						lv.Unknown = true
+						lv.Binds = nil
+						break
+					}
+					b := Bind{NoThis: rb.noThis, Keep: rb.keep, NoScope: rb.noScope, FromThis: rb.fromThis}
+					if !rb.noThis {
+						b.This = f.final(rb.thisR)
+					}
+					if !rb.keep && !rb.noScope && !rb.fromThis {
+						b.Scope = f.final(rb.scopeR)
+					}
+					lv.Binds = append(lv.Binds, b)
+				}
+			} else if s.closureArg != nil {
+				if callee, ok := f.callee(s.closureArg.callee); ok {
+					g := Guard{Callee: callee, ArgPos: s.closureArg.argPos, ArgName: s.closureArg.argName}
+					lv.Arg = &g
+				}
+			}
 		}
-		chain = append(chain, Guard{Callee: callee, ArgPos: s.closureArg.argPos, ArgName: s.closureArg.argName})
+		delete(f.busyLevel, s)
+		if lv.Static || lv.Unknown || lv.Arg != nil || len(lv.Binds) > 0 {
+			chain = append(chain, lv)
+		}
 	}
 	return chain
 }
 
-// final is the receiver r with its variable or `$this` resolved; empty when it is not known.
+// final is the receiver r with its variable or closure-dependent base resolved; empty when it is not known.
 func (f *flow) final(r recv) Receiver {
+	if r.base != BaseClasses {
+		caller := r.caller
+		if caller == "" && f.classKeyAt != nil {
+			caller = f.classKeyAt(r.at)
+		}
+		levels := f.levelsAt(r.at)
+		if len(levels) == 0 {
+			if r.base == BaseParent {
+				if len(r.classes) == 0 {
+					return Receiver{}
+				}
+				return Receiver{Classes: r.classes, Caller: caller, Parent: r.parent, Steps: r.steps}
+			}
+			if caller == "" {
+				return Receiver{}
+			}
+			return Receiver{Classes: []string{caller}, Caller: caller, Steps: r.steps}
+		}
+		return Receiver{
+			Base:    r.base,
+			Classes: r.classes,
+			Levels:  levels,
+			Caller:  caller,
+			Parent:  r.parent,
+			Steps:   r.steps,
+		}
+	}
 	if r.v == "" {
 		if len(r.classes) == 0 && r.fn == "" {
 			return Receiver{}
@@ -442,15 +535,10 @@ func (f *flow) final(r recv) Receiver {
 			Steps:      r.steps,
 		}
 	}
-	var b Receiver
-	if r.v == "$this" {
-		b = f.thisAt(r.at)
-	} else {
-		if f.scopes == nil {
-			return Receiver{}
-		}
-		b = innermost(f.scopes, r.at).typeOf(f, r.v, r.at)
+	if f.scopes == nil {
+		return Receiver{}
 	}
+	b := innermost(f.scopes, r.at).typeOf(f, r.v, r.at)
 	if b.Empty() {
 		return Receiver{}
 	}
@@ -795,23 +883,38 @@ func (c *collector) StmtFunction(n *ast.StmtFunction) {
 func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 	c.collectDoc(n, true)
 	s := &scope{arrow: true, closure: true, staticClosure: n.StaticTkn != nil}
-	if g, ok := c.closureCall[n]; ok {
+	if rb, ok := c.closureBind[n]; ok {
+		if rb.unknown {
+			s.unknown = true
+		} else {
+			s.rawBinds = []rawBind{rb}
+		}
+	} else if g, ok := c.closureCall[n]; ok {
 		s.closureArg = &g
 	}
+	c.closureScopes[n] = s
 	c.scope(n, s)
 }
 
 func (c *collector) ExprClosure(n *ast.ExprClosure) {
 	c.collectDoc(n, true)
 	s := &scope{imports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
-	if g, ok := c.closureCall[n]; ok {
+	if rb, ok := c.closureBind[n]; ok {
+		if rb.unknown {
+			s.unknown = true
+		} else {
+			s.rawBinds = []rawBind{rb}
+		}
+	} else if g, ok := c.closureCall[n]; ok {
 		s.closureArg = &g
 	}
 	for _, u := range n.Uses {
 		if use, ok := u.(*ast.ExprClosureUse); ok {
+			c.ignoreVarRead[use.Var] = true
 			s.uses = append(s.uses, closureUse{name: variable(use.Var), byRef: use.AmpersandTkn != nil})
 		}
 	}
+	c.closureScopes[n] = s
 	c.scope(n, s)
 	c.blockHints(n.Stmts, n.Position)
 }
@@ -832,6 +935,11 @@ func (c *collector) ExprAssign(n *ast.ExprAssign) {
 	if name == "" || n.Position == nil {
 		c.spoilTarget(n.Var)
 		return
+	}
+	c.ignoreVarRead[n.Var] = true
+	switch rhs := unbracket(n.Expr).(type) {
+	case *ast.ExprClosure, *ast.ExprArrowFunction:
+		c.event(n, event{kind: closureWrite, name: name, closure: rhs})
 	}
 	r := c.recv(n.Expr)
 	// `/** @var T $x */` or `/** @var T */` right before the assignment states what it gives.
@@ -878,6 +986,7 @@ func (c *collector) StmtCatch(n *ast.StmtCatch) {
 	if n.Var == nil {
 		return
 	}
+	c.ignoreVarRead[n.Var] = true
 	name := variable(n.Var)
 	vp := n.Var.GetPosition()
 	if name == "" || n.Position == nil || vp == nil {
@@ -939,10 +1048,17 @@ func (c *collector) StmtUnset(n *ast.StmtUnset) {
 	}
 }
 
-// A variable variable `$$n` may name any variable of its scope.
+// A variable variable `$$n` may name any variable of its scope; a plain variable read outside write/rebind targets
+// marks that the variable is read (so a rebound closure variable also runs lexically).
 func (c *collector) ExprVariable(n *ast.ExprVariable) {
 	if _, ok := n.Name.(*ast.Identifier); !ok {
 		c.event(n, event{kind: dynamic})
+		return
+	}
+	if !c.ignoreVarRead[n] {
+		if name := variable(n); name != "" && !superglobals[name] {
+			c.event(n, event{kind: varRead, name: name})
+		}
 	}
 }
 
@@ -1124,6 +1240,7 @@ func (c *collector) refTarget(target ast.Vertex) { c.markTarget(target, refSpoil
 func (c *collector) markTarget(target ast.Vertex, kind eventKind) {
 	switch t := target.(type) {
 	case *ast.ExprVariable:
+		c.ignoreVarRead[t] = true
 		if _, ok := t.Name.(*ast.Identifier); !ok {
 			c.event(t, event{kind: dynamic})
 		} else if name := variable(t); name != "" {
@@ -1197,9 +1314,12 @@ type scope struct {
 	parent        *scope
 	opaque        bool            // no variable is known: the file's top level, a class-like body or promoted property hooks
 	arrow         bool            // an arrow function sees every variable of its parent it does not write
-	closure       bool            // closure or arrow function: `$this` depends on call / `@param-closure-this`
-	staticClosure bool            // `static function` / `static fn`: `$this` is unknown
+	closure       bool            // closure or arrow function: `$this` and scope depend on rebinding / `@param-closure-this`
+	staticClosure bool            // `static function` / `static fn`: no `$this`
 	closureArg    *rawGuard       // non-nil when directly passed as an argument to a known call
+	rawBinds      []rawBind       // visible rebindings of this closure literal
+	lexical       bool            // with rawBinds: the literal also runs as written (its variable has other uses)
+	unknown       bool            // a rebinding is visible but the literal it rebinds is not provable
 	uses          []closureUse    // a closure's `use` list
 	imports       map[string]bool // a closure sees the variables of its parent it imports by value with `use`
 	dynamic       bool            // something in the scope may write any of its variables
@@ -1222,13 +1342,39 @@ type scopedBind struct {
 
 // binding is what the scope's writes say about a variable.
 type binding struct {
-	writes   []recv
-	writePos []int      // start offset of every write or spoil in this scope
-	guards   []rawGuard // calls that received the variable as an argument
-	first    int        // the start of the first write
-	after    int        // the variable holds what its writes give only after this byte offset: the end of the first write
-	bad      bool       // some write gives an unknown receiver, or the variable may be rebound
-	ref      bool       // bound by reference (`&`, `global`, `static`, `use (&...)`): disables catch and `@var` hints too
+	writes        []recv
+	writePos      []int      // start offset of every write or spoil in this scope
+	guards        []rawGuard // calls that received the variable as an argument
+	closureWrites []*scope   // closure/arrow-function literals assigned to this variable in this scope
+	rebinds       []rawBind  // visible rebindings on this variable in this scope
+	hasOtherRead  bool       // variable is read in this scope outside write targets and rebind targets
+	first         int        // the start of the first write
+	after         int        // the variable holds what its writes give only after this byte offset: the end of the first write
+	bad           bool       // some write gives an unknown receiver, or the variable may be rebound
+	ref           bool       // bound by reference (`&`, `global`, `static`, `use (&...)`): disables catch and `@var` hints too
+}
+
+func (s *scope) closureWrite(name string, cs *scope) {
+	if name == "" {
+		return
+	}
+	b := s.binding(name)
+	b.closureWrites = append(b.closureWrites, cs)
+}
+
+func (s *scope) closureRebind(name string, rb rawBind) {
+	if name == "" {
+		return
+	}
+	b := s.binding(name)
+	b.rebinds = append(b.rebinds, rb)
+}
+
+func (s *scope) markRead(name string) {
+	if name == "" {
+		return
+	}
+	s.binding(name).hasOtherRead = true
 }
 
 func (s *scope) assign(name string, r recv, at, end int) {
