@@ -39,6 +39,19 @@ _Avoid_: проект, репозиторий, workspace
 `vendor/`; абсолютный путь или путь вне корня правило не включает). Входит в обход по умолчанию без правил git и без
 пропуска вложенных репозиториев; подчинён только дополнительным правилам вызывающего (`Options.Ignore` в `Open`).
 
+**Тестовый код** (test code):
+В PHP — файлы корня, отнесённые к тестам по конфигурации PHPUnit корня (`phpunit.xml`, `phpunit.dist.xml` или
+`phpunit.xml.dist`: `<testsuite>` с `<directory>` по `prefix`/`suffix`, по умолчанию `suffix="Test.php"`, и `<file>` за
+вычетом `<exclude>`), путям `autoload-dev` из `composer.json` корня или явным путям `Options.Tests` в `Open`; при
+пересечении явных путей (`Options.Tests` и `Options.Autoload`) решает самый длинный подходящий путь, и явное сильнее
+найденного.
+
+**Загружаемое объявление** (loaded declaration):
+В PHP — объявление класс-подобного в стабах или в файле корня, который для имени этого класса загружает автозагрузка
+Composer корня (`autoload`: `psr-4`, `psr-0`, `classmap`, `files`, с учётом `exclude-from-classmap`), автозагрузка
+установленного пакета из `<vendor>/composer/installed.json` каждого каталога vendor корня или явный путь
+`Options.Autoload` в `Open`.
+
 **Квалифицированное имя** (qualified name):
 Имя для `Symbols`: имя с контейнером и пакетом через точку (`pkg.Type.Method`, `Type.Method`, `pkg.Func`); голое
 имя сравнивается с последним сегментом. В PHP — через `\` и `::` (`Shop\Cart`, `Cart::add`, `Shop\Cart::add`);

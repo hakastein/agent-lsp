@@ -1,0 +1,21 @@
+{
+  "autoload": {
+    "psr-4": {
+      "App\\": "src/"
+    },
+    "psr-0": {
+      "Legacy_": "psr0/"
+    },
+    "classmap": [
+      "lib/"
+    ],
+    "exclude-from-classmap": [
+      "lib/Old/"
+    ]
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "App\\DevTests\\": "devtests/"
+    }
+  }
+}

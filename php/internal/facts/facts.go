@@ -90,6 +90,12 @@ type Prefix struct {
 	Name   Range
 }
 
+// NSName is the original-case namespace name of a named namespace block within a file (matching Decl.NS).
+type NSName struct {
+	NS   int
+	Name string
+}
+
 // Facts is what one file contributes to the index.
 type Facts struct {
 	Decls        []Decl
@@ -98,6 +104,7 @@ type Facts struct {
 	Candidates   []Candidate
 	Imports      []Import
 	Namespaces   []Range
+	NSNames      []NSName
 	TraitAliases []TraitAliasDecl
 	NamedArgs    []NamedArg
 	Prefixes     []Prefix
@@ -170,6 +177,7 @@ type collector struct {
 	prefixes       []Prefix
 	imports        []Import
 	namespaces     []Range
+	nsNames        []NSName
 	traitAliases   []TraitAliasDecl
 	namedArgs      []rawNamedArg
 	scopes         []*scope
@@ -250,6 +258,7 @@ func (c *collector) facts() Facts {
 		Prefixes:     c.prefixes,
 		Imports:      c.imports,
 		Namespaces:   c.namespaces,
+		NSNames:      c.nsNames,
 		TraitAliases: c.traitAliases,
 	}
 	for _, m := range c.members {
@@ -780,6 +789,9 @@ func (c *collector) StmtNamespace(n *ast.StmtNamespace) {
 		}
 	}
 	c.nsID++
+	if name != "" {
+		c.nsNames = append(c.nsNames, NSName{NS: c.nsID, Name: name})
+	}
 	c.ns = nsresolver.NewNamespace(name)
 	c.explicitAliases = map[string]map[string]bool{}
 }

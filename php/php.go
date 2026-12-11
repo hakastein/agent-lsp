@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 9"
+const rules = "php2 rules 10"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -98,7 +98,7 @@ func executableSum() ([sha256.Size]byte, error) {
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
 // php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params,
 // php2_param_conds, php2_links, php2_prefixes, php2_members, php2_candidates, php2_imports, php2_namespaces,
-// php2_trait_aliases and php2_named_args are those facts, deleted with their row of php2_facts.
+// php2_ns_names, php2_trait_aliases and php2_named_args are those facts, deleted with their row of php2_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php2_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -172,6 +172,10 @@ CREATE TABLE IF NOT EXISTS php2_namespaces (
 	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS php2_namespaces_facts ON php2_namespaces (facts, sl);
+CREATE TABLE IF NOT EXISTS php2_ns_names (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	ns INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_ns_names_facts ON php2_ns_names (facts, ns);
 CREATE TABLE IF NOT EXISTS php2_trait_aliases (
 	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	class TEXT NOT NULL, lalias TEXT NOT NULL, alias TEXT NOT NULL, traits TEXT NOT NULL, orig TEXT NOT NULL,
@@ -199,6 +203,10 @@ type Options struct {
 	// Vendor holds the vendor directories of the root, relative to it. Nil finds them: config.vendor-dir and
 	// every walked directory with composer/installed.json; non-nil replaces them.
 	Vendor []string
+	// Autoload holds directories, relative to the root, whose classes the project's own autoloader loads.
+	Autoload []string
+	// Tests holds directories of test code, relative to the root, beyond those of the PHPUnit configuration.
+	Tests []string
 }
 
 // querier is the read interface shared by *cachedb.DB and *sql.Tx.
@@ -211,6 +219,7 @@ type querier interface {
 type Index struct {
 	root     string
 	vendors  []string                     // vendor directories relative to root with forward slashes, cleaned
+	load     loading                      // root loading rules (Composer, PHPUnit, Options), read-only after Open
 	sums     map[string][sha256.Size]byte // root map at Open: path relative to root with forward slashes → sha256
 	db       *cachedb.DB
 	q        querier
@@ -235,21 +244,25 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 	if !exists(filepath.Join(root, "composer.json")) && !exists(filepath.Join(root, ".git")) {
 		return nil, fmt.Errorf("php: %s: no composer.json or .git", root)
 	}
-	vendorDir, err := composerVendorDir(root)
+	cfg, err := readComposer(root)
 	if err != nil {
 		return nil, err
 	}
-	var explicitVendors []string
-	if opts.Vendor != nil {
-		explicitVendors = make([]string, 0, len(opts.Vendor))
-		for _, raw := range opts.Vendor {
-			clean := normalizeVendorDir(raw)
-			if clean == "" {
-				return nil, fmt.Errorf("php: vendor %q: not a path under the root", raw)
-			}
-			if !slices.Contains(explicitVendors, clean) {
-				explicitVendors = append(explicitVendors, clean)
-			}
+	explicitVendors, err := normalizeOptionDirs("vendor", opts.Vendor)
+	if err != nil {
+		return nil, err
+	}
+	explicitAutoload, err := normalizeOptionDirs("autoload", opts.Autoload)
+	if err != nil {
+		return nil, err
+	}
+	explicitTests, err := normalizeOptionDirs("tests", opts.Tests)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range explicitTests {
+		if slices.Contains(explicitAutoload, p) {
+			return nil, fmt.Errorf("php: %q cannot be in both Autoload and Tests", p)
 		}
 	}
 	s, err := salt()
@@ -269,25 +282,29 @@ func Open(root string, opts Options, logf func(format string, args ...any)) (*In
 		return nil, err
 	}
 	ix := &Index{root: root, vendors: explicitVendors, db: db, q: db, salt: s, stubs: "stubs:" + stubs.digest, stubsDir: stubDir}
-	if err := ix.open(stubs, opts, vendorDir, logf); err != nil {
+	if err := ix.open(stubs, opts, cfg, explicitAutoload, explicitTests, logf); err != nil {
 		db.Close()
 		return nil, db.Err(err)
 	}
 	return ix, nil
 }
 
-func (ix *Index) open(stubs stubSet, opts Options, vendorDir string, logf func(string, ...any)) error {
+func (ix *Index) open(stubs stubSet, opts Options, cfg composerConfig, explicitAutoload, explicitTests []string, logf func(string, ...any)) error {
 	n, parsed, _, err := ix.index(source{key: ix.stubs, paths: stubs.paths, stat: stubs.stat, read: stubs.read}, false, logf)
 	if err != nil {
 		return err
 	}
 	logf("php: stubs: %d files, %d parsed", n, parsed)
-	paths, installed, err := phpFiles(ix.root, opts.Ignore, vendorDir, logf)
+	paths, installed, err := phpFiles(ix.root, opts.Ignore, cfg.vendorDir, logf)
 	if err != nil {
 		return err
 	}
 	if opts.Vendor == nil {
-		ix.vendors = mergeVendors(vendorDir, installed)
+		ix.vendors = mergeVendors(cfg.vendorDir, installed)
+	}
+	ix.load, err = buildLoading(ix.root, cfg, ix.vendors, explicitAutoload, explicitTests)
+	if err != nil {
+		return err
 	}
 	var sums map[string][sha256.Size]byte
 	n, parsed, sums, err = ix.index(source{key: ix.root, paths: paths, stat: ix.stat, read: ix.read}, true, logf)
@@ -625,6 +642,18 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 			}
 		}
 	}
+	if len(f.NSNames) > 0 {
+		nn, err := tx.Prepare(`INSERT INTO php2_ns_names (facts, ns, name) VALUES (?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer nn.Close()
+		for _, n := range f.NSNames {
+			if _, err := nn.Exec(id, n.NS, n.Name); err != nil {
+				return err
+			}
+		}
+	}
 	if len(f.TraitAliases) > 0 {
 		ta, err := tx.Prepare(`INSERT INTO php2_trait_aliases (facts, class, lalias, alias, traits, orig, sl, sc, el, ec)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -689,10 +718,27 @@ func (ix *Index) touch(tx *sql.Tx, root string, now int64) error {
 // exist, a line or a column outside the file. The file is read as it is on disk; a column may stand right after the
 // last byte of its line.
 func (ix *Index) Definition(pos agentlsp.Position) ([]agentlsp.Declaration, error) {
-	keys, err := ix.symbolAt(pos, ix.resolver(), false)
+	r := ix.resolver()
+	keys, rel, isDecl, caller, err := ix.symbolAtDetail(pos, r, false)
+	if err != nil {
+		return nil, err
+	}
 	var out []agentlsp.Declaration
 	for _, key := range keys {
-		syms, err := ix.symbols(`d.key = ?`, key)
+		var syms []keyedSymbol
+		if isDecl {
+			syms, err = ix.symbols(`d.key = ?`, key)
+			if err != nil {
+				return nil, err
+			}
+			for _, s := range syms {
+				if s.root == ix.root && s.rel == rel && inRange(pos.Line, pos.Column, s.Line, s.Column, s.EndLine, s.EndColumn) {
+					out = append(out, s.Declaration)
+				}
+			}
+			continue
+		}
+		syms, err = ix.visibleSymbols(r, place{path: rel}, key, caller)
 		if err != nil {
 			return nil, err
 		}
@@ -700,7 +746,36 @@ func (ix *Index) Definition(pos agentlsp.Position) ([]agentlsp.Declaration, erro
 			out = append(out, s.Declaration)
 		}
 	}
-	return out, err
+	return out, r.err
+}
+
+// visibleSymbols returns the declarations of key visible from place at: for a class-like, the declarations in its
+// view at that place; for a member, the declarations whose file is in the view of the member's class-like.
+func (ix *Index) visibleSymbols(r *resolver, at place, key, caller string) ([]keyedSymbol, error) {
+	syms, err := ix.symbols(`d.key = ?`, key)
+	if err != nil || at.path == "" {
+		return syms, err
+	}
+	var view keyInfo
+	switch {
+	case facts.IsClassKey(key):
+		view = r.declInfo(at, key, caller, memberSpec{})
+	case facts.IsMemberKey(key):
+		kind, cls, name := facts.SplitMemberKey(key)
+		view = r.declInfo(at, cls, caller, memberSpec{kind: kind, name: name})
+	default:
+		return syms, nil
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	var out []keyedSymbol
+	for _, s := range syms {
+		if hasDeclFile(view.entries, s.root, s.rel) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 // References is the places under the root that name the symbol at pos, in Uses; for a class-like or a member, the
@@ -786,10 +861,12 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	return out, err
 }
 
-// keyedSymbol is a Symbol with its key, file facts id and narrowed edit location.
+// keyedSymbol is a Symbol with its key, file facts id, root/relative path and narrowed edit location.
 type keyedSymbol struct {
 	agentlsp.Symbol
 	facts int64
+	root  string
+	rel   string
 	key   string
 	edit  agentlsp.Location
 }
@@ -822,6 +899,7 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 			&r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
 			return err
 		}
+		s.root, s.rel = root, p
 		if root == ix.stubs {
 			var err error
 			if n.File, err = stubFile(ix.stubsDir, p); err != nil {
@@ -844,9 +922,14 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 // it, otherwise its fallback when one has that. A member access whose receiver has a union type may name several.
 // When includeAnon is true (Rename), members of anonymous classes are returned alongside named declarations.
 func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) ([]string, error) {
-	rel, err := ix.place(pos)
+	keys, _, _, _, err := ix.symbolAtDetail(pos, r, includeAnon)
+	return keys, err
+}
+
+func (ix *Index) symbolAtDetail(pos agentlsp.Position, r *resolver, includeAnon bool) (keys []string, rel string, isDecl bool, caller string, err error) {
+	rel, err = ix.place(pos)
 	if err != nil {
-		return nil, fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
+		return nil, "", false, "", fmt.Errorf("php: position %s:%d:%d: %w", pos.File, pos.Line, pos.Column, err)
 	}
 	const file = `FROM php2_files f JOIN php2_facts x ON x.hash = f.hash AND x.salt = ?1`
 	const at = `f.root = ?2 AND f.path = ?3 AND (t.sl, t.sc) <= (?5, ?6) AND (?5, ?6) <= (t.el, t.ec)`
@@ -861,11 +944,11 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 		linkKeys = append(linkKeys, key, fallback)
 		return nil
 	}); err != nil {
-		return nil, ix.db.Err(err)
+		return nil, rel, false, "", ix.db.Err(err)
 	}
 	for _, key := range linkKeys {
 		if key != "" && r.isDeclared(key) {
-			return []string{key}, r.err
+			return []string{key}, rel, false, "", r.err
 		}
 	}
 	rows, err = ix.q.Query(`SELECT x.id, t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
@@ -883,23 +966,28 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 		accesses = append(accesses, a)
 		return nil
 	}); err != nil {
-		return nil, ix.db.Err(err)
+		return nil, rel, false, "", ix.db.Err(err)
 	}
-	var keys []string
 	for _, a := range accesses {
-		for _, k := range r.targets(place{facts: a.facts}, a.kind, a.name, a.receiver) {
+		p := place{facts: a.facts, path: rel}
+		rec := facts.ParseReceiver(a.receiver)
+		c := r.effectiveCaller(p, rec)
+		for _, k := range r.targets(p, a.kind, a.name, a.receiver) {
 			if (!includeAnon && facts.IsAnonKey(k)) || slices.Contains(keys, k) {
 				continue
 			}
 			keys = append(keys, k)
+			if caller == "" {
+				caller = c
+			}
 		}
 	}
 	if len(keys) > 0 || r.err != nil {
-		return keys, r.err
+		return keys, rel, false, caller, r.err
 	}
 	if cKeys, err := r.candidateAt(rel, pos); len(cKeys) > 0 || err != nil {
 		if err != nil {
-			return nil, err
+			return nil, rel, false, "", err
 		}
 		for _, k := range cKeys {
 			if !includeAnon && facts.IsAnonKey(k) {
@@ -908,7 +996,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 			keys = append(keys, k)
 		}
 		if len(keys) > 0 {
-			return keys, nil
+			return keys, rel, false, "", nil
 		}
 	}
 	anonFilter := ` AND substr(t.key, 3, 1) != '~'`
@@ -919,9 +1007,9 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 	err = ix.q.QueryRow(`SELECT t.key `+file+` JOIN php2_decls t ON t.facts = x.id WHERE `+at+anonFilter+` LIMIT 1`, args...).
 		Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, rel, false, "", nil
 	}
-	return []string{key}, ix.db.Err(err)
+	return []string{key}, rel, true, "", ix.db.Err(err)
 }
 
 // Origin says where the file at the absolute path lives, by the rule of the Origin of a Declaration: in the stubs,
