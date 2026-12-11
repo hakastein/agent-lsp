@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 9"
+const rules = "php2 rules 10"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -98,7 +98,7 @@ func executableSum() ([sha256.Size]byte, error) {
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
 // php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params,
 // php2_param_conds, php2_links, php2_prefixes, php2_members, php2_candidates, php2_imports, php2_namespaces,
-// php2_trait_aliases and php2_named_args are those facts, deleted with their row of php2_facts.
+// php2_ns_names, php2_trait_aliases and php2_named_args are those facts, deleted with their row of php2_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php2_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -172,6 +172,10 @@ CREATE TABLE IF NOT EXISTS php2_namespaces (
 	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS php2_namespaces_facts ON php2_namespaces (facts, sl);
+CREATE TABLE IF NOT EXISTS php2_ns_names (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	ns INTEGER NOT NULL, name TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_ns_names_facts ON php2_ns_names (facts, ns);
 CREATE TABLE IF NOT EXISTS php2_trait_aliases (
 	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
 	class TEXT NOT NULL, lalias TEXT NOT NULL, alias TEXT NOT NULL, traits TEXT NOT NULL, orig TEXT NOT NULL,
@@ -634,6 +638,18 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		defer ns.Close()
 		for _, r := range f.Namespaces {
 			if _, err := ns.Exec(id, r.Start.Line, r.Start.Column, r.End.Line, r.End.Column); err != nil {
+				return err
+			}
+		}
+	}
+	if len(f.NSNames) > 0 {
+		nn, err := tx.Prepare(`INSERT INTO php2_ns_names (facts, ns, name) VALUES (?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer nn.Close()
+		for _, n := range f.NSNames {
+			if _, err := nn.Exec(id, n.NS, n.Name); err != nil {
 				return err
 			}
 		}

@@ -335,6 +335,29 @@ class UserUse { public function id(): int { return \App\Model\User::ID; } }
 			shownDefinition(t, ix, root, place{"src/UserUse.php", "ID;"}))
 	})
 
+	t.Run("PSR-4 uses declared namespace casing even when a group use prefix has different casing", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "Model"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "Model", "Account.php"), []byte(`<?php
+namespace App\Model;
+use App\model\{HelperA, HelperB};
+class AccountBase {}
+class Account extends AccountBase { public const CODE = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "legacy", "Account.php"), []byte(`<?php
+namespace App\Model;
+class Account { public const CODE = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "AccountUse.php"), []byte(`<?php
+namespace App;
+class AccountUse { public function code(): int { return \App\Model\Account::CODE; } }
+`), 0o644))
+		ix, _ := open(t, root)
+		assert.Equal(t, []string{"root src/Model/Account.php:5:50 CODE"},
+			shownDefinition(t, ix, root, place{"src/AccountUse.php", "CODE;"}))
+	})
+
 	t.Run("tests colocated with source via PHPUnit suffix keep single-declaration classes visible", func(t *testing.T) {
 		cache(t)
 		root := filepath.Join(t.TempDir(), "colocated")

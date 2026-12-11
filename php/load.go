@@ -13,8 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
 type autoKind int
@@ -126,27 +124,9 @@ func (l loading) isExcluded(p string) bool {
 }
 
 // loads reports whether a Composer autoload rule (root or vendor installed.json) or explicit Options.Autoload loads
-// the class from path (relative to the root with '/'). fqn is called lazily when a PSR-4 or PSR-0 rule needs the
-// original-case fully qualified class name (without leading '\') for case-sensitive path comparison.
-func (l loading) loads(p, classKey string, fqn func() string) bool {
-	excluded := false
-	excludedChecked := false
-	checkExcluded := func() bool {
-		if !excludedChecked {
-			excluded = l.isExcluded(p)
-			excludedChecked = true
-		}
-		return excluded
-	}
-	var resolvedFQN string
-	fqnResolved := false
-	getFQN := func() string {
-		if !fqnResolved {
-			resolvedFQN = fqn()
-			fqnResolved = true
-		}
-		return resolvedFQN
-	}
+// fqn (original-case fully qualified class name without leading '\') from path (relative to the root with '/').
+func (l loading) loads(p, fqn string) bool {
+	excluded := l.isExcluded(p)
 	for _, r := range l.autoload {
 		switch r.kind {
 		case autoExplicit:
@@ -158,15 +138,15 @@ func (l loading) loads(p, classKey string, fqn func() string) bool {
 				return true
 			}
 		case autoClassmap:
-			if matchPrefix(p, r.path) && !checkExcluded() {
+			if !excluded && matchPrefix(p, r.path) {
 				return true
 			}
 		case autoPSR4:
-			if r.matchesPSR4(p, classKey, getFQN) && (!l.authoritative || !checkExcluded()) {
+			if (!l.authoritative || !excluded) && r.matchesPSR4(p, fqn) {
 				return true
 			}
 		case autoPSR0:
-			if r.matchesPSR0(p, classKey, getFQN) && (!l.authoritative || !checkExcluded()) {
+			if (!l.authoritative || !excluded) && r.matchesPSR0(p, fqn) {
 				return true
 			}
 		}
@@ -174,22 +154,12 @@ func (l loading) loads(p, classKey string, fqn func() string) bool {
 	return false
 }
 
-func (r autoRule) matchesPSR4(p, classKey string, getFQN func() string) bool {
+func (r autoRule) matchesPSR4(p, fqn string) bool {
+	if fqn == "" {
+		return false
+	}
 	rel, ok := relUnderDir(p, r.path)
 	if !ok || !strings.HasSuffix(rel, ".php") {
-		return false
-	}
-	qualified := facts.Qualified(classKey)
-	foldedPrefix := facts.Fold(r.prefix)
-	if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
-		return false
-	}
-	foldedExpected := strings.ReplaceAll(strings.TrimPrefix(qualified, foldedPrefix), `\`, "/") + ".php"
-	if facts.Fold(rel) != foldedExpected {
-		return false
-	}
-	fqn := getFQN()
-	if fqn == "" {
 		return false
 	}
 	if r.prefix != "" && !strings.HasPrefix(fqn, r.prefix) {
@@ -199,29 +169,12 @@ func (r autoRule) matchesPSR4(p, classKey string, getFQN func() string) bool {
 	return rel == expected
 }
 
-func (r autoRule) matchesPSR0(p, classKey string, getFQN func() string) bool {
+func (r autoRule) matchesPSR0(p, fqn string) bool {
+	if fqn == "" {
+		return false
+	}
 	rel, ok := relUnderDir(p, r.path)
 	if !ok || !strings.HasSuffix(rel, ".php") {
-		return false
-	}
-	qualified := facts.Qualified(classKey)
-	foldedPrefix := facts.Fold(r.prefix)
-	if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
-		return false
-	}
-	var foldedExpected string
-	if i := strings.LastIndexByte(qualified, '\\'); i >= 0 {
-		ns := strings.ReplaceAll(qualified[:i], `\`, "/")
-		short := strings.ReplaceAll(qualified[i+1:], "_", "/")
-		foldedExpected = ns + "/" + short + ".php"
-	} else {
-		foldedExpected = strings.ReplaceAll(qualified, "_", "/") + ".php"
-	}
-	if facts.Fold(rel) != foldedExpected {
-		return false
-	}
-	fqn := getFQN()
-	if fqn == "" {
 		return false
 	}
 	if r.prefix != "" && !strings.HasPrefix(fqn, r.prefix) {
