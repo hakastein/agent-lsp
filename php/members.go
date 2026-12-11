@@ -23,6 +23,21 @@ type recvKey struct {
 	raw   string
 }
 
+type ctxKey struct {
+	facts   int64
+	lexical string
+	levels  string
+}
+
+type closureCtx struct {
+	this     []string
+	thisOK   bool
+	scopes   []string
+	scopeOK  bool
+	static   []string
+	staticOK bool
+}
+
 type keyDecl struct {
 	facts int64
 	rels  []facts.Relation
@@ -43,25 +58,29 @@ type keyInfo struct {
 // callbacks, by the relations and declarations in the root and the stubs. It remembers what it has read for one
 // question; the first error of the database stops it, and err holds it.
 type resolver struct {
-	ix        *Index
-	err       error
-	declared  map[string]bool
-	keys      map[string]keyInfo
-	decls     map[declRef]keyInfo
-	params    map[string][]facts.Param
-	receivers map[recvKey][]string
-	resolving map[recvKey]bool
+	ix           *Index
+	err          error
+	declared     map[string]bool
+	keys         map[string]keyInfo
+	decls        map[declRef]keyInfo
+	params       map[string][]facts.Param
+	receivers    map[recvKey][]string
+	resolving    map[recvKey]bool
+	contexts     map[ctxKey]closureCtx
+	resolvingCtx map[ctxKey]bool
 }
 
 func (ix *Index) resolver() *resolver {
 	return &resolver{
-		ix:        ix,
-		declared:  map[string]bool{},
-		keys:      map[string]keyInfo{},
-		decls:     map[declRef]keyInfo{},
-		params:    map[string][]facts.Param{},
-		receivers: map[recvKey][]string{},
-		resolving: map[recvKey]bool{},
+		ix:           ix,
+		declared:     map[string]bool{},
+		keys:         map[string]keyInfo{},
+		decls:        map[declRef]keyInfo{},
+		params:       map[string][]facts.Param{},
+		receivers:    map[recvKey][]string{},
+		resolving:    map[recvKey]bool{},
+		contexts:     map[ctxKey]closureCtx{},
+		resolvingCtx: map[ctxKey]bool{},
 	}
 }
 
@@ -599,8 +618,32 @@ func (r *resolver) classes(at place, raw string) []string {
 				cs = append(cs, t)
 			}
 		}
-	case len(rec.This) > 0:
-		cs = r.closureThisAt(at, rec.This, 0, rec.Classes)
+	case rec.Base != facts.BaseClasses:
+		ctx := r.closureContext(at, rec.Levels, rec.Caller)
+		switch rec.Base {
+		case facts.BaseThis:
+			if ctx.thisOK {
+				cs = append(cs, ctx.this...)
+			}
+		case facts.BaseSelf:
+			if ctx.scopeOK {
+				cs = append(cs, ctx.scopes...)
+			}
+		case facts.BaseStatic:
+			if ctx.staticOK {
+				cs = append(cs, ctx.static...)
+			}
+		case facts.BaseParent:
+			if ctx.scopeOK {
+				for _, sc := range ctx.scopes {
+					for _, rel := range r.declInfo(at, sc, sc).rels {
+						if rel.Kind == facts.RelExtends {
+							cs = append(cs, rel.Target)
+						}
+					}
+				}
+			}
+		}
 	default:
 		chosen := rec.Classes
 		if len(rec.DocClasses) > 0 && r.docCompatible(rec.DocClasses, rec.Classes, rec.Caller, rec.Caller) {
@@ -636,8 +679,15 @@ func (r *resolver) classes(at place, raw string) []string {
 			for _, t := range types {
 				switch t {
 				case facts.Static:
-					if i == 0 && rec.Parent && rec.Caller != "" {
-						next = append(next, rec.Caller)
+					if i == 0 && rec.Parent {
+						if len(rec.Levels) > 0 {
+							ctx := r.closureContext(at, rec.Levels, rec.Caller)
+							if ctx.staticOK {
+								next = append(next, ctx.static...)
+							}
+						} else if rec.Caller != "" {
+							next = append(next, rec.Caller)
+						}
 					} else {
 						next = append(next, c)
 					}
@@ -655,90 +705,253 @@ func (r *resolver) classes(at place, raw string) []string {
 	return cs
 }
 
-// closureThisAt resolves `$this` inside a closure (or nested closures) by walking its call chain from innermost to
-// outermost: a resolved callee parameter with `@param-closure-this` binds `$this` to its type; without the tag it
-// falls back to the surrounding scope; an unresolved callee leaves `$this` unknown.
-func (r *resolver) closureThisAt(at place, guards []facts.Guard, idx int, fallback []string) []string {
-	if idx >= len(guards) {
-		return fallback
+func appendUnique(dst []string, items ...string) []string {
+	for _, s := range items {
+		if s != "" && !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
 	}
-	g := guards[idx]
-	var bound []string
-	hasUnbound := false
+	return dst
+}
+
+func branchStatic(this []string, thisOK bool, scopes []string, scopeOK bool) ([]string, bool) {
+	if !thisOK {
+		return nil, false
+	}
+	if len(this) > 0 {
+		return this, true
+	}
+	if !scopeOK {
+		return nil, false
+	}
+	return scopes, true
+}
+
+// closureContext is what the enclosing closures of a place make of `$this`, the class scope, and `static`, applied
+// from the outermost level inward over the lexical class: each has ok false when unknown, and no class scope is ok
+// with no classes.
+func (r *resolver) closureContext(at place, levels []facts.Level, lexical string) closureCtx {
+	ck := ctxKey{facts: at.facts, lexical: lexical, levels: facts.EncodeLevels(levels)}
+	if ctx, seen := r.contexts[ck]; seen {
+		return ctx
+	}
+	if r.resolvingCtx[ck] {
+		return closureCtx{}
+	}
+	r.resolvingCtx[ck] = true
+	defer delete(r.resolvingCtx, ck)
+
+	ctx := closureCtx{thisOK: true, scopeOK: true, staticOK: true}
+	if lexical != "" {
+		ctx.this = []string{lexical}
+		ctx.scopes = []string{lexical}
+		ctx.static = []string{lexical}
+	}
+	for i := len(levels) - 1; i >= 0; i-- {
+		lv := levels[i]
+		switch {
+		case lv.Unknown:
+			if lv.Static {
+				ctx = closureCtx{thisOK: true}
+			} else {
+				ctx = closureCtx{}
+			}
+		case len(lv.Binds) > 0:
+			guardsOK := true
+			for _, g := range lv.Guards {
+				if !r.guardOK(at, g) {
+					guardsOK = false
+					break
+				}
+			}
+			if !guardsOK {
+				if lv.Static {
+					ctx = closureCtx{thisOK: true}
+				} else {
+					ctx = closureCtx{}
+				}
+				continue
+			}
+			var nextThis, nextScopes, nextStatic []string
+			nextThisOK, nextScopeOK, nextStaticOK := true, true, true
+			if lv.Lexical {
+				if !lv.Static {
+					if !ctx.thisOK {
+						nextThisOK = false
+					} else {
+						nextThis = appendUnique(nextThis, ctx.this...)
+					}
+				}
+				if !ctx.scopeOK {
+					nextScopeOK = false
+				} else {
+					nextScopes = appendUnique(nextScopes, ctx.scopes...)
+				}
+				if !ctx.staticOK {
+					nextStaticOK = false
+				} else {
+					nextStatic = appendUnique(nextStatic, ctx.static...)
+				}
+			}
+			for _, b := range lv.Binds {
+				var bThis []string
+				var bThisOK bool
+				if lv.Static || b.NoThis {
+					bThisOK = true
+				} else {
+					cs := r.classes(at, b.This.String())
+					if len(cs) > 0 {
+						bThis, bThisOK = cs, true
+					}
+				}
+				if !bThisOK {
+					nextThisOK = false
+				} else {
+					nextThis = appendUnique(nextThis, bThis...)
+				}
+				var bScopes []string
+				var bScopeOK bool
+				switch {
+				case b.Keep:
+					bScopes, bScopeOK = ctx.scopes, ctx.scopeOK
+				case b.NoScope:
+					bScopeOK = true
+				case b.FromThis:
+					bScopes, bScopeOK = bThis, bThisOK
+				default:
+					cs := r.classes(at, b.Scope.String())
+					if len(cs) > 0 {
+						bScopes, bScopeOK = cs, true
+					}
+				}
+				if !bScopeOK {
+					nextScopeOK = false
+				} else {
+					nextScopes = appendUnique(nextScopes, bScopes...)
+				}
+				bStatic, bStaticOK := branchStatic(bThis, bThisOK, bScopes, bScopeOK)
+				if !bStaticOK {
+					nextStaticOK = false
+				} else {
+					nextStatic = appendUnique(nextStatic, bStatic...)
+				}
+			}
+			if !nextThisOK {
+				nextThis = nil
+			}
+			if !nextScopeOK {
+				nextScopes = nil
+			}
+			if !nextStaticOK {
+				nextStatic = nil
+			}
+			ctx = closureCtx{
+				this: nextThis, thisOK: nextThisOK,
+				scopes: nextScopes, scopeOK: nextScopeOK,
+				static: nextStatic, staticOK: nextStaticOK,
+			}
+		case lv.Arg != nil:
+			bound, hasTag, hasUnbound := r.argClosureThis(at, *lv.Arg)
+			if !hasTag {
+				if lv.Static {
+					ctx.this, ctx.thisOK = nil, true
+				}
+				continue
+			}
+			ctx.scopes, ctx.scopeOK = nil, false
+			if lv.Static {
+				ctx.this, ctx.thisOK = nil, true
+				ctx.static, ctx.staticOK = nil, false
+				continue
+			}
+			nextThis, nextThisOK := bound, true
+			if hasUnbound {
+				if !ctx.thisOK {
+					nextThis, nextThisOK = nil, false
+				} else {
+					nextThis = appendUnique(nextThis, ctx.this...)
+				}
+			}
+			if nextThisOK && len(nextThis) == 0 {
+				nextThisOK = false
+			}
+			ctx.this, ctx.thisOK = nextThis, nextThisOK
+			ctx.static, ctx.staticOK = nextThis, nextThisOK
+		case lv.Static:
+			ctx.this, ctx.thisOK = nil, true
+		}
+	}
+	r.contexts[ck] = ctx
+	return ctx
+}
+
+// argClosureThis resolves `@param-closure-this` for a closure argument guard g: bound classes from tagged targets,
+// whether any resolved target had the tag, and whether any resolved target lacked it.
+func (r *resolver) argClosureThis(at place, g facts.Guard) (bound []string, hasTag, hasUnbound bool) {
 	if g.Callee.Method == "" {
 		if g.Callee.Func == "" {
-			return nil
+			return nil, false, false
 		}
 		fn := g.Callee.Func
 		if !r.isDeclared(fn) {
 			if g.Callee.Fallback == "" || !r.isDeclared(g.Callee.Fallback) {
-				return nil
+				return nil, false, false
 			}
 			fn = g.Callee.Fallback
 		}
 		ct := r.paramClosureThis(fn, g.ArgPos, g.ArgName)
 		if len(ct) == 0 {
+			return nil, false, true
+		}
+		for _, t := range ct {
+			if t != facts.Static && t != facts.Self {
+				bound = appendUnique(bound, t)
+			}
+		}
+		return bound, true, false
+	}
+	rec := g.Callee.Receiver
+	viaExtends := rec.Parent && len(rec.Steps) == 0
+	cs := r.classes(at, rec.String())
+	if len(cs) == 0 {
+		return nil, false, false
+	}
+	caller := r.effectiveCaller(at, rec)
+	for _, c := range cs {
+		m, owner := r.memberOwner(at, c, facts.MemberMethod, g.Callee.Method, caller, viaExtends, !g.Callee.Static, facts.ScopeCaller, map[string]bool{})
+		if m == "" {
 			hasUnbound = true
-		} else {
-			for _, t := range ct {
-				if t != facts.Static && t != facts.Self {
-					bound = append(bound, t)
-				}
-			}
+			continue
 		}
-	} else {
-		rec := g.Callee.Receiver
-		viaExtends := rec.Parent && len(rec.Steps) == 0
-		cs := r.classes(at, rec.String())
-		if len(cs) == 0 {
-			return nil
+		ct := r.paramClosureThis(m, g.ArgPos, g.ArgName)
+		if len(ct) == 0 {
+			hasUnbound = true
+			continue
 		}
-		caller := r.effectiveCaller(at, rec)
-		for _, c := range cs {
-			m, owner := r.memberOwner(at, c, facts.MemberMethod, g.Callee.Method, caller, viaExtends, !g.Callee.Static, facts.ScopeCaller, map[string]bool{})
-			if m == "" {
-				if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.declInfo(at, c, caller).ambigHier {
-					hasUnbound = true
-					continue
-				}
-				return nil
-			}
-			if isClosureRebind(m) {
-				return nil
-			}
-			ct := r.paramClosureThis(m, g.ArgPos, g.ArgName)
-			if len(ct) == 0 {
-				hasUnbound = true
-				continue
-			}
-			for _, t := range ct {
-				switch t {
-				case facts.Static:
-					if rec.Parent && len(rec.Steps) == 0 && rec.Caller != "" {
-						bound = append(bound, rec.Caller)
-					} else {
-						bound = append(bound, c)
+		hasTag = true
+		for _, t := range ct {
+			switch t {
+			case facts.Static:
+				if rec.Parent && len(rec.Steps) == 0 {
+					if len(rec.Levels) > 0 {
+						ctx := r.closureContext(at, rec.Levels, rec.Caller)
+						if ctx.staticOK {
+							bound = appendUnique(bound, ctx.static...)
+						}
+					} else if rec.Caller != "" {
+						bound = appendUnique(bound, rec.Caller)
 					}
-				case facts.Self:
-					bound = append(bound, owner)
-				default:
-					bound = append(bound, t)
+				} else {
+					bound = appendUnique(bound, c)
 				}
+			case facts.Self:
+				bound = appendUnique(bound, owner)
+			default:
+				bound = appendUnique(bound, t)
 			}
 		}
 	}
-	if hasUnbound {
-		bound = append(bound, r.closureThisAt(at, guards, idx+1, fallback)...)
-	}
-	return bound
-}
-
-func isClosureRebind(methodKey string) bool {
-	switch methodKey {
-	case "m:closure::bind", "m:closure::bindto", "m:closure::call", "m:closure::fromcallable":
-		return true
-	}
-	return false
+	return bound, hasTag, hasUnbound
 }
 
 func (r *resolver) paramClosureThis(key string, argPos int, argName string) []string {
@@ -803,42 +1016,15 @@ func (r *resolver) guardOK(at place, g facts.Guard) bool {
 	return true
 }
 
-// scopeUnknown reports whether any enclosing closure in scope is passed to a callee parameter declaring
-// `@param-closure-this` or to `Closure::bind`/`bindTo`/`call`/`fromCallable`, leaving its class scope unknown.
-func (r *resolver) scopeUnknown(at place, scope []facts.Guard) bool {
-	for _, g := range scope {
-		if g.Callee.Method == "" {
-			if g.Callee.Func == "" {
-				continue
-			}
-			fn := g.Callee.Func
-			if !r.isDeclared(fn) {
-				if g.Callee.Fallback == "" || !r.isDeclared(g.Callee.Fallback) {
-					continue
-				}
-				fn = g.Callee.Fallback
-			}
-			if len(r.paramClosureThis(fn, g.ArgPos, g.ArgName)) > 0 {
-				return true
-			}
-			continue
-		}
-		rec := g.Callee.Receiver
-		rec.StaticAccess = g.Callee.Static
-		for _, m := range r.targets(at, facts.MemberMethod, g.Callee.Method, rec.String()) {
-			if isClosureRebind(m) || len(r.paramClosureThis(m, g.ArgPos, g.ArgName)) > 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (r *resolver) effectiveCaller(at place, rec facts.Receiver) string {
-	if r.scopeUnknown(at, rec.Scope) {
+	if len(rec.Levels) == 0 {
+		return rec.Caller
+	}
+	ctx := r.closureContext(at, rec.Levels, rec.Caller)
+	if !ctx.scopeOK || len(ctx.scopes) != 1 {
 		return ""
 	}
-	return rec.Caller
+	return ctx.scopes[0]
 }
 
 // targets is the keys of the members an access of the kind with the name on the encoded receiver names; none when
@@ -1114,8 +1300,26 @@ func (r *resolver) unresolvedUses(kind, name string, privateCallers []string) []
 			continue
 		}
 		at := place{facts: a.facts}
-		if privateCallers != nil && !slices.Contains(privateCallers, rec.Caller) && !r.scopeUnknown(at, rec.Scope) {
-			continue
+		if privateCallers != nil {
+			if len(rec.Levels) == 0 {
+				if !slices.Contains(privateCallers, rec.Caller) {
+					continue
+				}
+			} else {
+				ctx := r.closureContext(at, rec.Levels, rec.Caller)
+				if ctx.scopeOK {
+					matched := false
+					for _, sc := range ctx.scopes {
+						if slices.Contains(privateCallers, sc) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						continue
+					}
+				}
+			}
 		}
 		if len(r.targets(at, a.kind, a.name, a.receiver)) == 0 {
 			out = append(out, a.at)

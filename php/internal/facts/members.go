@@ -99,7 +99,7 @@ func (g Guard) String() string {
 }
 
 func parseGuard(s string) (Guard, bool) {
-	closeIdx := strings.LastIndexAny(s, "]}>")
+	closeIdx := strings.LastIndexAny(s, "]}>)")
 	sep := strings.LastIndexAny(s, "#@")
 	if sep <= closeIdx || sep <= 0 || sep+1 >= len(s) {
 		return Guard{}, false
@@ -118,6 +118,196 @@ func parseGuard(s string) (Guard, bool) {
 	return Guard{Callee: callee, ArgPos: pos}, true
 }
 
+// BaseKind identifies what a Receiver's base expression is when it depends on the enclosing closure chain.
+type BaseKind int
+
+const (
+	BaseClasses BaseKind = iota // Classes/DocClasses or Func
+	BaseThis                    // `$this`
+	BaseSelf                    // `self`
+	BaseStatic                  // `static`
+	BaseParent                  // `parent`
+)
+
+// Level is one closure or arrow function enclosing a place, innermost first: how it can run.
+type Level struct {
+	Static  bool    // `static function` / `static fn`: no $this
+	Arg     *Guard  // passed as an argument of a call: `@param-closure-this` of the parameter, checked at query time
+	Binds   []Bind  // visible rebindings of this literal
+	Guards  []Guard // pass-by-reference guards on the variable holding this literal when Binds is non-empty
+	Lexical bool    // with Binds: the literal also runs as written (its variable has other uses)
+	Unknown bool    // a rebinding is visible but the literal it rebinds is not provable
+}
+
+// Bind is a visible rebinding: Closure::bind(lit, …), lit->bindTo(…), lit->call(…), or the same on a variable
+// whose only write in the body is lit.
+type Bind struct {
+	This     Receiver // newThis; empty and NoThis for null
+	NoThis   bool
+	Scope    Receiver // newScope: X::class, 'X' (classes) or an object (its classes)
+	Keep     bool     // newScope omitted or 'static': the scope stays
+	NoScope  bool     // newScope null: no class scope
+	FromThis bool     // call: the scope is the class of newThis
+}
+
+func (b Bind) String() string {
+	var sb strings.Builder
+	sb.WriteString("b(")
+	if b.NoThis {
+		sb.WriteByte('-')
+	} else {
+		sb.WriteString(b.This.String())
+	}
+	sb.WriteByte(',')
+	switch {
+	case b.Keep:
+		sb.WriteByte('=')
+	case b.NoScope:
+		sb.WriteByte('-')
+	case b.FromThis:
+		sb.WriteByte('t')
+	default:
+		sb.WriteString(b.Scope.String())
+	}
+	sb.WriteByte(')')
+	return sb.String()
+}
+
+func parseBind(s string) Bind {
+	var b Bind
+	parts := splitTop(s, ',')
+	if len(parts) != 2 {
+		return b
+	}
+	if parts[0] == "-" {
+		b.NoThis = true
+	} else if parts[0] != "" {
+		b.This = ParseReceiver(parts[0])
+	}
+	switch parts[1] {
+	case "=":
+		b.Keep = true
+	case "-":
+		b.NoScope = true
+	case "t":
+		b.FromThis = true
+	case "":
+	default:
+		b.Scope = ParseReceiver(parts[1])
+	}
+	return b
+}
+
+func (lv Level) String() string {
+	var sb strings.Builder
+	if lv.Static {
+		sb.WriteByte('s')
+	}
+	if lv.Lexical {
+		sb.WriteByte('l')
+	}
+	if lv.Unknown {
+		sb.WriteByte('u')
+	}
+	if lv.Arg != nil {
+		if gs := lv.Arg.String(); gs != "" {
+			sb.WriteString("a(")
+			sb.WriteString(gs)
+			sb.WriteByte(')')
+		}
+	}
+	for _, b := range lv.Binds {
+		sb.WriteString(b.String())
+	}
+	for _, g := range lv.Guards {
+		if gs := g.String(); gs != "" {
+			sb.WriteString("g(")
+			sb.WriteString(gs)
+			sb.WriteByte(')')
+		}
+	}
+	return sb.String()
+}
+
+func parseLevel(s string) Level {
+	var lv Level
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case 's':
+			lv.Static = true
+			i++
+		case 'l':
+			lv.Lexical = true
+			i++
+		case 'u':
+			lv.Unknown = true
+			i++
+		case 'a':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if close := matchBracketFwd(s[i+1:], '(', ')'); close > 0 {
+					if g, ok := parseGuard(s[i+2 : i+1+close]); ok {
+						lv.Arg = &g
+					}
+					i += close + 2
+					continue
+				}
+			}
+			i++
+		case 'b':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if close := matchBracketFwd(s[i+1:], '(', ')'); close > 0 {
+					lv.Binds = append(lv.Binds, parseBind(s[i+2:i+1+close]))
+					i += close + 2
+					continue
+				}
+			}
+			i++
+		case 'g':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if close := matchBracketFwd(s[i+1:], '(', ')'); close > 0 {
+					if g, ok := parseGuard(s[i+2 : i+1+close]); ok {
+						lv.Guards = append(lv.Guards, g)
+					}
+					i += close + 2
+					continue
+				}
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return lv
+}
+
+// EncodeLevels encodes a closure level chain to its canonical string representation.
+func EncodeLevels(levels []Level) string {
+	if len(levels) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for i, lv := range levels {
+		if i > 0 {
+			sb.WriteByte(';')
+		}
+		sb.WriteString(lv.String())
+	}
+	return sb.String()
+}
+
+func parseLevels(s string) []Level {
+	if s == "" {
+		return nil
+	}
+	var out []Level
+	for _, part := range splitTop(s, ';') {
+		if part != "" {
+			out = append(out, parseLevel(part))
+		}
+	}
+	return out
+}
+
 // MemberScope controls how private visibility is checked when resolving a member access.
 type MemberScope int
 
@@ -133,16 +323,17 @@ const (
 
 // Receiver is what a file knows of the value a member is accessed on: the keys of class-likes (Classes, with optional
 // DocClasses from PHPDoc checked against Classes at query time), a function whose return type gives them (Func, with
-// optional Fallback for an unqualified call in a namespace), or a closure `$this` call chain (This, with optional
-// enclosing-class fallback in Classes), followed by member steps along a chain, visibility/LSB context (Caller and
-// Parent for `parent::`), and any pass-by-reference guards on variables along the way.
+// optional Fallback for an unqualified call in a namespace), or a closure-dependent base (Base: $this, self, static,
+// parent) resolved through Levels (the enclosing closure chain, innermost first), followed by member steps along a
+// chain, visibility/LSB context (Caller, Levels and Parent for `parent::`), and any pass-by-reference guards on
+// variables along the way.
 type Receiver struct {
+	Base         BaseKind
 	Classes      []string
 	DocClasses   []string
 	Func         string
 	Fallback     string
-	This         []Guard
-	Scope        []Guard // enclosing closure call chain whose callee may rebind class scope
+	Levels       []Level
 	Caller       string
 	Parent       bool
 	StaticAccess bool        // true when the final access uses `::` syntax (not `->`/`?->`)
@@ -152,8 +343,8 @@ type Receiver struct {
 	Guards       []Guard
 }
 
-// Empty reports whether r names no base class, function or closure `$this`.
-func (r Receiver) Empty() bool { return len(r.Classes) == 0 && r.Func == "" && len(r.This) == 0 }
+// Empty reports whether r names no base class, function or closure-dependent base.
+func (r Receiver) Empty() bool { return r.Base == BaseClasses && len(r.Classes) == 0 && r.Func == "" }
 
 // String encodes r for storage in the index; ParseReceiver decodes it.
 func (r Receiver) String() string {
@@ -166,15 +357,17 @@ func (r Receiver) String() string {
 				b.WriteByte('|')
 				b.WriteString(r.Fallback)
 			}
-		case len(r.This) > 0:
-			b.WriteByte('{')
-			for i, g := range r.This {
-				if i > 0 {
-					b.WriteByte(';')
-				}
-				b.WriteString(g.String())
+		case r.Base != BaseClasses:
+			switch r.Base {
+			case BaseThis:
+				b.WriteString("$t")
+			case BaseSelf:
+				b.WriteString("$s")
+			case BaseStatic:
+				b.WriteString("$S")
+			case BaseParent:
+				b.WriteString("$p")
 			}
-			b.WriteByte('}')
 			if len(r.Classes) > 0 {
 				b.WriteByte('|')
 				b.WriteString(strings.Join(r.Classes, "|"))
@@ -197,7 +390,7 @@ func (r Receiver) String() string {
 			b.WriteString(s.Name)
 		}
 	}
-	if r.Caller != "" || r.Parent || r.StaticAccess || r.Indirect || r.MemberScope != ScopeCaller || len(r.Scope) > 0 {
+	if r.Caller != "" || r.Parent || r.StaticAccess || r.Indirect || r.MemberScope != ScopeCaller || len(r.Levels) > 0 {
 		b.WriteByte('<')
 		if r.Parent {
 			b.WriteByte('^')
@@ -215,20 +408,15 @@ func (r Receiver) String() string {
 			b.WriteByte('+')
 		}
 		if r.Caller != "" {
-			if len(r.Classes) == 1 && r.Classes[0] == r.Caller && len(r.This) == 0 && r.Func == "" {
+			if r.Base == BaseClasses && len(r.Classes) == 1 && r.Classes[0] == r.Caller && r.Func == "" {
 				b.WriteByte('=')
 			} else {
 				b.WriteString(r.Caller)
 			}
 		}
-		if len(r.Scope) > 0 {
+		if len(r.Levels) > 0 {
 			b.WriteByte('{')
-			for i, g := range r.Scope {
-				if i > 0 {
-					b.WriteByte(';')
-				}
-				b.WriteString(g.String())
-			}
+			b.WriteString(EncodeLevels(r.Levels))
 			b.WriteByte('}')
 		}
 		b.WriteByte('>')
@@ -283,14 +471,9 @@ func ParseReceiver(s string) Receiver {
 				meta = meta[1:]
 			}
 			if strings.HasSuffix(meta, "}") {
-				if scopeOpen := matchBracketBack(meta, '{', '}'); scopeOpen >= 0 {
-					scopeBody := meta[scopeOpen+1 : len(meta)-1]
-					meta = meta[:scopeOpen]
-					for _, part := range splitGuards(scopeBody) {
-						if g, ok := parseGuard(part); ok {
-							r.Scope = append(r.Scope, g)
-						}
-					}
+				if levelsOpen := matchBracketBack(meta, '{', '}'); levelsOpen >= 0 {
+					r.Levels = parseLevels(meta[levelsOpen+1 : len(meta)-1])
+					meta = meta[:levelsOpen]
 				}
 			}
 			r.Caller = meta
@@ -298,16 +481,19 @@ func ParseReceiver(s string) Receiver {
 	}
 	baseStr, stepsStr := splitBaseSteps(s)
 	switch {
-	case strings.HasPrefix(baseStr, "{"):
-		if close := matchBracketFwd(baseStr, '{', '}'); close > 0 {
-			for _, part := range splitGuards(baseStr[1:close]) {
-				if g, ok := parseGuard(part); ok {
-					r.This = append(r.This, g)
-				}
-			}
-			if rest := baseStr[close+1:]; strings.HasPrefix(rest, "|") && len(rest) > 1 {
-				r.Classes = strings.Split(rest[1:], "|")
-			}
+	case strings.HasPrefix(baseStr, "$") && len(baseStr) >= 2:
+		switch baseStr[1] {
+		case 't':
+			r.Base = BaseThis
+		case 's':
+			r.Base = BaseSelf
+		case 'S':
+			r.Base = BaseStatic
+		case 'p':
+			r.Base = BaseParent
+		}
+		if rest := baseStr[2:]; strings.HasPrefix(rest, "|") && len(rest) > 1 {
+			r.Classes = strings.Split(rest[1:], "|")
 		}
 	case strings.HasPrefix(baseStr, "f:"):
 		r.Func, r.Fallback, _ = strings.Cut(baseStr, "|")
@@ -335,7 +521,7 @@ func ParseReceiver(s string) Receiver {
 		}
 	}
 	if guardBody != "" {
-		for _, part := range splitGuards(guardBody) {
+		for _, part := range splitTop(guardBody, ';') {
 			if g, ok := parseGuard(part); ok {
 				r.Guards = append(r.Guards, g)
 			}
@@ -348,9 +534,9 @@ func matchBracketBack(s string, open, close byte) int {
 	depth := 0
 	for i := len(s) - 1; i >= 0; i-- {
 		switch s[i] {
-		case ']', '}', '>':
+		case ']', '}', '>', ')':
 			depth++
-		case '[', '{', '<':
+		case '[', '{', '<', '(':
 			depth--
 			if depth == 0 && s[i] == open {
 				return i
@@ -364,9 +550,9 @@ func matchBracketFwd(s string, open, close byte) int {
 	depth := 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '[', '{', '<':
+		case '[', '{', '<', '(':
 			depth++
-		case ']', '}', '>':
+		case ']', '}', '>', ')':
 			depth--
 			if depth == 0 && s[i] == close {
 				return i
@@ -380,9 +566,9 @@ func splitBaseSteps(s string) (base, steps string) {
 	depth := 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '[', '{', '<':
+		case '[', '{', '<', '(':
 			depth++
-		case ']', '}', '>':
+		case ']', '}', '>', ')':
 			if depth > 0 {
 				depth--
 			}
@@ -395,19 +581,19 @@ func splitBaseSteps(s string) (base, steps string) {
 	return s, ""
 }
 
-func splitGuards(s string) []string {
+func splitTop(s string, sep byte) []string {
 	var out []string
 	depth, start := 0, 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '[', '{', '<':
+		case '[', '{', '<', '(':
 			depth++
-		case ']', '}', '>':
+		case ']', '}', '>', ')':
 			if depth > 0 {
 				depth--
 			}
-		case ';':
-			if depth == 0 {
+		default:
+			if s[i] == sep && depth == 0 {
 				out = append(out, s[start:i])
 				start = i + 1
 			}
@@ -464,8 +650,10 @@ func IsMemberKey(key string) bool {
 }
 
 // recv is the receiver of a member access before the variables of the scopes are known: class-likes (with optional
-// PHPDoc narrowing), a function call result, or a variable (or "$this") at byte offset at, followed by steps.
+// PHPDoc narrowing), a function call result, a closure-dependent base ($this, self, static, parent), or a variable at
+// byte offset at, followed by steps.
 type recv struct {
+	base       BaseKind
 	classes    []string
 	docClasses []string
 	fn         string
@@ -477,7 +665,9 @@ type recv struct {
 	steps      []Step
 }
 
-func (r recv) known() bool { return len(r.classes) > 0 || r.fn != "" || r.v != "" }
+func (r recv) known() bool {
+	return r.base != BaseClasses || len(r.classes) > 0 || r.fn != "" || r.v != ""
+}
 
 // step is r followed by the member of the kind with name; unknown when name is "".
 func (r recv) step(kind, name string, static bool) recv {
@@ -533,21 +723,259 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess,
 	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, indirect: indirect, memberScope: ms, offset: p.StartPos, at: c.lines.span(p)})
 }
 
-// closureMethodRebind attaches a Closure::call or Closure::bindTo guard to a closure/arrow-function literal
-// standing as the receiver of that method call, so scopeUnknown sees the scope rebind through isClosureRebind.
-func (c *collector) closureMethodRebind(target, method ast.Vertex) {
-	switch e := unbracket(target).(type) {
+type rawBind struct {
+	thisR    recv
+	noThis   bool
+	scopeR   recv
+	keep     bool
+	noScope  bool
+	fromThis bool
+	unknown  bool
+}
+
+func isNullLiteral(e ast.Vertex) bool {
+	cf, ok := unbracket(e).(*ast.ExprConstFetch)
+	if !ok {
+		return false
+	}
+	var parts []ast.Vertex
+	switch nm := cf.Const.(type) {
+	case *ast.Name:
+		parts = nm.Parts
+	case *ast.NameFullyQualified:
+		parts = nm.Parts
+	default:
+		return false
+	}
+	if len(parts) != 1 {
+		return false
+	}
+	part, ok := parts[0].(*ast.NamePart)
+	return ok && Fold(string(part.Value)) == "null"
+}
+
+func (c *collector) isStaticStringLiteral(e ast.Vertex) bool {
+	ss, ok := unbracket(e).(*ast.ScalarString)
+	if !ok {
+		return false
+	}
+	raw, _, _, ok := c.stringLiteral(ss)
+	return ok && Fold(unescapeClassString(raw)) == "static"
+}
+
+func (c *collector) parseBindThis(expr ast.Vertex, has bool) (recv, bool, bool) {
+	if !has {
+		return recv{}, false, true
+	}
+	if isNullLiteral(expr) {
+		return recv{}, true, false
+	}
+	return c.recv(expr), false, false
+}
+
+func (c *collector) parseBindScope(expr ast.Vertex, has bool) (scopeR recv, keep, noScope bool) {
+	if !has || c.isStaticStringLiteral(expr) {
+		return recv{}, true, false
+	}
+	if isNullLiteral(expr) {
+		return recv{}, false, true
+	}
+	return c.classOrRecv(expr), false, false
+}
+
+func (c *collector) parseMethodBind(method string, args []ast.Vertex) rawBind {
+	var newThisExpr, newScopeExpr ast.Vertex
+	hasNewThis, hasNewScope, spread := false, false, false
+	for i, a := range args {
+		arg, ok := a.(*ast.Argument)
+		if !ok {
+			continue
+		}
+		if arg.VariadicTkn != nil {
+			spread = true
+			continue
+		}
+		if arg.Name != nil {
+			switch identName(arg.Name) {
+			case "newThis":
+				newThisExpr, hasNewThis = arg.Expr, true
+			case "newScope":
+				newScopeExpr, hasNewScope = arg.Expr, true
+			}
+			continue
+		}
+		if spread {
+			continue
+		}
+		switch i {
+		case 0:
+			newThisExpr, hasNewThis = arg.Expr, true
+		case 1:
+			newScopeExpr, hasNewScope = arg.Expr, true
+		}
+	}
+	if method == "call" {
+		if !hasNewThis {
+			return rawBind{unknown: true}
+		}
+		thisR, noThis, unk := c.parseBindThis(newThisExpr, hasNewThis)
+		return rawBind{thisR: thisR, noThis: noThis, fromThis: true, unknown: unk}
+	}
+	if spread {
+		return rawBind{unknown: true}
+	}
+	thisR, noThis, unk := c.parseBindThis(newThisExpr, hasNewThis)
+	if unk {
+		return rawBind{unknown: true}
+	}
+	scopeR, keep, noScope := c.parseBindScope(newScopeExpr, hasNewScope)
+	return rawBind{thisR: thisR, noThis: noThis, scopeR: scopeR, keep: keep, noScope: noScope}
+}
+
+func bindClosureArg(args []ast.Vertex) ast.Vertex {
+	spread := false
+	for i, a := range args {
+		arg, ok := a.(*ast.Argument)
+		if !ok {
+			continue
+		}
+		if arg.VariadicTkn != nil {
+			spread = true
+			continue
+		}
+		if arg.Name != nil {
+			if identName(arg.Name) == "closure" {
+				return arg.Expr
+			}
+			continue
+		}
+		if !spread && i == 0 {
+			return arg.Expr
+		}
+	}
+	return nil
+}
+
+// rebindChainRoot unwraps nested Closure::bind(...) and ->bindTo(...) calls to find the underlying closure literal or
+// variable. chained is true when at least one bind or bindTo call was unwrapped.
+func (c *collector) rebindChainRoot(e ast.Vertex) (ast.Vertex, bool) {
+	chained := false
+	for {
+		e = unbracket(e)
+		switch n := e.(type) {
+		case *ast.ExprMethodCall:
+			if Fold(identName(n.Method)) == "bindto" {
+				e = n.Var
+				chained = true
+				continue
+			}
+		case *ast.ExprNullsafeMethodCall:
+			if Fold(identName(n.Method)) == "bindto" {
+				e = n.Var
+				chained = true
+				continue
+			}
+		case *ast.ExprStaticCall:
+			if Fold(identName(n.Call)) == "bind" && c.classKeyOf(n.Class, n.Position) == classKey("Closure") {
+				if ce := bindClosureArg(n.Args); ce != nil {
+					e = ce
+					chained = true
+					continue
+				}
+			}
+		}
+		return e, chained
+	}
+}
+
+func (c *collector) recordClosureRebind(call ast.Vertex, target ast.Vertex, rb rawBind) {
+	e, chained := c.rebindChainRoot(target)
+	if chained {
+		rb = rawBind{unknown: true}
+	}
+	switch e.(type) {
 	case *ast.ExprClosure, *ast.ExprArrowFunction:
-		m := Fold(identName(method))
-		if m == "call" || m == "bindto" {
-			callee := rawCallee{r: recv{classes: []string{classKey("Closure")}}, method: m}
-			c.closureCall[e] = rawGuard{callee: callee, argPos: 0}
+		if existing, ok := c.closureBind[e]; ok && existing.unknown {
+			return
+		}
+		c.closureBind[e] = rb
+	case *ast.ExprVariable:
+		if v := variable(e); v != "" && !superglobals[v] {
+			if !chained {
+				c.ignoreVarRead[e] = true
+			}
+			c.event(call, event{kind: closureRebind, name: v, bind: rb})
 		}
 	}
 }
 
+// closureMethodRebind records a visible Closure::call or Closure::bindTo rebinding on a closure/arrow-function literal
+// or on a plain variable standing as the receiver.
+func (c *collector) closureMethodRebind(call, target, method ast.Vertex, args []ast.Vertex) {
+	m := Fold(identName(method))
+	if m != "call" && m != "bindto" {
+		return
+	}
+	c.recordClosureRebind(call, target, c.parseMethodBind(m, args))
+}
+
+// closureStaticRebind records a visible Closure::bind rebinding on a closure/arrow-function literal or plain variable.
+func (c *collector) closureStaticRebind(n *ast.ExprStaticCall) {
+	if Fold(identName(n.Call)) != "bind" || c.classKeyOf(n.Class, n.Position) != classKey("Closure") {
+		return
+	}
+	var closureExpr, newThisExpr, newScopeExpr ast.Vertex
+	hasNewThis, hasNewScope, spread := false, false, false
+	for i, a := range n.Args {
+		arg, ok := a.(*ast.Argument)
+		if !ok {
+			continue
+		}
+		if arg.VariadicTkn != nil {
+			spread = true
+			continue
+		}
+		if arg.Name != nil {
+			switch identName(arg.Name) {
+			case "closure":
+				closureExpr = arg.Expr
+			case "newThis":
+				newThisExpr, hasNewThis = arg.Expr, true
+			case "newScope":
+				newScopeExpr, hasNewScope = arg.Expr, true
+			}
+			continue
+		}
+		if spread {
+			continue
+		}
+		switch i {
+		case 0:
+			closureExpr = arg.Expr
+		case 1:
+			newThisExpr, hasNewThis = arg.Expr, true
+		case 2:
+			newScopeExpr, hasNewScope = arg.Expr, true
+		}
+	}
+	if closureExpr == nil {
+		return
+	}
+	if spread {
+		c.recordClosureRebind(n, closureExpr, rawBind{unknown: true})
+		return
+	}
+	thisR, noThis, unk := c.parseBindThis(newThisExpr, hasNewThis)
+	if unk {
+		c.recordClosureRebind(n, closureExpr, rawBind{unknown: true})
+		return
+	}
+	scopeR, keep, noScope := c.parseBindScope(newScopeExpr, hasNewScope)
+	c.recordClosureRebind(n, closureExpr, rawBind{thisR: thisR, noThis: noThis, scopeR: scopeR, keep: keep, noScope: noScope})
+}
+
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
-	c.closureMethodRebind(n.Var, n.Method)
+	c.closureMethodRebind(n, n.Var, n.Method, n.Args)
 	r := c.recv(n.Var)
 	c.memberSite(MemberMethod, n.Method, r, false, false, ScopeCaller)
 	if len(n.Args) == 0 {
@@ -568,7 +996,7 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 }
 
 func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
-	c.closureMethodRebind(n.Var, n.Method)
+	c.closureMethodRebind(n, n.Var, n.Method, n.Args)
 	r := c.recv(n.Var)
 	c.memberSite(MemberMethod, n.Method, r, false, false, ScopeCaller)
 	if len(n.Args) == 0 {
@@ -597,6 +1025,7 @@ func (c *collector) ExprNullsafePropertyFetch(n *ast.ExprNullsafePropertyFetch) 
 }
 
 func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
+	c.closureStaticRebind(n)
 	r := c.staticRecv(n.Class, n.Position)
 	c.memberSite(MemberMethod, n.Call, r, true, false, ScopeCaller)
 	if len(n.Args) == 0 {
@@ -617,6 +1046,7 @@ func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 }
 
 func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
+	c.ignoreVarRead[n.Prop] = true
 	name := staticPropName(n.Prop)
 	if name == "" {
 		return
@@ -645,25 +1075,33 @@ func classList(key string) []string {
 func (c *collector) recv(e ast.Vertex) recv {
 	switch n := unbracket(e).(type) {
 	case *ast.ExprNew:
-		caller := ""
+		caller, at := "", 0
 		if n.Position != nil {
-			caller = c.classKeyAt(n.Position.StartPos)
+			at = n.Position.StartPos
+			caller = c.classKeyAt(at)
 		}
+		base := relBaseKind(n.Class)
 		cls := c.classKeyOf(n.Class, n.Position)
 		if cls == "" {
 			if sc, ok := n.Class.(*ast.StmtClass); ok && sc.Name == nil && sc.Position != nil {
 				cls = anonClassKey(c.fileTag, sc.Position.StartPos)
 			}
 		}
-		return recv{classes: classList(cls), caller: caller}
+		return recv{base: base, classes: classList(cls), at: at, caller: caller}
 	case *ast.ExprClone:
 		return c.recv(n.Expr)
+	case *ast.ExprClosure, *ast.ExprArrowFunction:
+		caller := ""
+		if p := n.GetPosition(); p != nil {
+			caller = c.classKeyAt(p.StartPos)
+		}
+		return recv{classes: []string{classKey("Closure")}, caller: caller}
 	case *ast.ExprVariable:
 		if n.Position == nil {
 			return recv{}
 		}
 		if id, ok := n.Name.(*ast.Identifier); ok && string(id.Value) == "$this" {
-			return recv{v: "$this", at: n.Position.StartPos, caller: c.classKeyAt(n.Position.StartPos)}
+			return recv{base: BaseThis, at: n.Position.StartPos, caller: c.classKeyAt(n.Position.StartPos)}
 		}
 		if v := variable(n); v != "" && !superglobals[v] {
 			return recv{v: v, at: n.Position.StartPos, caller: c.classKeyAt(n.Position.StartPos)}
@@ -701,22 +1139,38 @@ func (c *collector) recv(e ast.Vertex) recv {
 func (c *collector) staticRecv(class ast.Vertex, p *position.Position) recv {
 	switch class.(type) {
 	case *ast.Name, *ast.NameFullyQualified, *ast.NameRelative, *ast.Identifier:
-		caller := ""
+		caller, at := "", 0
 		if p != nil {
-			caller = c.classKeyAt(p.StartPos)
+			at = p.StartPos
+			caller = c.classKeyAt(at)
 		}
-		return recv{classes: classList(c.classKeyOf(class, p)), caller: caller, parent: isParentName(class)}
+		base := relBaseKind(class)
+		return recv{base: base, classes: classList(c.classKeyOf(class, p)), at: at, caller: caller, parent: base == BaseParent}
 	}
 	return c.recv(class)
 }
 
-func isParentName(v ast.Vertex) bool {
-	nm, ok := v.(*ast.Name)
-	if !ok || len(nm.Parts) != 1 {
-		return false
+func relBaseKind(v ast.Vertex) BaseKind {
+	switch n := v.(type) {
+	case *ast.Identifier: // `static` in `static::` and `new static`
+		if Fold(string(n.Value)) == "static" {
+			return BaseStatic
+		}
+	case *ast.Name:
+		if len(n.Parts) == 1 {
+			if part, ok := n.Parts[0].(*ast.NamePart); ok {
+				switch Fold(string(part.Value)) {
+				case "self":
+					return BaseSelf
+				case "static":
+					return BaseStatic
+				case "parent":
+					return BaseParent
+				}
+			}
+		}
 	}
-	part, ok := nm.Parts[0].(*ast.NamePart)
-	return ok && Fold(string(part.Value)) == "parent"
+	return BaseClasses
 }
 
 // classOrRecv is the receiver of a class name string, `Foo::class`, or an object expression.
@@ -724,7 +1178,9 @@ func (c *collector) classOrRecv(e ast.Vertex) recv {
 	switch n := unbracket(e).(type) {
 	case *ast.ExprClassConstFetch:
 		if Fold(identName(n.Const)) == "class" {
-			return c.staticRecv(n.Class, n.Position)
+			r := c.staticRecv(n.Class, n.Position)
+			r.parent = false
+			return r
 		}
 	case *ast.ScalarString:
 		raw, _, _, ok := c.stringLiteral(n)
@@ -1008,6 +1464,7 @@ func (c *collector) property(v, node ast.Vertex, types []Relation) {
 // parameter makes it unknown. A promoted constructor parameter also declares a property, and any bytes after its
 // variable or default value (promoted property hooks) are isolated in an opaque scope.
 func (c *collector) Parameter(n *ast.Parameter) {
+	c.ignoreVarRead[n.Var] = true
 	p := n.GetPosition()
 	c.collectDoc(n, false)
 	tail := n.Var
