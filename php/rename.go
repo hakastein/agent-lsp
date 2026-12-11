@@ -28,8 +28,8 @@ import (
 // and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
 // methods (`__*`), invalid or reserved names, top-level variables, superglobals, `$this`, variables bound with `global`
 // or in dynamic scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg
-// `parse_str`/`mb_parse_str`), files changed since Open (on disk or in the shared cache), members whose family
-// includes a class-like with several declarations of differing hierarchy, and name conflicts, each with
+// `parse_str`/`mb_parse_str`), files changed since Open (on disk or in the shared cache), members whose family or
+// conflict check hits a class-like with several declarations of differing hierarchy, and name conflicts, each with
 // the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place
 // where no symbol, variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
@@ -388,12 +388,20 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 		}
 	}
 	if ambigClass != "" {
-		return agentlsp.Renaming{}, ix.ambiguousClassError(ix.memberLabel(seedKeys, seedAliasOwners, oldName), ambigClass)
+		label, err := ix.memberLabel(seedKeys, seedAliasOwners, oldName)
+		if err != nil {
+			return agentlsp.Renaming{}, err
+		}
+		return agentlsp.Renaming{}, ix.ambiguousClassError(label, ambigClass)
 	}
 
 	sameKey := kind == facts.MemberMethod && facts.Fold(oldName) == facts.Fold(name) || kind != facts.MemberMethod && oldName == name
 	if !sameKey {
-		if err := ix.checkMemberConflicts(r, familyKeys, aliasOwners, kind, oldName, name); err != nil {
+		label, err := ix.memberLabel(seedKeys, seedAliasOwners, oldName)
+		if err != nil {
+			return agentlsp.Renaming{}, err
+		}
+		if err := ix.checkMemberConflicts(r, familyKeys, aliasOwners, declsByKey, kind, oldName, name, label); err != nil {
 			return agentlsp.Renaming{}, err
 		}
 	}
@@ -554,6 +562,57 @@ func (ix *Index) renameMemberFamily(r *resolver, seedKeys, seedAliasOwners []str
 	return agentlsp.Renaming{Edits: sortCompactEdits(edits), Dynamic: dynamic}, nil
 }
 
+// firstAmbiguous returns the lexicographically first class-like in classes whose declarations disagree on hierarchy,
+// or "" when every class in classes has an unambiguous hierarchy.
+func (r *resolver) firstAmbiguous(classes []string) string {
+	var ambig []string
+	for _, cls := range classes {
+		if r.loadKey(cls).ambigHier && !slices.Contains(ambig, cls) {
+			ambig = append(ambig, cls)
+		}
+	}
+	if len(ambig) == 0 {
+		return ""
+	}
+	slices.Sort(ambig)
+	return ambig[0]
+}
+
+// ambiguousHierarchy returns the lexicographically first class-like in cls's upward hierarchy (cls itself via
+// declInfo at place when at.facts != 0, plus its traits, parents and interfaces by key) whose declarations disagree
+// on hierarchy, or "" when unambiguous.
+func (r *resolver) ambiguousHierarchy(at place, cls string) string {
+	info := r.declInfo(at, cls, cls)
+	if info.ambigHier {
+		return cls
+	}
+	var queue, seenList []string
+	seen := map[string]bool{cls: true}
+	enqueueRels := func(rels []facts.Relation) {
+		for _, rel := range rels {
+			if rel.Kind != facts.RelExtends && rel.Kind != facts.RelImplements && rel.Kind != facts.RelTrait {
+				continue
+			}
+			if !seen[rel.Target] {
+				seen[rel.Target] = true
+				queue = append(queue, rel.Target)
+				seenList = append(seenList, rel.Target)
+			}
+		}
+	}
+	enqueueRels(info.rels)
+	for len(queue) > 0 && r.err == nil {
+		cur := queue[0]
+		queue = queue[1:]
+		curInfo := r.loadKey(cur)
+		if curInfo.ambigHier {
+			continue
+		}
+		enqueueRels(curInfo.rels)
+	}
+	return r.firstAmbiguous(seenList)
+}
+
 // memberFamily computes the connected component of non-private declarations (and trait alias owners for methods)
 // linked through extends/implements/use-trait for the member kind and name, and reports any class-like in that
 // family (or trait with a private member used by other classes) whose multiple declarations disagree on hierarchy.
@@ -563,13 +622,8 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 	aliasSet := map[string]bool{}
 	expanded := map[string]bool{}
 	var queue []string
-	var ambig []string
+	var checked []string
 
-	checkAmbig := func(cls string) {
-		if r.loadKey(cls).ambigHier && !slices.Contains(ambig, cls) {
-			ambig = append(ambig, cls)
-		}
-	}
 	enqueue := func(cls string) {
 		if !expanded[cls] {
 			expanded[cls] = true
@@ -585,7 +639,7 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 		if !r.isPrivate(k) {
 			enqueue(cls)
 		} else if len(r.subtypes(cls, k, true)) > 0 {
-			checkAmbig(cls)
+			checked = append(checked, cls)
 		}
 	}
 	for _, owner := range seedAliasOwners {
@@ -604,7 +658,7 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 			}
 			enqueue(cls)
 		}
-		if kind == facts.MemberMethod && r.hasTraitAliasNamed(cls, name) {
+		if kind == facts.MemberMethod && r.hasTraitAliasNamed(place{}, cls, name) {
 			if !aliasSet[cls] {
 				aliasSet[cls] = true
 				aliasOwners = append(aliasOwners, cls)
@@ -616,39 +670,43 @@ func (r *resolver) memberFamily(seedKeys, seedAliasOwners []string, kind, name s
 	for len(queue) > 0 && r.err == nil {
 		cls := queue[0]
 		queue = queue[1:]
-		checkAmbig(cls)
+		checked = append(checked, cls)
 		for _, anc := range r.ancestors(cls) {
-			checkAmbig(anc)
+			checked = append(checked, anc)
 			consider(anc)
 		}
 		for _, sub := range r.subtypes(cls, "", false) {
-			checkAmbig(sub)
+			checked = append(checked, sub)
 			consider(sub)
 			for _, anc := range r.ancestors(sub) {
-				checkAmbig(anc)
+				checked = append(checked, anc)
 				consider(anc)
 			}
 		}
 	}
-	if len(ambig) > 0 {
-		slices.Sort(ambig)
-		ambigClass = ambig[0]
-	}
-	return familyKeys, aliasOwners, ambigClass
+	return familyKeys, aliasOwners, r.firstAmbiguous(checked)
 }
 
-func (ix *Index) memberLabel(seedKeys, seedAliasOwners []string, name string) string {
+func (ix *Index) memberLabel(seedKeys, seedAliasOwners []string, name string) (string, error) {
 	if len(seedKeys) > 0 {
-		if syms, err := ix.symbols(`d.key = ?`, seedKeys[0]); err == nil && len(syms) > 0 && syms[0].Container != "" {
-			return syms[0].Container + "::" + name
+		syms, err := ix.symbols(`d.key = ?`, seedKeys[0])
+		if err != nil {
+			return "", err
+		}
+		if len(syms) > 0 && syms[0].Container != "" {
+			return syms[0].Container + "::" + name, nil
 		}
 	}
 	if len(seedAliasOwners) > 0 {
-		if syms, err := ix.symbols(`d.key = ?`, seedAliasOwners[0]); err == nil && len(syms) > 0 {
-			return syms[0].Name + "::" + name
+		syms, err := ix.symbols(`d.key = ?`, seedAliasOwners[0])
+		if err != nil {
+			return "", err
+		}
+		if len(syms) > 0 {
+			return syms[0].Name + "::" + name, nil
 		}
 	}
-	return name
+	return name, nil
 }
 
 func (ix *Index) ambiguousClassError(memberLabel, cls string) error {
@@ -712,9 +770,9 @@ func (r *resolver) ancestors(cls string) []string {
 	return out
 }
 
-func (r *resolver) hasTraitAliasNamed(cls, name string) bool {
+func (r *resolver) hasTraitAliasNamed(at place, cls, name string) bool {
 	lname := facts.Fold(name)
-	for _, rel := range r.rels(cls) {
+	for _, rel := range r.declInfo(at, cls, cls).rels {
 		if rel.Kind != facts.RelTraitAlias {
 			continue
 		}
@@ -725,8 +783,8 @@ func (r *resolver) hasTraitAliasNamed(cls, name string) bool {
 	return false
 }
 
-func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []string, kind, oldName, newName string) error {
-	checkedClass := map[string]bool{}
+func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []string, declsByKey map[string][]keyedSymbol, kind, oldName, newName, label string) error {
+	checked := map[declRef]bool{}
 	reportKey := func(conflictKey string) error {
 		syms, err := ix.symbols(`d.key = ?`, conflictKey)
 		if err != nil {
@@ -738,8 +796,8 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		}
 		return fmt.Errorf("would conflict with %s", facts.Qualified(conflictKey))
 	}
-	checkAliasConflict := func(cls string) error {
-		if kind != facts.MemberMethod || !r.hasTraitAliasNamed(cls, newName) {
+	checkAliasConflict := func(at place, cls string) error {
+		if kind != facts.MemberMethod || !r.hasTraitAliasNamed(at, cls, newName) {
 			return nil
 		}
 		var p string
@@ -754,24 +812,31 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 		return fmt.Errorf("would conflict with trait alias %s on %s", newName, facts.Qualified(cls))
 	}
 
-	checkOne := func(cls string, privateMember bool) error {
-		if checkedClass[cls] {
+	checkOne := func(at place, cls string, privateMember bool) error {
+		ref := declRef{facts: at.facts, key: cls}
+		if checked[ref] {
 			return nil
 		}
-		checkedClass[cls] = true
-		if err := checkAliasConflict(cls); err != nil {
+		checked[ref] = true
+		if ambig := r.ambiguousHierarchy(at, cls); ambig != "" {
+			return ix.ambiguousClassError(label, ambig)
+		}
+		if err := checkAliasConflict(at, cls); err != nil {
 			return err
 		}
 		if conflictKey := facts.MemberKey(kind, cls, newName); r.isDeclared(conflictKey) {
 			return reportKey(conflictKey)
 		}
-		if conflictKey := r.member(place{}, cls, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" {
+		if conflictKey := r.member(at, cls, kind, newName, cls, false, false, facts.ScopeClass, map[string]bool{}); conflictKey != "" {
 			return reportKey(conflictKey)
 		}
 		if privateMember {
 			// A private member in a trait still collides with a member of the same name in a class using the trait.
 			for _, sub := range r.subtypes(cls, "", true) {
-				if err := checkAliasConflict(sub); err != nil {
+				if ambig := r.ambiguousHierarchy(place{}, sub); ambig != "" {
+					return ix.ambiguousClassError(label, ambig)
+				}
+				if err := checkAliasConflict(place{}, sub); err != nil {
 					return err
 				}
 				if conflictKey := facts.MemberKey(kind, sub, newName); r.isDeclared(conflictKey) {
@@ -781,13 +846,16 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 			return nil
 		}
 		for _, sub := range r.subtypes(cls, "", false) {
-			if err := checkAliasConflict(sub); err != nil {
+			if ambig := r.ambiguousHierarchy(place{}, sub); ambig != "" {
+				return ix.ambiguousClassError(label, ambig)
+			}
+			if err := checkAliasConflict(place{}, sub); err != nil {
 				return err
 			}
 			if conflictKey := facts.MemberKey(kind, sub, newName); r.isDeclared(conflictKey) {
 				return reportKey(conflictKey)
 			}
-			if conflictKey := r.member(place{}, sub, kind, newName, "", false, false, true, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
+			if conflictKey := r.member(place{}, sub, kind, newName, "", false, false, facts.ScopeClass, map[string]bool{}); conflictKey != "" && !r.isPrivate(conflictKey) {
 				return reportKey(conflictKey)
 			}
 		}
@@ -796,12 +864,21 @@ func (ix *Index) checkMemberConflicts(r *resolver, familyKeys, aliasOwners []str
 
 	for _, k := range familyKeys {
 		_, cls, _ := facts.SplitMemberKey(k)
-		if err := checkOne(cls, r.isPrivate(k)); err != nil {
+		priv := r.isPrivate(k)
+		if syms := declsByKey[k]; len(syms) > 0 {
+			for _, s := range syms {
+				if err := checkOne(place{facts: s.facts}, cls, priv); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := checkOne(place{}, cls, priv); err != nil {
 			return err
 		}
 	}
 	for _, owner := range aliasOwners {
-		if err := checkOne(owner, false); err != nil {
+		if err := checkOne(place{}, owner, false); err != nil {
 			return err
 		}
 	}
@@ -898,7 +975,7 @@ func (ix *Index) traitAliasAccessAt(r *resolver, rel string, pos agentlsp.Positi
 		viaExtends := rec.Parent && len(rec.Steps) == 0
 		caller := r.effectiveCaller(at, rec)
 		for _, cls := range r.classes(at, s.receiver) {
-			mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, s.name, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
+			mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, s.name, caller, viaExtends, !rec.StaticAccess, rec.MemberScope, map[string]bool{})
 			if mKey == "" || owner == "" {
 				continue
 			}
@@ -928,7 +1005,7 @@ func (r *resolver) findAliasOwners(owner, aliasName string) []string {
 	for len(queue) > 0 && r.err == nil {
 		cur := queue[0]
 		queue = queue[1:]
-		if r.hasTraitAliasNamed(cur, aliasName) {
+		if r.hasTraitAliasNamed(place{}, cur, aliasName) {
 			out = append(out, cur)
 		}
 		for _, rel := range r.rels(cur) {
@@ -950,7 +1027,7 @@ func (r *resolver) usesTraitAlias(at place, rawReceiver, ownerClass, aliasName s
 	viaExtends := rec.Parent && len(rec.Steps) == 0
 	caller := r.effectiveCaller(at, rec)
 	for _, cls := range r.classes(at, rawReceiver) {
-		mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, aliasName, caller, viaExtends, !rec.StaticAccess, rec.AnyScope, map[string]bool{})
+		mKey, owner := r.memberOwner(at, cls, facts.MemberMethod, aliasName, caller, viaExtends, !rec.StaticAccess, rec.MemberScope, map[string]bool{})
 		if mKey == "" || owner == "" {
 			continue
 		}
@@ -1489,13 +1566,12 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 	if facts.Fold(methodName) == "__construct" {
 		familyKeys = r.ctorFamily(mKey)
 		if !r.isPrivate(mKey) {
+			classes := make([]string, 0, len(familyKeys))
 			for _, k := range familyKeys {
 				_, cls, _ := facts.SplitMemberKey(k)
-				if r.loadKey(cls).ambigHier {
-					ambigClass = cls
-					break
-				}
+				classes = append(classes, cls)
 			}
+			ambigClass = r.firstAmbiguous(classes)
 		}
 	} else {
 		familyKeys, _, ambigClass = r.memberFamily([]string{mKey}, nil, facts.MemberMethod, methodName)
@@ -1517,7 +1593,11 @@ func (ix *Index) renameMethodParam(r *resolver, mKey string, paramPos int, name 
 		if syms := declsByKey[mKey]; len(syms) > 0 {
 			displayName = syms[0].Name
 		}
-		return nil, ix.ambiguousClassError(ix.memberLabel([]string{mKey}, nil, displayName), ambigClass)
+		label, err := ix.memberLabel([]string{mKey}, nil, displayName)
+		if err != nil {
+			return nil, err
+		}
+		return nil, ix.ambiguousClassError(label, ambigClass)
 	}
 
 	var edits []agentlsp.Edit

@@ -252,7 +252,7 @@ func (c *collector) facts() Facts {
 		}
 		rec.StaticAccess = s.staticAccess
 		rec.Indirect = s.indirect
-		rec.AnyScope = s.anyScope
+		rec.MemberScope = s.memberScope
 		rec.Scope = fl.scopeAt(s.offset)
 		f.Members = append(f.Members, Member{Kind: s.kind, Name: s.name, Receiver: rec, Range: s.at})
 	}

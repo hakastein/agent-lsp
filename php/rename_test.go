@@ -1746,7 +1746,7 @@ func TestRenameDynamic(t *testing.T) {
 			},
 		},
 		{
-			name: "private class method includes unresolved calls in declaring class, its traits and @param-closure-this closures, excluding outside typed and untyped calls",
+			name: "private class method includes unresolved calls in declaring class, its traits and rebound closures, excluding outside typed and untyped calls",
 			at:   place{dynPrivate, "secret(int $n = 0): void"},
 			to:   "hidden",
 			edits: []place{
@@ -1757,6 +1757,7 @@ func TestRenameDynamic(t *testing.T) {
 				{dynPrivate, "secret(5);"},
 				{dynPrivate, "secret(1);"},
 				{dynPrivate, "secret(6);"},
+				{dynPrivate, "secret(11);"},
 				{dynPrivate, "secret(7);"},
 			},
 		},
@@ -1862,6 +1863,25 @@ func TestRenameDuplicateClass(t *testing.T) {
 				filepath.Join("tests", "OrderDouble.php") + ":3:7",
 			},
 		},
+		{
+			name: "private method on duplicated class conflicts with inherited parent method",
+			at:   place{"src/Order.php", "archive(): void"},
+			to:   "touch",
+			wantParts: []string{
+				"would conflict with method touch at ",
+				filepath.Join("src", "Model.php") + ":5:21",
+			},
+		},
+		{
+			name: "private method whose parent has differing duplicate declarations refuses with both parent locations",
+			at:   place{"src/ChildOfAmbigParent.php", "hidden(): void"},
+			to:   "renamed",
+			wantParts: []string{
+				"ChildOfAmbigParent::hidden: the class AmbigParent has several declarations, at ",
+				filepath.Join("src", "AmbigParent.php") + ":3:7",
+				filepath.Join("tests", "AmbigParentDouble.php") + ":3:7",
+			},
+		},
 	}
 	for _, tt := range refusals {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1874,6 +1894,70 @@ func TestRenameDuplicateClass(t *testing.T) {
 			for _, part := range tt.wantParts {
 				assert.Contains(t, err.Error(), part)
 			}
+		})
+	}
+}
+
+// TestRenamePrivateScope verifies that Rename updates object-form method_exists on inherited private methods
+// (leaving class-name form untouched) and reports private member accesses inside closures rebound via
+// @param-closure-this, ->call() or ->bindTo() in Dynamic rather than Edits.
+func TestRenamePrivateScope(t *testing.T) {
+	const ps = "src/private_scope.php"
+
+	tests := []struct {
+		name    string
+		at      place
+		to      string
+		edits   []place
+		dynamic []place
+	}{
+		{
+			name: "inherited private method renames object-form method_exists strings only",
+			at:   place{ps, "parentPrivate(): void"},
+			to:   "basePrivate",
+			edits: []place{
+				{ps, "parentPrivate(): void"},
+				{ps, "parentPrivate'); // method-exists-obj-inside"},
+				{ps, "parentPrivate'); // method-exists-obj-outside"},
+			},
+		},
+		{
+			name: "private property puts rebound closure accesses in Dynamic and skips outside access",
+			at:   place{ps, "mark = 'stored'"},
+			to:   "stamp",
+			edits: []place{
+				{ps, "mark = 'stored'"},
+				{ps, "mark; // inside-other-prop"},
+				{ps, "mark'); // outside-prop-exists"},
+			},
+			dynamic: []place{
+				{ps, "mark; // closure-this-prop"},
+				{ps, "mark; // closure-other-prop"},
+				{ps, "mark; // closure-call-other-prop"},
+				{ps, "mark; // closure-bindto-other-prop"},
+				{ps, "mark)->call($x); // arrow-call-other-prop"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache(t)
+			root := newRoot(t, "members")
+			ix, _ := open(t, root)
+
+			got, err := ix.Rename(startPos(identLocation(t, root, tt.at)), tt.to, agentlsp.RenameOptions{})
+			require.NoError(t, err)
+			wantEdits := renameEdits(t, root, tt.edits, tt.to)
+			assert.Equal(t, agentlsp.Renaming{
+				Edits:   wantEdits,
+				Sums:    editSums(t, wantEdits),
+				Dynamic: renameLocations(t, root, tt.dynamic),
+			}, got)
+			require.NoError(t, ix.Close())
+
+			applyEdits(t, got.Edits)
+			_, logs := open(t, root)
+			assert.NotContains(t, logs, "syntax error", "syntax error after applying edits: %s", logs)
 		})
 	}
 }

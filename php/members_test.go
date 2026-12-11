@@ -336,11 +336,23 @@ func TestMemberDefinition(t *testing.T) {
 		{"#53 property_exists outside class resolves own private property", place{"src/private_scope.php", "mark'); // outside-prop-exists"},
 			[]string{"root src/private_scope.php:19:21 mark"}},
 		{"#53 method_exists on child for parent private is empty even inside parent", place{"src/private_scope.php", "parentPrivate'); // method-exists-inherited-from-parent"}, nil},
+		{"#53 method_exists on child object inside parent resolves parent private", place{"src/private_scope.php", "parentPrivate'); // method-exists-obj-inside"},
+			[]string{"root src/private_scope.php:26:22 parentPrivate"}},
+		{"#53 method_exists on child object outside class resolves parent private", place{"src/private_scope.php", "parentPrivate'); // method-exists-obj-outside"},
+			[]string{"root src/private_scope.php:26:22 parentPrivate"}},
+		{"#53 method_exists on child object resolves parent trait private method", place{"src/private_scope.php", "traitSecret'); // method-exists-obj-trait-outside"},
+			[]string{"root src/private_scope.php:10:22 traitSecret"}},
+		{"#53 method_exists on child ::class for parent trait private method is empty", place{"src/private_scope.php", "traitSecret'); // method-exists-class-trait-outside"}, nil},
 		{"#53 property_exists on child for parent private is empty even inside parent", place{"src/private_scope.php", "parentProp'); // prop-exists-inherited-from-parent"}, nil},
+		{"#53 property_exists on child object inside parent is empty", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-inside"}, nil},
+		{"#53 property_exists on child object outside class is empty", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-outside"}, nil},
 		{"#53 private property on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark; // closure-this-prop"}, nil},
 		{"#53 private method on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark(); // closure-this-method"}, nil},
 		{"#53 private property on other object inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark; // closure-other-prop"}, nil},
 		{"#53 private method on other object inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark(); // closure-other-method"}, nil},
+		{"#53 private property on other object inside closure->call() is empty", place{"src/private_scope.php", "mark; // closure-call-other-prop"}, nil},
+		{"#53 private property on other object inside closure->bindTo() is empty", place{"src/private_scope.php", "mark; // closure-bindto-other-prop"}, nil},
+		{"#53 private property on other object inside arrow->call() is empty", place{"src/private_scope.php", "mark)->call($x); // arrow-call-other-prop"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -515,18 +527,24 @@ func TestMemberReferences(t *testing.T) {
 					"root src/foreach_var.php:16:16 target",
 					"root src/foreach_var.php:24:16 target",
 				}}},
-		// #53: private property and method references exclude outside accesses, callbacks and @param-closure-this
+		// #53: private property and method references exclude outside accesses, callbacks and rebound closures
 		{"#53 private property references include inside and property_exists only",
 			place{"src/private_scope.php", "mark = 'stored'"}, shownRefs{
 				uses: []string{
 					"root src/private_scope.php:45:22 mark",
-					"root src/private_scope.php:72:31 mark",
+					"root src/private_scope.php:84:31 mark",
 				}}},
 		{"#53 private method references include inside and method_exists only",
 			place{"src/private_scope.php", "mark(): void"}, shownRefs{
 				uses: []string{
 					"root src/private_scope.php:46:17 mark",
-					"root src/private_scope.php:71:29 mark",
+					"root src/private_scope.php:83:29 mark",
+				}}},
+		{"#53 private parent method references include object-form method_exists on child only",
+			place{"src/private_scope.php", "parentPrivate(): void"}, shownRefs{
+				uses: []string{
+					"root src/private_scope.php:49:43 parentPrivate",
+					"root src/private_scope.php:85:39 parentPrivate",
 				}}},
 	}
 	for _, tt := range tests {

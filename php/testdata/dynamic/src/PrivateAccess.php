@@ -58,6 +58,9 @@ class Vault extends VaultBase
         withVaultThis(function () use ($typed) {
             $typed->secret(6);
         });
+        (function () use ($typed) {
+            $typed->secret(11);
+        })->call($typed);
     }
 }
 

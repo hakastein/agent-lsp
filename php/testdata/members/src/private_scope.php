@@ -40,13 +40,15 @@ class Parcel
     {
     }
 
-    public function inside(Parcel $other): void
+    public function inside(Parcel $other, object $x): void
     {
         $_ = $other->mark; // inside-other-prop
         $other->mark(); // inside-other-method
         $this->traitSecret(); // inside-trait-user
         method_exists(ParcelChild::class, 'parentPrivate'); // method-exists-inherited-from-parent
+        method_exists(new ParcelChild(), 'parentPrivate'); // method-exists-obj-inside
         property_exists(ParcelChild::class, 'parentProp'); // prop-exists-inherited-from-parent
+        property_exists(new ParcelChild(), 'parentProp'); // prop-exists-obj-inside
 
         withParcelThis(function () use ($other) {
             $_ = $this->mark; // closure-this-prop
@@ -54,6 +56,16 @@ class Parcel
             $_ = $other->mark; // closure-other-prop
             $other->mark(); // closure-other-method
         });
+
+        (function () use ($other) {
+            $_ = $other->mark; // closure-call-other-prop
+        })->call($x);
+
+        (function () use ($other) {
+            $_ = $other->mark; // closure-bindto-other-prop
+        })->bindTo($x, Parcel::class);
+
+        (fn () => $other->mark)->call($x); // arrow-call-other-prop
     }
 }
 
@@ -70,4 +82,8 @@ function parcelOutside(Parcel $parcel): void
     array_map([$parcel, 'mark'], []); // outside-callback
     method_exists($parcel, 'mark'); // outside-method-exists
     property_exists($parcel, 'mark'); // outside-prop-exists
+    method_exists(new ParcelChild(), 'parentPrivate'); // method-exists-obj-outside
+    method_exists(new ParcelChild(), 'traitSecret'); // method-exists-obj-trait-outside
+    method_exists(ParcelChild::class, 'traitSecret'); // method-exists-class-trait-outside
+    property_exists(new ParcelChild(), 'parentProp'); // prop-exists-obj-outside
 }
