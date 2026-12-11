@@ -122,9 +122,13 @@ func parseGuard(s string) (Guard, bool) {
 type MemberScope int
 
 const (
-	ScopeCaller MemberScope = iota // ordinary access: visible only in declaring class-like or trait user
-	ScopeClass                     // method_exists(Class::class|'Class', ...), property_exists, trait adaptations: own & trait private ok, inherited private never
-	ScopeAny                       // method_exists($obj, ...): any private member, including inherited
+	// ScopeCaller is an ordinary access: a private member is visible only in its declaring class-like or trait user.
+	ScopeCaller MemberScope = iota
+	// ScopeClass is method_exists with a class name, property_exists and trait adaptations: own and trait private
+	// members are found, inherited private members never.
+	ScopeClass
+	// ScopeAny is method_exists with an object: any private member, including inherited ones.
+	ScopeAny
 )
 
 // Receiver is what a file knows of the value a member is accessed on: the keys of class-likes (Classes, with optional
