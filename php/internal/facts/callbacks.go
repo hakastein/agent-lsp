@@ -134,7 +134,7 @@ func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Par
 		if name != "" {
 			paramDoc = pd.docType("param", name)
 		}
-		callable := paramCallableMask(param.Type, paramDoc)
+		callable := c.paramCallableMask(param.Type, paramDoc)
 		closureThis := strings.Join(compactStrings(c.docTypes(pd.docClosureThis(name), at)), "|")
 		byRef := param.AmpersandTkn != nil
 		if callable != 0 || byRef || closureThis != "" {
@@ -153,7 +153,7 @@ func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Par
 
 // paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
 // as callable: a candidate form is accepted only when the type does not accept string (or array) outside callable.
-func paramCallableMask(native ast.Vertex, doc string) int {
+func (c *collector) paramCallableMask(native ast.Vertex, doc string) int {
 	hasCall, plainStr, plainArr, untyped := nativeCallableInfo(native)
 	nativeMask := CallableNone
 	if hasCall {
@@ -171,7 +171,7 @@ func paramCallableMask(native ast.Vertex, doc string) int {
 	if untyped || hasCall || plainArr {
 		nativeAllowed |= CallableArray
 	}
-	docCall, docCallStr, docPlainStr, docPlainArr := docCallableInfo(doc)
+	docCall, docCallStr, docPlainStr, docPlainArr := c.docCallableInfo(doc)
 	if docCall || docCallStr {
 		docMask := CallableNone
 		if !docPlainStr {
@@ -234,7 +234,7 @@ func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped 
 	return hasCallable, plainStr, plainArr, false
 }
 
-func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainArr bool) {
+func (c *collector) docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainArr bool) {
 	if text == "" {
 		return false, false, false, false
 	}
@@ -260,10 +260,14 @@ func docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainA
 		switch {
 		case base == "mixed":
 			plainStr, plainArr = true, true
-		case base == "string" || base == "scalar" ||
+		case base == "string" ||
 			(strings.HasSuffix(base, "-string") && base != "callable-string") ||
 			strings.HasPrefix(base, "'") || strings.HasPrefix(base, `"`):
 			plainStr = true
+		case base == "scalar":
+			if kw, cond := c.docKeyword(base); kw || cond {
+				plainStr = true
+			}
 		case base == "array" || base == "list" || base == "non-empty-array" || base == "non-empty-list" || base == "iterable":
 			plainArr = true
 		}

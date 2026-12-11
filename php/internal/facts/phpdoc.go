@@ -8,7 +8,8 @@ import (
 	"github.com/VKCOM/php-parser/pkg/position"
 )
 
-// docBuiltinTypes are the unqualified PHP and PHPStan PHPDoc type keywords that name no class-like.
+// docBuiltinTypes are the unqualified PHP and PHPStan PHPDoc type keywords that name no class-like unless overridden
+// by an import or namespace class (see docPseudoClasses).
 // Source: phpstan/phpstan-src src/PhpDoc/TypeNodeResolver.php @93d6a19 (resolveIdentifierTypeNode, resolveGenericTypeNode).
 var docBuiltinTypes = map[string]bool{
 	// PHP built-in and special class-relative keywords
@@ -37,6 +38,33 @@ var docBuiltinTypes = map[string]bool{
 	"never-return": true, "never-returns": true, "no-return": true,
 	"non-empty-list": true, "class-string-map": true,
 	"key-of": true, "value-of": true, "int-mask-of": true, "int-mask": true, "template-type": true,
+}
+
+// docPseudoClasses are the PHPDoc pseudo-types that a class-like of the same name overrides, as in PHPStan:
+// TypeNodeResolver::tryResolvePseudoTypeClassType. never and empty name no class-like in PHP.
+var docPseudoClasses = map[string]bool{
+	"integer": true, "boolean": true, "double": true, "number": true,
+	"numeric": true, "scalar": true, "resource": true, "noreturn": true,
+}
+
+// docKeyword reports whether the unqualified PHPDoc name raw is a type keyword rather than a class-like:
+// a pseudo-type of docPseudoClasses is a class when the file imports that name (case-insensitively) or, in a
+// namespace, when <namespace>\raw is declared (checked at query time).
+func (c *collector) docKeyword(raw string) (keyword, conditional bool) {
+	lower := Fold(raw)
+	if !docBuiltinTypes[lower] {
+		return false, false
+	}
+	if !docPseudoClasses[lower] {
+		return true, false
+	}
+	if _, err := c.ns.ResolveAlias(docNameVertex(raw), classRef); err == nil {
+		return false, false
+	}
+	if c.ns.Namespace != "" {
+		return false, true
+	}
+	return true, false
 }
 
 // docTypeTags are the normalized block tags (with or without phpstan-/psalm-/phan- prefix) whose payload begins with
@@ -220,6 +248,7 @@ func (c *collector) resolveDocValueType(raw string, at int) string {
 	if lower == "self" && c.inTrait(at) {
 		return Self
 	}
+	var conditional bool
 	if !strings.Contains(raw, `\`) {
 		if lower == "self" {
 			return c.classKeyAt(at)
@@ -230,14 +259,20 @@ func (c *collector) resolveDocValueType(raw string, at int) string {
 			}
 			return ""
 		}
-		if docBuiltinTypes[lower] || c.isTemplateAt(raw, at) {
+		var kw bool
+		kw, conditional = c.docKeyword(raw)
+		if kw || c.isTemplateAt(raw, at) {
 			return ""
 		}
 	}
 	if !isValidDocName(raw) {
 		return ""
 	}
-	return c.classKeyOf(docNameVertex(raw), &position.Position{StartPos: at})
+	key := c.classKeyOf(docNameVertex(raw), &position.Position{StartPos: at})
+	if conditional {
+		return ConditionalKey(key)
+	}
+	return key
 }
 
 // collectDoc scans the docblock directly before node (once per docblock) and records its links and member accesses,
@@ -317,22 +352,22 @@ func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
 		switch {
 		case docTypeTags[t.kind], t.prefix != "" && (docPrefixedTypeTags[t.kind] || docAssertTags[t.kind]):
 			if t.typStart < t.typEnd {
-				walkDocType(doc, t.typStart, t.typEnd, templates, emit)
+				c.walkDocType(doc, t.typStart, t.typEnd, templates, emit)
 			}
 		case t.kind == "method":
-			parseDocMethod(doc, t.bodyOff, t.bodyEnd, templates, emit)
+			c.parseDocMethod(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case t.kind == "template" || t.kind == "template-covariant" || t.kind == "template-contravariant":
-			parseDocTemplateBounds(doc, t.bodyOff, t.bodyEnd, templates, emit)
+			c.parseDocTemplateBounds(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case t.prefix != "" && t.kind == "type":
-			parseDocTypeAlias(doc, t.bodyOff, t.bodyEnd, templates, emit)
+			c.parseDocTypeAlias(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case t.prefix != "" && t.kind == "import-type":
-			parseDocImportType(doc, t.bodyOff, t.bodyEnd, templates, emit)
+			c.parseDocImportType(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		case (t.kind == "see" || t.kind == "uses") && t.prefix == "":
-			parseDocFQSEN(doc, t.bodyOff, t.bodyEnd, templates, emit)
+			c.parseDocFQSEN(doc, t.bodyOff, t.bodyEnd, templates, emit)
 		}
 	}
 	if hasInline {
-		scanInlineDocTags(doc, templates, emit)
+		c.scanInlineDocTags(doc, templates, emit)
 	}
 
 	at := p.StartPos
@@ -794,7 +829,7 @@ func scanTemplateEnd(doc string, start, limit int) int {
 	return endOfLine(doc, i, limit)
 }
 
-func parseDocTemplateBounds(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocTemplateBounds(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	_, i := scanIdentAt(doc, start, limit)
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
@@ -806,7 +841,7 @@ func parseDocTemplateBounds(doc string, start, limit int, templates map[string]b
 		}
 		bStart, bEnd := scanDocTypeRange(doc, after, limit)
 		if bStart < bEnd {
-			walkDocType(doc, bStart, bEnd, templates, emit)
+			c.walkDocType(doc, bStart, bEnd, templates, emit)
 		}
 		i = bEnd
 	}
@@ -820,7 +855,7 @@ func parseDocTemplateBounds(doc string, start, limit int, templates map[string]b
 		}
 		dStart, dEnd := scanDocTypeRange(doc, i, limit)
 		if dStart < dEnd {
-			walkDocType(doc, dStart, dEnd, templates, emit)
+			c.walkDocType(doc, dStart, dEnd, templates, emit)
 		}
 	}
 }
@@ -851,7 +886,7 @@ func scanTypeAliasEnd(doc string, start, limit int) int {
 
 // parseDocTypeAlias parses `@phpstan-type Alias[<T of Bound>] [=] Type` and emits links from the template bounds
 // and the alias body type; the alias name itself is not a link.
-func parseDocTypeAlias(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocTypeAlias(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	alias, i := scanIdentAt(doc, start, limit)
 	if alias == "" {
 		return
@@ -862,7 +897,7 @@ func parseDocTypeAlias(doc string, start, limit int, templates map[string]bool, 
 	scope := templates
 	if i < limit && doc[i] == '<' {
 		if closeIdx := findMatchingBracket(doc, i, limit, '<', '>'); closeIdx >= 0 {
-			scope = parseInlineTemplateList(doc, i+1, closeIdx, templates, emit)
+			scope = c.parseInlineTemplateList(doc, i+1, closeIdx, templates, emit)
 			i = closeIdx + 1
 		}
 	}
@@ -877,7 +912,7 @@ func parseDocTypeAlias(doc string, start, limit int, templates map[string]bool, 
 	}
 	tStart, tEnd := scanDocTypeRange(doc, i, limit)
 	if tStart < tEnd {
-		walkDocType(doc, tStart, tEnd, scope, emit)
+		c.walkDocType(doc, tStart, tEnd, scope, emit)
 	}
 }
 
@@ -912,7 +947,7 @@ func parseImportTypeAlias(doc string, start, limit int) string {
 }
 
 // parseDocImportType parses `@phpstan-import-type Orig from Class [as Alias]` and emits the class link after `from`.
-func parseDocImportType(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocImportType(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	orig, i := scanIdentAt(doc, start, limit)
 	if orig == "" {
 		return
@@ -933,7 +968,7 @@ func parseDocImportType(doc string, start, limit int, templates map[string]bool,
 	}
 	if cStart < i {
 		raw := doc[cStart:i]
-		if isDocClassLink(raw, templates) {
+		if c.isDocClassLink(raw, templates) {
 			emit(docRef{kind: classRef, name: raw, start: cStart, end: i})
 		}
 	}
@@ -941,7 +976,7 @@ func parseDocImportType(doc string, start, limit int, templates map[string]bool,
 
 // parseDocMethod parses `@method [static] [ReturnType] name[<Templates>](Params...)` and emits class links in the
 // return type, template bounds and parameter types; the virtual method name itself is not a symbol.
-func parseDocMethod(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocMethod(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	i := start
 	for i < limit && (doc[i] == ' ' || doc[i] == '\t') {
 		i++
@@ -986,13 +1021,13 @@ func parseDocMethod(doc string, start, limit int, templates map[string]bool, emi
 
 	scope := templates
 	if tmplStart < tmplEnd {
-		scope = parseInlineTemplateList(doc, tmplStart, tmplEnd, templates, emit)
+		scope = c.parseInlineTemplateList(doc, tmplStart, tmplEnd, templates, emit)
 	}
 	if retStart < retEnd {
-		walkDocType(doc, retStart, retEnd, scope, emit)
+		c.walkDocType(doc, retStart, retEnd, scope, emit)
 	}
 	if paramsStart < paramsEnd {
-		parseDocMethodParams(doc, paramsStart, paramsEnd, scope, emit)
+		c.parseDocMethodParams(doc, paramsStart, paramsEnd, scope, emit)
 	}
 }
 
@@ -1020,7 +1055,7 @@ func matchMethodNameAndParams(doc string, i, limit int) (tmplStart, tmplEnd, par
 	return tmplStart, tmplEnd, j + 1, closeParen, true
 }
 
-func parseDocMethodParams(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocMethodParams(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
 	for _, item := range splitTopLevel(doc, start, end, ',') {
 		p := docTypeParser{doc: doc, pos: item.start, end: item.end}
 		p.skipWS()
@@ -1029,13 +1064,13 @@ func parseDocMethodParams(doc string, start, end int, templates map[string]bool,
 		}
 		tStart, tEnd := scanDocTypeRange(doc, p.pos, p.end)
 		if tStart < tEnd {
-			walkDocType(doc, tStart, tEnd, templates, emit)
+			c.walkDocType(doc, tStart, tEnd, templates, emit)
 		}
 	}
 }
 
 // scanInlineDocTags finds `{@see ...}` and `{@link ...}` anywhere in doc and parses their FQSEN targets.
-func scanInlineDocTags(doc string, templates map[string]bool, emit func(docRef)) {
+func (c *collector) scanInlineDocTags(doc string, templates map[string]bool, emit func(docRef)) {
 	if len(doc) < 5 || !strings.HasPrefix(doc, "/**") || !strings.HasSuffix(doc, "*/") {
 		return
 	}
@@ -1062,7 +1097,7 @@ func scanInlineDocTags(doc string, templates map[string]bool, emit func(docRef))
 			if closeBrace >= 0 {
 				targetLimit = k + closeBrace
 			}
-			parseDocFQSEN(doc, k, targetLimit, templates, emit)
+			c.parseDocFQSEN(doc, k, targetLimit, templates, emit)
 		}
 		i = tagEnd
 	}
@@ -1070,7 +1105,7 @@ func scanInlineDocTags(doc string, templates map[string]bool, emit func(docRef))
 
 // parseDocFQSEN parses the first token in doc[start:limit] as a PHPDoc FQSEN:
 // Class or constant, Class::method(), Class::$prop, Class::CONST, or func(); URLs and non-FQSEN tokens are skipped.
-func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit func(docRef)) {
 	for start < limit && (doc[start] == ' ' || doc[start] == '\t') {
 		start++
 	}
@@ -1094,7 +1129,7 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 		lowerClass := Fold(classPart)
 		isRelativeClass := lowerClass == "self" || lowerClass == "static" || lowerClass == "parent"
 		if !isRelativeClass {
-			if !isDocClassLink(classPart, templates) {
+			if !c.isDocClassLink(classPart, templates) {
 				return
 			}
 			emit(docRef{kind: classRef, name: classPart, start: start, end: start + len(classPart)})
@@ -1126,18 +1161,19 @@ func parseDocFQSEN(doc string, start, limit int, templates map[string]bool, emit
 		return
 	}
 	// A bare FQSEN without `::` or `()` may name either a class-like or a constant (their keys are disjoint).
-	if isDocClassLink(tok, templates) {
+	if c.isDocClassLink(tok, templates) {
 		emit(docRef{kind: classRef, name: tok, start: start, end: end})
 		emit(docRef{kind: constRef, name: tok, start: start, end: end})
 	}
 }
 
-func isDocClassLink(raw string, templates map[string]bool) bool {
+func (c *collector) isDocClassLink(raw string, templates map[string]bool) bool {
 	if !isValidDocName(raw) {
 		return false
 	}
 	if !strings.Contains(raw, `\`) {
-		if docBuiltinTypes[Fold(raw)] || templates[raw] {
+		kw, _ := c.docKeyword(raw)
+		if kw || templates[raw] {
 			return false
 		}
 	}
@@ -1145,8 +1181,8 @@ func isDocClassLink(raw string, templates map[string]bool) bool {
 }
 
 // walkDocType walks every type node in doc[start:end] and emits class links and class constant accesses.
-func walkDocType(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
-	p := docTypeParser{doc: doc, pos: start, end: end, templates: templates, emit: emit}
+func (c *collector) walkDocType(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
+	p := docTypeParser{c: c, doc: doc, pos: start, end: end, templates: templates, emit: emit}
 	p.parseType()
 }
 
@@ -1190,6 +1226,7 @@ type span struct {
 }
 
 type docTypeParser struct {
+	c         *collector
 	doc       string
 	pos, end  int
 	templates map[string]bool
@@ -1301,7 +1338,7 @@ func (p *docTypeParser) parsePostfix() {
 		if isPlainVar {
 			continue
 		}
-		sub := docTypeParser{doc: p.doc, pos: inner, end: closeIdx, templates: p.templates, emit: p.emit}
+		sub := docTypeParser{c: p.c, doc: p.doc, pos: inner, end: closeIdx, templates: p.templates, emit: p.emit}
 		sub.skipWS()
 		if sub.pos < sub.end {
 			sub.parseType()
@@ -1325,7 +1362,7 @@ func (p *docTypeParser) parsePrimary() bool {
 		}
 		inner := p.pos + 1
 		p.pos = closeIdx + 1
-		walkDocType(p.doc, inner, closeIdx, p.templates, p.emit)
+		p.c.walkDocType(p.doc, inner, closeIdx, p.templates, p.emit)
 	case ch == '\'' || ch == '"':
 		p.pos = skipQuoted(p.doc, p.pos, p.end)
 	case ch == '$':
@@ -1361,17 +1398,17 @@ func (p *docTypeParser) parsePrimary() bool {
 			}
 			constName := p.doc[cStart:p.pos]
 			isRelative := lower == "self" || lower == "static" || lower == "parent"
-			if !isRelative && isDocClassLink(raw, p.templates) && p.emit != nil {
+			if !isRelative && p.c.isDocClassLink(raw, p.templates) && p.emit != nil {
 				p.emit(docRef{kind: classRef, name: raw, start: nameStart, end: nameEnd})
 			}
-			if (isRelative || isDocClassLink(raw, p.templates)) &&
+			if (isRelative || p.c.isDocClassLink(raw, p.templates)) &&
 				isPHPIdent(constName) && Fold(constName) != "class" && p.emit != nil {
 				p.emit(docRef{kind: MemberConst, name: constName, class: raw, start: cStart, end: p.pos})
 			}
 			return false
 		}
 
-		if isDocClassLink(raw, p.templates) && p.emit != nil {
+		if p.c.isDocClassLink(raw, p.templates) && p.emit != nil {
 			p.emit(docRef{kind: classRef, name: raw, start: nameStart, end: nameEnd})
 		}
 
@@ -1386,16 +1423,16 @@ func (p *docTypeParser) parsePrimary() bool {
 				p.skipWS()
 				if p.pos < p.end && p.doc[p.pos] == '(' {
 					// Generic callable: `callable<T of Foo>(T $x): T`
-					scope = parseInlineTemplateList(p.doc, innerStart, innerEnd, p.templates, p.emit)
+					scope = p.c.parseInlineTemplateList(p.doc, innerStart, innerEnd, p.templates, p.emit)
 				} else {
-					parseGenericArgs(p.doc, innerStart, innerEnd, lower, p.templates, p.emit)
+					p.c.parseGenericArgs(p.doc, innerStart, innerEnd, lower, p.templates, p.emit)
 				}
 			}
 		}
 		if p.pos < p.end && p.doc[p.pos] == '{' {
 			closeIdx := findMatchingBracket(p.doc, p.pos, p.end, '{', '}')
 			if closeIdx >= 0 {
-				parseShapeItems(p.doc, p.pos+1, closeIdx, scope, p.emit)
+				p.c.parseShapeItems(p.doc, p.pos+1, closeIdx, scope, p.emit)
 				p.pos = closeIdx + 1
 			}
 			return false
@@ -1403,12 +1440,12 @@ func (p *docTypeParser) parsePrimary() bool {
 		if p.pos < p.end && p.doc[p.pos] == '(' {
 			closeIdx := findMatchingBracket(p.doc, p.pos, p.end, '(', ')')
 			if closeIdx >= 0 {
-				parseCallableParams(p.doc, p.pos+1, closeIdx, scope, p.emit)
+				p.c.parseCallableParams(p.doc, p.pos+1, closeIdx, scope, p.emit)
 				p.pos = closeIdx + 1
 				p.skipWS()
 				if p.pos < p.end && p.doc[p.pos] == ':' && !(p.pos+1 < p.end && p.doc[p.pos+1] == ':') {
 					p.pos++
-					retParser := docTypeParser{doc: p.doc, pos: p.pos, end: p.end, templates: scope, emit: p.emit}
+					retParser := docTypeParser{c: p.c, doc: p.doc, pos: p.pos, end: p.end, templates: scope, emit: p.emit}
 					retParser.parseType()
 					p.pos = retParser.pos
 				}
@@ -1503,7 +1540,7 @@ func parseTopAtomic(doc string, start, end int) []string {
 
 // parseInlineTemplateList parses `T of Foo, U` inside `method<...>`, `type<...>` or `callable<...>`, returning a
 // scope extended with the declared template names and emitting links in their bounds.
-func parseInlineTemplateList(doc string, start, end int, parent map[string]bool, emit func(docRef)) map[string]bool {
+func (c *collector) parseInlineTemplateList(doc string, start, end int, parent map[string]bool, emit func(docRef)) map[string]bool {
 	items := splitTopLevel(doc, start, end, ',')
 	scope := map[string]bool{}
 	for k := range parent {
@@ -1519,12 +1556,12 @@ func parseInlineTemplateList(doc string, start, end int, parent map[string]bool,
 	for _, it := range items {
 		p := docTypeParser{doc: doc, pos: it.start, end: it.end}
 		p.skipWS()
-		parseDocTemplateBounds(doc, p.pos, it.end, scope, emit)
+		c.parseDocTemplateBounds(doc, p.pos, it.end, scope, emit)
 	}
 	return scope
 }
 
-func parseGenericArgs(doc string, start, end int, baseLower string, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseGenericArgs(doc string, start, end int, baseLower string, templates map[string]bool, emit func(docRef)) {
 	items := splitTopLevel(doc, start, end, ',')
 	scope := templates
 	isNumericRange := baseLower == "int" || baseLower == "float"
@@ -1560,7 +1597,7 @@ func parseGenericArgs(doc string, start, end int, baseLower string, templates ma
 				if ofKw, afterOf := scanIdentAt(doc, q.pos, it.end); (Fold(ofKw) == "of" || Fold(ofKw) == "as") &&
 					afterOf < it.end && isWS(doc[afterOf]) {
 					scope = cloneSet(scope, tName)
-					walkDocType(doc, afterOf, it.end, scope, emit)
+					c.walkDocType(doc, afterOf, it.end, scope, emit)
 					continue
 				}
 				if baseLower == "class-string-map" && q.pos == it.end {
@@ -1569,7 +1606,7 @@ func parseGenericArgs(doc string, start, end int, baseLower string, templates ma
 				}
 			}
 		}
-		walkDocType(doc, p.pos, it.end, scope, emit)
+		c.walkDocType(doc, p.pos, it.end, scope, emit)
 	}
 }
 
@@ -1582,7 +1619,7 @@ func cloneSet(base map[string]bool, add string) map[string]bool {
 	return out
 }
 
-func parseShapeItems(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseShapeItems(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
 	for _, it := range splitTopLevel(doc, start, end, ',') {
 		p := docTypeParser{doc: doc, pos: it.start, end: it.end}
 		p.skipWS()
@@ -1595,7 +1632,7 @@ func parseShapeItems(doc string, start, end int, templates map[string]bool, emit
 			p.skipWS()
 			if p.pos < it.end && doc[p.pos] == '<' {
 				if closeIdx := findMatchingBracket(doc, p.pos, it.end, '<', '>'); closeIdx >= 0 {
-					parseGenericArgs(doc, p.pos+1, closeIdx, "array", templates, emit)
+					c.parseGenericArgs(doc, p.pos+1, closeIdx, "array", templates, emit)
 				}
 			}
 			continue
@@ -1614,12 +1651,12 @@ func parseShapeItems(doc string, start, end int, templates map[string]bool, emit
 			}
 			// Only class constant keys (`Foo::KEY`) produce links; plain identifiers/strings/ints are shape keys.
 			if strings.Contains(doc[p.pos:keyEnd], "::") {
-				walkDocType(doc, p.pos, keyEnd, templates, emit)
+				c.walkDocType(doc, p.pos, keyEnd, templates, emit)
 			}
-			walkDocType(doc, colon+1, it.end, templates, emit)
+			c.walkDocType(doc, colon+1, it.end, templates, emit)
 			continue
 		}
-		walkDocType(doc, p.pos, it.end, templates, emit)
+		c.walkDocType(doc, p.pos, it.end, templates, emit)
 	}
 }
 
@@ -1662,9 +1699,9 @@ func findShapeKeyColon(doc string, start, end int) int {
 	return -1
 }
 
-func parseCallableParams(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
+func (c *collector) parseCallableParams(doc string, start, end int, templates map[string]bool, emit func(docRef)) {
 	for _, it := range splitTopLevel(doc, start, end, ',') {
-		p := docTypeParser{doc: doc, pos: it.start, end: it.end, templates: templates, emit: emit}
+		p := docTypeParser{c: c, doc: doc, pos: it.start, end: it.end, templates: templates, emit: emit}
 		p.skipWS()
 		if p.pos >= it.end {
 			continue

@@ -251,9 +251,9 @@ func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool)
 				doc = append(doc, rel.Target)
 			}
 		}
-		chosen := native
-		if len(doc) > 0 && r.docCompatible(doc, native, declClass, owner) {
-			chosen = doc
+		chosen := r.resolveDocBranches(native)
+		if resolvedDoc := r.resolveDocBranches(doc); len(resolvedDoc) > 0 && r.docCompatible(resolvedDoc, chosen, declClass, owner) {
+			chosen = resolvedDoc
 		}
 		eff := expandTypes(chosen)
 		if i == 0 {
@@ -263,6 +263,46 @@ func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool)
 		}
 	}
 	return first, true
+}
+
+// resolveDocBranches resolves conditional pseudo-type keys in PHPDoc union/intersection branches: a conditional key
+// is kept (unmarked) only when that class-like is declared, and omitted otherwise, dropping any branch left empty.
+func (r *resolver) resolveDocBranches(branches []string) []string {
+	hasCond := false
+	for _, b := range branches {
+		if facts.HasConditionalKey(b) {
+			hasCond = true
+			break
+		}
+	}
+	if !hasCond {
+		return branches
+	}
+	var out []string
+	for _, branch := range branches {
+		var parts []string
+		for _, part := range strings.Split(branch, "&") {
+			if part == "" {
+				continue
+			}
+			if raw, cond := facts.ParseConditionalKey(part); cond {
+				if !r.isDeclared(raw) {
+					continue
+				}
+				part = raw
+			}
+			parts = append(parts, part)
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		if len(parts) > 1 {
+			slices.Sort(parts)
+			parts = slices.Compact(parts)
+		}
+		out = append(out, strings.Join(parts, "&"))
+	}
+	return out
 }
 
 func expandTypes(in []string) []string {
@@ -645,9 +685,9 @@ func (r *resolver) classes(at place, raw string) []string {
 			}
 		}
 	default:
-		chosen := rec.Classes
-		if len(rec.DocClasses) > 0 && r.docCompatible(rec.DocClasses, rec.Classes, rec.Caller, rec.Caller) {
-			chosen = rec.DocClasses
+		chosen := r.resolveDocBranches(rec.Classes)
+		if resolvedDoc := r.resolveDocBranches(rec.DocClasses); len(resolvedDoc) > 0 && r.docCompatible(resolvedDoc, chosen, rec.Caller, rec.Caller) {
+			chosen = resolvedDoc
 		}
 		for _, t := range expandTypes(chosen) {
 			if t == facts.Static || t == facts.Self {
@@ -967,7 +1007,7 @@ func (r *resolver) paramClosureThis(key string, argPos int, argName string) []st
 		} else if p.Pos != argPos && (!p.Variadic || argPos < p.Pos) {
 			continue
 		}
-		for _, branch := range strings.Split(p.ClosureThis, "|") {
+		for _, branch := range r.resolveDocBranches(strings.Split(p.ClosureThis, "|")) {
 			for _, t := range strings.Split(branch, "&") {
 				if t != "" && !slices.Contains(out, t) {
 					out = append(out, t)
