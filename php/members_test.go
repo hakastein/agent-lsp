@@ -419,6 +419,14 @@ func TestMemberDefinition(t *testing.T) {
 		{"#74 self::N in variable captured by use ($u) and rebound inside closure is empty", place{"src/rebind.php", "N; // rebind-use-val"}, nil},
 		{"#74 self::N in variable captured by use (&$u) and rebound inside closure is empty", place{"src/rebind.php", "N; // rebind-use-ref"}, nil},
 		{"#74 self::N in rebound variable passed to by-ref parameter is empty", place{"src/rebind.php", "N; // rebind-byref-swap"}, nil},
+		{"#74 static::N in nested static arrow inside rebound closure inherits outer static C::N", place{"src/rebind.php", "N)(); // rebind-nested-static-arrow"},
+			[]string{"root src/rebind.php:23:18 N"}},
+		{"#74 self::N in nested static closure inside rebound closure inherits outer scope B::N", place{"src/rebind.php", "N; // rebind-nested-static-fn-self"},
+			[]string{"root src/rebind.php:12:18 N"}},
+		{"#74 static::N in nested static closure inside rebound closure inherits outer static C::N", place{"src/rebind.php", "N; // rebind-nested-static-fn-static"},
+			[]string{"root src/rebind.php:23:18 N"}},
+		{"#74 static::N in nested static arrow without rebinding resolves A::N", place{"src/rebind.php", "N)(); // rebind-nested-static-plain"},
+			[]string{"root src/rebind.php:33:18 N"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -197,6 +197,20 @@ class RebindA
         $swapped->bindTo(null, RebindB::class);
         swapRebindClosure($swapped);
         $swapped->call(new RebindC());
+
+        $lateArrow = fn () => (static fn () => static::N)(); // rebind-nested-static-arrow
+        $lateArrow->bindTo(new RebindC(), RebindB::class)();
+
+        $lateFn = function () {
+            return (static function () {
+                $_ = self::N; // rebind-nested-static-fn-self
+                return static::N; // rebind-nested-static-fn-static
+            })();
+        };
+        $lateFn->bindTo(new RebindC(), RebindB::class)();
+
+        $plainNestedStatic = fn () => (static fn () => static::N)(); // rebind-nested-static-plain
+        $plainNestedStatic();
     }
 }
 

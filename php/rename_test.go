@@ -1948,6 +1948,7 @@ func TestRenamePrivateScope(t *testing.T) {
 				{"src/rebind.php", "N; // rebind-var-both"},
 				{"src/rebind.php", "N; // rebind-static-fn-self"},
 				{"src/rebind.php", "N; // rebind-arrow-read"},
+				{"src/rebind.php", "N)(); // rebind-nested-static-plain"},
 			},
 			dynamic: []place{
 				{"src/rebind.php", "N; // rebind-var-scope"},

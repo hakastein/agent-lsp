@@ -775,26 +775,22 @@ func (r *resolver) closureContext(at place, levels []facts.Level, lexical string
 			var nextThis, nextScopes, nextStatic []string
 			nextThisOK, nextScopeOK, nextStaticOK := true, true, true
 			if lv.Lexical {
-				var lThis []string
-				lThisOK := true
 				if !lv.Static {
-					lThis, lThisOK = ctx.this, ctx.thisOK
-				}
-				if !lThisOK {
-					nextThisOK = false
-				} else {
-					nextThis = appendUnique(nextThis, lThis...)
+					if !ctx.thisOK {
+						nextThisOK = false
+					} else {
+						nextThis = appendUnique(nextThis, ctx.this...)
+					}
 				}
 				if !ctx.scopeOK {
 					nextScopeOK = false
 				} else {
 					nextScopes = appendUnique(nextScopes, ctx.scopes...)
 				}
-				lStatic, lStaticOK := branchStatic(lThis, lThisOK, ctx.scopes, ctx.scopeOK)
-				if !lStaticOK {
+				if !ctx.staticOK {
 					nextStaticOK = false
 				} else {
-					nextStatic = appendUnique(nextStatic, lStatic...)
+					nextStatic = appendUnique(nextStatic, ctx.static...)
 				}
 			}
 			for _, b := range lv.Binds {
@@ -859,7 +855,6 @@ func (r *resolver) closureContext(at place, levels []facts.Level, lexical string
 			if !hasTag {
 				if lv.Static {
 					ctx.this, ctx.thisOK = nil, true
-					ctx.static, ctx.staticOK = ctx.scopes, ctx.scopeOK
 				}
 				continue
 			}
@@ -884,7 +879,6 @@ func (r *resolver) closureContext(at place, levels []facts.Level, lexical string
 			ctx.static, ctx.staticOK = nextThis, nextThisOK
 		case lv.Static:
 			ctx.this, ctx.thisOK = nil, true
-			ctx.static, ctx.staticOK = ctx.scopes, ctx.scopeOK
 		}
 	}
 	r.contexts[ck] = ctx
