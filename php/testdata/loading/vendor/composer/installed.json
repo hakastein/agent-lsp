@@ -1,0 +1,15 @@
+{
+  "packages": [
+    {
+      "name": "acme/lib",
+      "install-path": "../acme/lib",
+      "autoload": {
+        "psr-4": {
+          "Acme\\": "src/"
+        }
+      }
+    }
+  ],
+  "dev": true,
+  "dev-package-names": []
+}

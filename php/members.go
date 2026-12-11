@@ -10,21 +10,45 @@ import (
 	"github.com/hakastein/agent-lsp/php/internal/facts"
 )
 
-// place is the facts of the file where an access stands; the declaration of the access's class scope is read from it.
-type place struct{ facts int64 }
+type viewMode uint8
+
+const (
+	viewAll     viewMode = iota // internal lookups (place{}): all declarations
+	viewNonTest                 // non-test code: non-test declarations, preferring loaded ones
+	viewTest                    // test code: all declarations (filtered by member presence)
+)
+
+// place is the file and view where an access stands; the declaration of the access's class scope is read from it.
+type place struct {
+	facts int64
+	path  string   // relative to the root with '/'; "" for the stubs and internal lookups (place{})
+	view  viewMode // viewAll when path == "" unless set explicitly (e.g. Rename view checks)
+}
 
 type declRef struct {
-	facts int64
-	key   string
+	path string
+	key  string
+}
+
+type memberSpec struct {
+	kind string
+	name string
+}
+
+type viewRef struct {
+	test   bool
+	key    string
+	kind   string
+	member string // folded for methods, exact otherwise
 }
 
 type recvKey struct {
-	facts int64
-	raw   string
+	at  place
+	raw string
 }
 
 type ctxKey struct {
-	facts   int64
+	at      place
 	lexical string
 	levels  string
 }
@@ -40,13 +64,15 @@ type closureCtx struct {
 
 type keyDecl struct {
 	facts int64
+	root  string
+	path  string
 	rels  []facts.Relation
 }
 
 // keyInfo is what the declarations of one key in the root and the stubs say about its hierarchy, modifiers and types.
 type keyInfo struct {
-	entries   []keyDecl          // each declaration of the key with its file facts id
-	decls     [][]facts.Relation // relations grouped by each declaration (facts, sl, sc)
+	entries   []keyDecl          // each declaration of the key with its file facts id, root and path
+	decls     [][]facts.Relation // relations grouped by each declaration (facts, root, path, sl, sc)
 	rels      []facts.Relation   // hierarchy/relations of the first declaration, nil when ambigHier is true
 	ambigHier bool               // two or more declarations disagree on extends/implements/trait/adaptation
 	abstract  bool               // declared and every declaration has RelAbstract
@@ -58,29 +84,33 @@ type keyInfo struct {
 // callbacks, by the relations and declarations in the root and the stubs. It remembers what it has read for one
 // question; the first error of the database stops it, and err holds it.
 type resolver struct {
-	ix           *Index
-	err          error
-	declared     map[string]bool
-	keys         map[string]keyInfo
-	decls        map[declRef]keyInfo
-	params       map[string][]facts.Param
-	receivers    map[recvKey][]string
-	resolving    map[recvKey]bool
-	contexts     map[ctxKey]closureCtx
-	resolvingCtx map[ctxKey]bool
+	ix             *Index
+	err            error
+	declared       map[string]bool
+	keys           map[string]keyInfo
+	decls          map[declRef]keyInfo
+	views          map[viewRef]keyInfo
+	resolvingViews map[viewRef]bool
+	params         map[string][]facts.Param
+	receivers      map[recvKey][]string
+	resolving      map[recvKey]bool
+	contexts       map[ctxKey]closureCtx
+	resolvingCtx   map[ctxKey]bool
 }
 
 func (ix *Index) resolver() *resolver {
 	return &resolver{
-		ix:           ix,
-		declared:     map[string]bool{},
-		keys:         map[string]keyInfo{},
-		decls:        map[declRef]keyInfo{},
-		params:       map[string][]facts.Param{},
-		receivers:    map[recvKey][]string{},
-		resolving:    map[recvKey]bool{},
-		contexts:     map[ctxKey]closureCtx{},
-		resolvingCtx: map[ctxKey]bool{},
+		ix:             ix,
+		declared:       map[string]bool{},
+		keys:           map[string]keyInfo{},
+		decls:          map[declRef]keyInfo{},
+		views:          map[viewRef]keyInfo{},
+		resolvingViews: map[viewRef]bool{},
+		params:         map[string][]facts.Param{},
+		receivers:      map[recvKey][]string{},
+		resolving:      map[recvKey]bool{},
+		contexts:       map[ctxKey]closureCtx{},
+		resolvingCtx:   map[ctxKey]bool{},
 	}
 }
 
@@ -97,27 +127,29 @@ func (r *resolver) isDeclared(key string) bool {
 	return ok
 }
 
-// loadKey reads the declarations and relations of key in the root and the stubs, grouped per declaration so differing
-// hierarchies or return/member types across duplicate declarations are detected.
+// loadKey reads the declarations and relations of key in the root and the stubs, grouped per declaration (facts, root,
+// path, sl, sc) so differing hierarchies or return/member types across duplicate declarations and files with identical
+// content are kept distinct.
 func (r *resolver) loadKey(key string) keyInfo {
 	if info, seen := r.keys[key]; seen || r.err != nil {
 		return info
 	}
-	rows, err := r.ix.q.Query(`SELECT DISTINCT d.facts, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
+	rows, err := r.ix.q.Query(`SELECT DISTINCT d.facts, f.root, f.path, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
 		FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		LEFT JOIN php2_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
 		WHERE d.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	type declID struct {
-		facts  int64
-		sl, sc int
+		facts      int64
+		root, path string
+		sl, sc     int
 	}
 	var order []declID
 	byDecl := map[declID][]facts.Relation{}
 	r.fail(scanRows(rows, err, func() error {
 		var id declID
 		var kind, target string
-		if err := rows.Scan(&id.facts, &id.sl, &id.sc, &kind, &target); err != nil {
+		if err := rows.Scan(&id.facts, &id.root, &id.path, &id.sl, &id.sc, &kind, &target); err != nil {
 			return err
 		}
 		if _, exists := byDecl[id]; !exists {
@@ -133,7 +165,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	if len(order) > 0 {
 		entries = make([]keyDecl, len(order))
 		for i, id := range order {
-			entries[i] = keyDecl{facts: id.facts, rels: byDecl[id]}
+			entries[i] = keyDecl{facts: id.facts, root: id.root, path: id.path, rels: byDecl[id]}
 		}
 	}
 	info := buildKeyInfo(entries)
@@ -185,30 +217,227 @@ func buildKeyInfo(entries []keyDecl) keyInfo {
 	return info
 }
 
-// declInfo is what the declarations of key say, for an access at a place: when key is the class scope of the place
-// (caller) and the file of the place declares it, only that declaration; otherwise every declaration of key.
-func (r *resolver) declInfo(at place, key, caller string) keyInfo {
-	if at.facts == 0 || caller == "" || key != caller {
-		return r.loadKey(key)
+func (r *resolver) placeView(at place) viewMode {
+	if at.view != viewAll {
+		return at.view
 	}
-	ref := declRef{facts: at.facts, key: key}
-	if info, seen := r.decls[ref]; seen || r.err != nil {
-		return info
+	if at.path == "" {
+		return viewAll
 	}
-	all := r.loadKey(key)
-	var local []keyDecl
-	for _, e := range all.entries {
-		if e.facts == at.facts {
-			local = append(local, e)
+	if r.ix.load.test(at.path) {
+		return viewTest
+	}
+	return viewNonTest
+}
+
+func hasDeclFile(entries []keyDecl, root, p string) bool {
+	for _, e := range entries {
+		if e.root == root && e.path == p {
+			return true
 		}
 	}
-	if len(local) == 0 {
-		r.decls[ref] = all
+	return false
+}
+
+// declInfo is what the declarations of key that the code at a place can see say:
+//   - key is the place's class scope and the file declares it: that declaration;
+//   - the place is test code: every declaration of key; when spec is non-empty, only those that have the member;
+//   - otherwise (non-test code): the declarations outside test code; of them, those the root loads, if any;
+//   - internal lookups (place{}): every declaration of key.
+//
+// Two or more left with different hierarchies leave it ambiguous.
+func (r *resolver) declInfo(at place, key, caller string, spec memberSpec) keyInfo {
+	if at.path != "" && caller != "" && key == caller {
+		ref := declRef{path: at.path, key: key}
+		if info, seen := r.decls[ref]; seen || r.err != nil {
+			if len(info.entries) > 0 {
+				return info
+			}
+		} else {
+			all := r.loadKey(key)
+			var local []keyDecl
+			for _, e := range all.entries {
+				if e.root == r.ix.root && e.path == at.path {
+					local = append(local, e)
+				}
+			}
+			info := buildKeyInfo(local)
+			r.decls[ref] = info
+			if len(info.entries) > 0 {
+				return info
+			}
+		}
+	}
+	mode := r.placeView(at)
+	if mode == viewAll {
+		return r.loadKey(key)
+	}
+	return r.viewInfo(mode == viewTest, key, spec)
+}
+
+func (r *resolver) viewInfo(isTest bool, key string, spec memberSpec) keyInfo {
+	ref := viewRef{test: isTest, key: key}
+	if isTest && spec.kind != "" {
+		ref.kind = spec.kind
+		if spec.kind == facts.MemberMethod {
+			ref.member = facts.Fold(spec.name)
+		} else {
+			ref.member = spec.name
+		}
+	}
+	if info, seen := r.views[ref]; seen || r.err != nil {
+		return info
+	}
+	if r.resolvingViews[ref] {
+		return keyInfo{}
+	}
+	r.resolvingViews[ref] = true
+	defer delete(r.resolvingViews, ref)
+
+	all := r.loadKey(key)
+	if len(all.entries) == 0 {
+		r.views[ref] = all
 		return all
 	}
-	info := buildKeyInfo(local)
-	r.decls[ref] = info
+	var selected []keyDecl
+	if !isTest {
+		var nonTest, loaded []keyDecl
+		for _, e := range all.entries {
+			if e.root == r.ix.stubs {
+				nonTest = append(nonTest, e)
+				loaded = append(loaded, e)
+				continue
+			}
+			if r.ix.load.test(e.path) {
+				continue
+			}
+			nonTest = append(nonTest, e)
+			if r.ix.load.loads(e.path, key) {
+				loaded = append(loaded, e)
+			}
+		}
+		if len(loaded) > 0 {
+			selected = loaded
+		} else {
+			selected = nonTest
+		}
+	} else if spec.kind == "" {
+		selected = all.entries
+	} else {
+		for _, e := range all.entries {
+			if r.entryHasMember(key, e, spec) {
+				selected = append(selected, e)
+			}
+		}
+	}
+	info := buildKeyInfo(selected)
+	r.views[ref] = info
 	return info
+}
+
+// entryHasMember reports whether declaration e of class has the member spec directly, via its traits, or via its
+// parents/interfaces (evaluated in test view).
+func (r *resolver) entryHasMember(class string, e keyDecl, spec memberSpec) bool {
+	if mKey := facts.MemberKey(spec.kind, class, spec.name); hasDeclFile(r.loadKey(mKey).entries, e.root, e.path) {
+		return true
+	}
+	testAt := place{view: viewTest}
+	seen := map[string]bool{class + "\x00" + facts.Fold(spec.name): true}
+	lname := facts.Fold(spec.name)
+	if spec.kind == facts.MemberMethod {
+		for _, rel := range e.rels {
+			if rel.Kind != facts.RelTraitAlias {
+				continue
+			}
+			alias, trait, orig := facts.ParseTraitAlias(rel.Target)
+			if alias != lname {
+				continue
+			}
+			if trait != "" {
+				if r.member(testAt, trait, spec.kind, orig, "", false, false, facts.ScopeClass, cloneSeen(seen)) != "" {
+					return true
+				}
+			} else if orig != lname {
+				if r.entryHasTraitMember(e.rels, spec.kind, orig, seen) {
+					return true
+				}
+			}
+		}
+	}
+	if r.entryHasTraitMember(e.rels, spec.kind, spec.name, seen) {
+		return true
+	}
+	for _, rel := range e.rels {
+		if rel.Kind != facts.RelExtends && rel.Kind != facts.RelImplements {
+			continue
+		}
+		if r.member(testAt, rel.Target, spec.kind, spec.name, "", rel.Kind == facts.RelExtends, false, facts.ScopeClass, cloneSeen(seen)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *resolver) entryHasTraitMember(rels []facts.Relation, kind, name string, seen map[string]bool) bool {
+	testAt := place{view: viewTest}
+	lname := facts.Fold(name)
+	var excluded map[string]bool
+	if kind == facts.MemberMethod {
+		for _, rel := range rels {
+			if rel.Kind != facts.RelTraitExclude {
+				continue
+			}
+			if _, tr, m := facts.SplitMemberKey(rel.Target); m == lname {
+				if excluded == nil {
+					excluded = map[string]bool{}
+				}
+				excluded[tr] = true
+			}
+		}
+	}
+	for _, rel := range rels {
+		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
+			continue
+		}
+		if r.member(testAt, rel.Target, kind, name, "", false, false, facts.ScopeClass, cloneSeen(seen)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneSeen(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (r *resolver) memberDeclaredIn(mKey string, classEntries []keyDecl) bool {
+	for _, me := range r.loadKey(mKey).entries {
+		if hasDeclFile(classEntries, me.root, me.path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *resolver) memberKeyInfo(mKey string, classEntries []keyDecl) keyInfo {
+	all := r.loadKey(mKey)
+	if len(all.entries) == 0 || len(classEntries) == 0 {
+		return all
+	}
+	var filtered []keyDecl
+	for _, me := range all.entries {
+		if hasDeclFile(classEntries, me.root, me.path) {
+			filtered = append(filtered, me)
+		}
+	}
+	if len(filtered) == len(all.entries) {
+		return all
+	}
+	return buildKeyInfo(filtered)
 }
 
 func hierarchySig(rels []facts.Relation) []string {
@@ -235,8 +464,15 @@ func (r *resolver) isPromoted(key string) bool { return r.loadKey(key).promoted 
 // effectiveTypes is the resolved type targets (class keys, facts.Static or facts.Self) of the declaration(s) with key,
 // checking PHPDoc compatibility against the native type for each declaration and verifying that multiple declarations
 // agree. Returns ok=false when two declarations disagree on their effective type.
-func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool) {
+func (r *resolver) effectiveTypes(at place, key, declClass, owner string) ([]string, bool) {
 	info := r.loadKey(key)
+	if declClass != "" && facts.IsMemberKey(key) && r.placeView(at) != viewAll {
+		kind, _, name := facts.SplitMemberKey(key)
+		classView := r.declInfo(at, declClass, "", memberSpec{kind: kind, name: name})
+		if len(classView.entries) > 0 {
+			info = r.memberKeyInfo(key, classView.entries)
+		}
+	}
 	if len(info.decls) == 0 {
 		return nil, true
 	}
@@ -252,7 +488,7 @@ func (r *resolver) effectiveTypes(key, declClass, owner string) ([]string, bool)
 			}
 		}
 		chosen := r.resolveDocBranches(native)
-		if resolvedDoc := r.resolveDocBranches(doc); len(resolvedDoc) > 0 && r.docCompatible(resolvedDoc, chosen, declClass, owner) {
+		if resolvedDoc := r.resolveDocBranches(doc); len(resolvedDoc) > 0 && r.docCompatible(at, resolvedDoc, chosen, declClass, owner) {
 			chosen = resolvedDoc
 		}
 		eff := expandTypes(chosen)
@@ -321,14 +557,14 @@ func expandTypes(in []string) []string {
 
 // docCompatible reports whether every union branch in doc is compatible with at least one union branch in native
 // under the current hierarchy; an intersection branch `A&B` in native requires compatibility with every member of it.
-func (r *resolver) docCompatible(doc, native []string, declClass, owner string) bool {
+func (r *resolver) docCompatible(at place, doc, native []string, declClass, owner string) bool {
 	if len(doc) == 0 || len(native) == 0 {
 		return false
 	}
 	for _, dBranch := range doc {
 		ok := false
 		for _, nBranch := range native {
-			if r.docBranchCompatible(dBranch, nBranch, declClass, owner) {
+			if r.docBranchCompatible(at, dBranch, nBranch, declClass, owner) {
 				ok = true
 				break
 			}
@@ -340,12 +576,12 @@ func (r *resolver) docCompatible(doc, native []string, declClass, owner string) 
 	return true
 }
 
-func (r *resolver) docBranchCompatible(dBranch, nBranch, declClass, owner string) bool {
+func (r *resolver) docBranchCompatible(at place, dBranch, nBranch, declClass, owner string) bool {
 	dParts := strings.Split(dBranch, "&")
 	for _, n := range strings.Split(nBranch, "&") {
 		matched := false
 		for _, d := range dParts {
-			if r.typeCompatible(d, n, declClass, owner) {
+			if r.typeCompatible(at, d, n, declClass, owner) {
 				matched = true
 				break
 			}
@@ -357,24 +593,26 @@ func (r *resolver) docBranchCompatible(dBranch, nBranch, declClass, owner string
 	return true
 }
 
-func (r *resolver) typeCompatible(d, n, declClass, owner string) bool {
+func (r *resolver) typeCompatible(at place, d, n, declClass, owner string) bool {
 	switch n {
 	case facts.Iterable:
 		return r.docClassMatches(d, declClass, owner, func(cls string) bool {
-			return r.isSubtypeOf(cls, "c:traversable")
+			return r.isSubtypeOf(at, cls, "c:traversable")
 		})
 	case facts.Callable:
-		return r.docClassMatches(d, declClass, owner, r.isCallableClass)
+		return r.docClassMatches(d, declClass, owner, func(cls string) bool {
+			return r.isCallableClass(at, cls)
+		})
 	case facts.Static:
 		return d == facts.Static
 	case facts.Self:
 		if d == facts.Static || d == facts.Self {
 			return true
 		}
-		return owner != "" && r.isSubtypeOf(d, owner)
+		return owner != "" && r.isSubtypeOf(at, d, owner)
 	default:
 		return r.docClassMatches(d, declClass, owner, func(cls string) bool {
-			return r.isSubtypeOf(cls, n)
+			return r.isSubtypeOf(at, cls, n)
 		})
 	}
 }
@@ -393,24 +631,25 @@ func (r *resolver) docClassMatches(d, declClass, owner string, check func(string
 	}
 }
 
-func (r *resolver) isCallableClass(cls string) bool {
+func (r *resolver) isCallableClass(at place, cls string) bool {
 	if cls == "c:closure" {
 		return true
 	}
-	return r.member(place{}, cls, facts.MemberMethod, "__invoke", "", false, false, facts.ScopeCaller, map[string]bool{}) != ""
+	return r.member(place{view: r.placeView(at)}, cls, facts.MemberMethod, "__invoke", "", false, false, facts.ScopeCaller, map[string]bool{}) != ""
 }
 
 // isSubtypeOf reports whether class-like sub is sup or extends/implements sup (transitively).
-func (r *resolver) isSubtypeOf(sub, sup string) bool {
+func (r *resolver) isSubtypeOf(at place, sub, sup string) bool {
 	if sub == sup {
 		return true
 	}
+	subAt := place{view: r.placeView(at)}
 	queue := []string{sub}
 	seen := map[string]bool{sub: true}
 	for len(queue) > 0 && r.err == nil {
 		cur := queue[0]
 		queue = queue[1:]
-		info := r.loadKey(cur)
+		info := r.declInfo(subAt, cur, "", memberSpec{})
 		if info.ambigHier {
 			continue
 		}
@@ -480,21 +719,28 @@ func (r *resolver) memberOwner(at place, class, kind, name, caller string, viaEx
 		return "", ""
 	}
 	seen[visit] = true
-	info := r.declInfo(at, class, caller)
-	if info.ambigHier {
+	spec := memberSpec{kind: kind, name: name}
+	info := r.declInfo(at, class, caller, spec)
+	if info.ambigHier || len(info.entries) == 0 {
 		return "", ""
 	}
-	if objAccess && !viaExtends && caller != "" && caller != class && kind != facts.MemberConst && r.isSubtypeOf(class, caller) {
+	if objAccess && !viaExtends && caller != "" && caller != class && kind != facts.MemberConst && r.isSubtypeOf(at, class, caller) {
 		if k := r.ownOrTraitPrivate(at, caller, kind, name); k != "" {
 			return k, caller
 		}
 	}
 	fallback, fallbackOwner := "", ""
-	take := func(k, o string, inherited bool) bool {
+	take := func(k, o string, inherited bool, classEntries []keyDecl) bool {
 		if k == "" {
 			return false
 		}
-		if r.isPrivate(k) {
+		var mInfo keyInfo
+		if len(classEntries) > 0 {
+			mInfo = r.memberKeyInfo(k, classEntries)
+		} else {
+			mInfo = r.loadKey(k)
+		}
+		if mInfo.private {
 			_, declClass, _ := facts.SplitMemberKey(k)
 			switch scope {
 			case facts.ScopeAny:
@@ -508,7 +754,7 @@ func (r *resolver) memberOwner(at place, class, kind, name, caller string, viaEx
 				}
 			}
 		}
-		if kind == facts.MemberMethod && r.isAbstract(k) {
+		if kind == facts.MemberMethod && mInfo.abstract {
 			if fallback == "" {
 				fallback, fallbackOwner = k, o
 			}
@@ -516,22 +762,23 @@ func (r *resolver) memberOwner(at place, class, kind, name, caller string, viaEx
 		}
 		return true
 	}
-	if k := facts.MemberKey(kind, class, name); r.isDeclared(k) {
-		if take(k, class, viaExtends) {
+	if k := facts.MemberKey(kind, class, name); r.memberDeclaredIn(k, info.entries) {
+		if take(k, class, viaExtends, info.entries) {
 			return k, class
 		}
 	}
-	if k := r.traitMember(at, class, kind, name, caller, seen); take(k, class, viaExtends) {
+	if k := r.traitMember(at, class, kind, name, caller, seen); take(k, class, viaExtends, nil) {
 		return k, class
 	}
 	rels := info.rels
+	subAt := place{view: r.placeView(at)}
 	for _, via := range []string{facts.RelExtends, facts.RelImplements} {
 		nextExt := viaExtends || via == facts.RelExtends
 		for _, rel := range rels {
 			if rel.Kind != via {
 				continue
 			}
-			if k, o := r.memberOwner(place{}, rel.Target, kind, name, caller, nextExt, false, scope, seen); take(k, o, false) {
+			if k, o := r.memberOwner(subAt, rel.Target, kind, name, caller, nextExt, false, scope, seen); take(k, o, false, nil) {
 				return k, o
 			}
 		}
@@ -540,10 +787,11 @@ func (r *resolver) memberOwner(at place, class, kind, name, caller string, viaEx
 }
 
 func (r *resolver) ownOrTraitPrivate(at place, class, kind, name string) string {
-	if r.declInfo(at, class, class).ambigHier {
+	info := r.declInfo(at, class, class, memberSpec{kind: kind, name: name})
+	if info.ambigHier || len(info.entries) == 0 {
 		return ""
 	}
-	if k := facts.MemberKey(kind, class, name); r.isDeclared(k) && r.isPrivate(k) {
+	if k := facts.MemberKey(kind, class, name); r.memberDeclaredIn(k, info.entries) && r.memberKeyInfo(k, info.entries).private {
 		return k
 	}
 	if k := r.traitMember(at, class, kind, name, class, map[string]bool{}); k != "" && r.isPrivate(k) {
@@ -555,11 +803,12 @@ func (r *resolver) ownOrTraitPrivate(at place, class, kind, name string) string 
 // traitMember finds a member of kind with name supplied to class by its traits (honoring insteadof and as).
 // Concrete methods take precedence over abstract ones; returns "" when no trait supplies the member.
 func (r *resolver) traitMember(at place, class, kind, name, caller string, seen map[string]bool) string {
-	info := r.declInfo(at, class, caller)
-	if info.ambigHier {
+	info := r.declInfo(at, class, caller, memberSpec{kind: kind, name: name})
+	if info.ambigHier || len(info.entries) == 0 {
 		return ""
 	}
 	rels := info.rels
+	subAt := place{view: r.placeView(at)}
 	lname := facts.Fold(name)
 	fallback := ""
 	take := func(key string) bool {
@@ -584,7 +833,7 @@ func (r *resolver) traitMember(at place, class, kind, name, caller string, seen 
 				continue
 			}
 			if trait != "" {
-				if key := r.member(place{}, trait, kind, orig, "", false, false, facts.ScopeClass, seen); take(key) {
+				if key := r.member(subAt, trait, kind, orig, "", false, false, facts.ScopeClass, seen); take(key) {
 					return key
 				}
 			} else if orig != lname {
@@ -612,7 +861,7 @@ func (r *resolver) traitMember(at place, class, kind, name, caller string, seen 
 		if rel.Kind != facts.RelTrait || excluded[rel.Target] {
 			continue
 		}
-		if key := r.member(place{}, rel.Target, kind, name, "", false, false, facts.ScopeClass, seen); take(key) {
+		if key := r.member(subAt, rel.Target, kind, name, "", false, false, facts.ScopeClass, seen); take(key) {
 			return key
 		}
 	}
@@ -623,7 +872,7 @@ func (r *resolver) traitMember(at place, class, kind, name, caller string, seen 
 // function return type, or closure `$this` binding, followed through each step by the type of the member the step
 // names. Every pass guard on the receiver must hold; re-entry on the same receiver breaks recursion as unknown.
 func (r *resolver) classes(at place, raw string) []string {
-	rk := recvKey{facts: at.facts, raw: raw}
+	rk := recvKey{at: at, raw: raw}
 	if cs, seen := r.receivers[rk]; seen {
 		return cs
 	}
@@ -650,7 +899,7 @@ func (r *resolver) classes(at place, raw string) []string {
 		if !r.isDeclared(fn) && rec.Fallback != "" {
 			fn = rec.Fallback
 		}
-		types, ok := r.effectiveTypes(fn, "", "")
+		types, ok := r.effectiveTypes(at, fn, "", "")
 		if !ok {
 			r.receivers[rk] = nil
 			return nil
@@ -678,7 +927,7 @@ func (r *resolver) classes(at place, raw string) []string {
 		case facts.BaseParent:
 			if ctx.scopeOK {
 				for _, sc := range ctx.scopes {
-					for _, rel := range r.declInfo(at, sc, sc).rels {
+					for _, rel := range r.declInfo(at, sc, sc, memberSpec{}).rels {
 						if rel.Kind == facts.RelExtends {
 							cs = append(cs, rel.Target)
 						}
@@ -688,7 +937,7 @@ func (r *resolver) classes(at place, raw string) []string {
 		}
 	default:
 		chosen := r.resolveDocBranches(rec.Classes)
-		if resolvedDoc := r.resolveDocBranches(rec.DocClasses); len(resolvedDoc) > 0 && r.docCompatible(resolvedDoc, chosen, rec.Caller, rec.Caller) {
+		if resolvedDoc := r.resolveDocBranches(rec.DocClasses); len(resolvedDoc) > 0 && r.docCompatible(at, resolvedDoc, chosen, rec.Caller, rec.Caller) {
 			chosen = resolvedDoc
 		}
 		for _, t := range expandTypes(chosen) {
@@ -714,7 +963,7 @@ func (r *resolver) classes(at place, raw string) []string {
 				continue
 			}
 			_, declClass, _ := facts.SplitMemberKey(m)
-			types, ok := r.effectiveTypes(m, declClass, owner)
+			types, ok := r.effectiveTypes(at, m, declClass, owner)
 			if !ok {
 				continue
 			}
@@ -773,7 +1022,7 @@ func branchStatic(this []string, thisOK bool, scopes []string, scopeOK bool) ([]
 // from the outermost level inward over the lexical class: each has ok false when unknown, and no class scope is ok
 // with no classes.
 func (r *resolver) closureContext(at place, levels []facts.Level, lexical string) closureCtx {
-	ck := ctxKey{facts: at.facts, lexical: lexical, levels: facts.EncodeLevels(levels)}
+	ck := ctxKey{at: at, lexical: lexical, levels: facts.EncodeLevels(levels)}
 	if ctx, seen := r.contexts[ck]; seen {
 		return ctx
 	}
@@ -1046,7 +1295,7 @@ func (r *resolver) guardOK(at place, g facts.Guard) bool {
 	for _, c := range cs {
 		key := r.member(at, c, facts.MemberMethod, g.Callee.Method, caller, viaExtends, !g.Callee.Static, facts.ScopeCaller, map[string]bool{})
 		if key == "" {
-			if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.declInfo(at, c, caller).ambigHier {
+			if g.Callee.Method == "__construct" && r.isDeclared(c) && !r.declInfo(at, c, caller, memberSpec{kind: facts.MemberMethod, name: "__construct"}).ambigHier {
 				continue
 			}
 			return false
@@ -1287,6 +1536,7 @@ func (r *resolver) linkUses(key string) []useSite {
 
 type memberRow struct {
 	facts                int64
+	path                 string
 	kind, name, receiver string
 	at                   agentlsp.Location
 }
@@ -1301,15 +1551,14 @@ func (r *resolver) memberRows(kind, name string, lnames []string) []memberRow {
 			WHERE m.lname = ?1 AND x.salt = ?2 AND f.root = ?3`, lname, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var a memberRow
-			var p string
 			l := &a.at
-			if err := rows.Scan(&a.facts, &p, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
+			if err := rows.Scan(&a.facts, &a.path, &a.kind, &a.name, &a.receiver, &l.Line, &l.Column, &l.EndLine, &l.EndColumn); err != nil {
 				return err
 			}
 			if a.kind != kind || kind != facts.MemberMethod && a.name != name {
 				return nil
 			}
-			l.File = r.ix.path(p)
+			l.File = r.ix.path(a.path)
 			found = append(found, a)
 			return nil
 		}))
@@ -1326,7 +1575,7 @@ func (r *resolver) memberUses(key string, includeAliases bool) []useSite {
 	}
 	var out []useSite
 	for _, a := range r.memberRows(kind, name, lnames) {
-		if slices.Contains(r.targets(place{facts: a.facts}, a.kind, a.name, a.receiver), key) {
+		if slices.Contains(r.targets(place{facts: a.facts, path: a.path}, a.kind, a.name, a.receiver), key) {
 			out = append(out, useSite{loc: a.at, edit: a.at})
 		}
 	}
@@ -1346,7 +1595,7 @@ func (r *resolver) unresolvedUses(kind, name string, privateCallers []string) []
 		if rec.Indirect {
 			continue
 		}
-		at := place{facts: a.facts}
+		at := place{facts: a.facts, path: a.path}
 		if privateCallers != nil {
 			if len(rec.Levels) == 0 {
 				if !slices.Contains(privateCallers, rec.Caller) {
@@ -1405,7 +1654,7 @@ func (r *resolver) candidateAt(rel string, pos agentlsp.Position) ([]string, err
 	}
 	var keys []string
 	for _, c := range found {
-		at := place{facts: c.facts}
+		at := place{facts: c.facts, path: rel}
 		if !r.isCallableArg(at, c.callee, c.argPos, c.argName, c.form) {
 			continue
 		}
@@ -1459,6 +1708,7 @@ func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 	}
 	type candUse struct {
 		facts                           int64
+		path                            string
 		callee, argName, name, receiver string
 		argPos, form                    int
 		site                            useSite
@@ -1470,14 +1720,13 @@ func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 			WHERE `+where+` AND x.salt = ?3 AND f.root = ?4`, filter, kindArg, r.ix.salt, r.ix.root)
 		r.fail(scanRows(rows, err, func() error {
 			var c candUse
-			var p string
 			l, e := &c.site.loc, &c.site.edit
-			if err := rows.Scan(&c.facts, &p, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver,
+			if err := rows.Scan(&c.facts, &c.path, &c.callee, &c.argPos, &c.argName, &c.form, &c.name, &c.receiver,
 				&l.Line, &l.Column, &l.EndLine, &l.EndColumn,
 				&e.Line, &e.Column, &e.EndLine, &e.EndColumn); err != nil {
 				return err
 			}
-			l.File = r.ix.path(p)
+			l.File = r.ix.path(c.path)
 			if e.Line > 0 {
 				e.File = l.File
 			}
@@ -1487,7 +1736,7 @@ func (r *resolver) candidateUses(key string, includeAliases bool) []useSite {
 	}
 	var out []useSite
 	for _, c := range found {
-		at := place{facts: c.facts}
+		at := place{facts: c.facts, path: c.path}
 		if !r.isCallableArg(at, c.callee, c.argPos, c.argName, c.form) {
 			continue
 		}

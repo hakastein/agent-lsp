@@ -1,8 +1,6 @@
 package php
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -367,55 +365,6 @@ func withinDir(base, target string) bool {
 // exist or the chain of symlinks does not end.
 func broken(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, errSymlinkLoop)
-}
-
-// composerVendorDir reads config.vendor-dir from root/composer.json. Without composer.json it defaults to "vendor";
-// an absolute path or one outside root disables the rule ("").
-func composerVendorDir(root string) (string, error) {
-	p := filepath.Join(root, "composer.json")
-	data, err := os.ReadFile(p)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "vendor", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return "", fmt.Errorf("php: %s: %w", p, err)
-	}
-	if doc == nil {
-		return "", fmt.Errorf("php: %s: expected a JSON object", p)
-	}
-	rawCfg, ok := doc["config"]
-	if !ok {
-		return "vendor", nil
-	}
-	var cfg map[string]json.RawMessage
-	if err := json.Unmarshal(rawCfg, &cfg); err != nil {
-		// PHP encodes an empty associative array as [], which Composer treats as an empty config object.
-		var empty []json.RawMessage
-		if json.Unmarshal(rawCfg, &empty) == nil && empty != nil && len(empty) == 0 {
-			return "vendor", nil
-		}
-		return "", fmt.Errorf("php: %s: config: %w", p, err)
-	}
-	if cfg == nil {
-		return "", fmt.Errorf("php: %s: config: expected a JSON object", p)
-	}
-	rawDir, ok := cfg["vendor-dir"]
-	if !ok {
-		return "vendor", nil
-	}
-	trimmed := bytes.TrimSpace(rawDir)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", fmt.Errorf("php: %s: config.vendor-dir: expected a string", p)
-	}
-	var dir string
-	if err := json.Unmarshal(trimmed, &dir); err != nil {
-		return "", fmt.Errorf("php: %s: config.vendor-dir: %w", p, err)
-	}
-	return normalizeVendorDir(dir), nil
 }
 
 func normalizeVendorDir(dir string) string {
