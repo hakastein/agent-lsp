@@ -265,22 +265,22 @@ through its receiver:
   parent (with late static binding of `static` return types to the access's `static` class), and `static` the class of
   the bound `$this` or, when `$this` is unbound, the class scope. A named function (`function f() {}`) has no class
   scope wherever it is declared, while closures, arrow functions and classes declared inside it keep their own. `$this`
-  in a method or property hook names the class-like of its class scope. In a closure or arrow function, both `$this`
-  and the class scope are inherited from the enclosing scope unless visibly rebound (including closures stored in
-  variables, passed to unresolved callees, or wrapped in `Closure::fromCallable`; a `static` closure has no `$this`
-  while keeping the class scope). Visible rebindings are `Closure::bind(lit, ...)`, `lit->bindTo(...)`, and
-  `lit->call(...)` (also `?->`, with positional or named arguments) on a closure/arrow-function literal or on a
-  variable whose only write in the body is that literal (with no `&`, `global`, `static`, `use (&...)`, by-reference
-  call argument, or dynamic scope; any other read of the variable, including in an arrow function, unions the
-  rebindings with the enclosing scope; rebinding the result of a rebinding, rebinding a variable captured via `use` or
-  an arrow function, argument unpacking `...$a`, or an unprovable variable leaves `$this` and the scope unknown). In a
-  rebinding, `$this` is `newThis` (`null` or a `static` closure has no `$this`) and the class scope is `newScope`
-  (`X::class`, a class-name string, or the declared class of an object without subtypes; omitted or `'static'` keeps
-  the enclosing scope; `null` removes the class scope; `call` uses the declared class of `newThis`). A closure passed
-  to a parameter declaring `@param-closure-this` takes `$this` and `static` from that tag while its class scope
-  (`self`, `parent`, and `private` visibility) is unknown. A closure or arrow-function literal is itself a receiver of
-  class `Closure`, so `->call` and `->bindTo` resolve to `Closure` methods. `clone $c` takes the receiver of `$c`; an
-  anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
+  in a method or property hook names the class-like of its class scope. In a closure or arrow function, both `$this` and
+  the class scope are inherited from the enclosing scope unless visibly rebound (including closures stored in variables,
+  passed to unresolved callees, or wrapped in `Closure::fromCallable`; a `static` closure has no `$this` while keeping
+  the class scope). Visible rebindings are `Closure::bind(lit, ...)`, `lit->bindTo(...)`, and `lit->call(...)` (also
+  `?->`, with positional or named arguments) on a closure/arrow-function literal or on a variable whose only write in
+  the body is that literal (with no `&`, `global`, `static`, `use (&...)`, by-reference call argument, or dynamic scope;
+  any other read of the variable, including in an arrow function, unions the rebindings with the enclosing scope;
+  rebinding the result of a rebinding, rebinding a variable captured via `use` or an arrow function, argument unpacking
+  `...$a`, or an unprovable variable leaves `$this` and the scope unknown). In a rebinding, `$this` is `newThis` (`null`
+  or a `static` closure has no `$this`) and the class scope is `newScope` (`X::class`, a class-name string, or the
+  declared class of the object, subclasses not considered; omitted or `'static'` keeps the enclosing scope; `null`
+  removes the class scope; `call` uses the declared class of `newThis`). A closure passed to a parameter declaring
+  `@param-closure-this` takes `$this` and `static` from that tag while its class scope (`self`, `parent`, and `private`
+  visibility) is unknown. A closure or arrow-function literal is itself a receiver of class `Closure`, so `->call` and
+  `->bindTo` resolve to `Closure` methods. `clone $c` takes the receiver of `$c`; an anonymous class and a dynamic class
+  or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
 - A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
 - A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
   property, `::CASE` the type of the class constant or enum case (enums implicitly implement `UnitEnum` /
