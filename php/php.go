@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 5"
+const rules = "php2 rules 6"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -742,7 +742,7 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	if err != nil {
 		return nil, fmt.Errorf("php: outline %s: %w", file, err)
 	}
-	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT x.id, f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_files f
 		JOIN php2_facts x ON x.hash = f.hash AND x.salt = ? JOIN php2_decls d ON d.facts = x.id
 		WHERE f.root = ? AND f.path = ? AND substr(d.key, 3, 1) != '~' ORDER BY d.rsl, d.rsc, d.sl, d.sc`, ix.salt, ix.root, rel)
@@ -754,17 +754,18 @@ func (ix *Index) Outline(file string) ([]agentlsp.Symbol, error) {
 	return out, err
 }
 
-// keyedSymbol is a Symbol with its key and its narrowed edit location.
+// keyedSymbol is a Symbol with its key, file facts id and narrowed edit location.
 type keyedSymbol struct {
 	agentlsp.Symbol
-	key  string
-	edit agentlsp.Location
+	facts int64
+	key   string
+	edit  agentlsp.Location
 }
 
 // symbols is the declarations in the root and the stubs that satisfy cond with arg: those of the root, then those
 // of its vendor directory, then those of the stubs.
 func (ix *Index) symbols(cond, arg string) ([]keyedSymbol, error) {
-	rows, err := ix.q.Query(`SELECT f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
+	rows, err := ix.q.Query(`SELECT x.id, f.root, f.path, d.key, d.kind, d.name, d.container, d.sl, d.sc, d.el, d.ec,
 		d.esl, d.esc, d.eel, d.eec, d.rsl, d.rsc, d.rel, d.rec, d.signature, d.doc FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		WHERE `+cond+` AND x.salt = ? AND f.root IN (?, ?) ORDER BY f.path, d.sl, d.sc`,
@@ -783,7 +784,7 @@ func (ix *Index) scanSymbols(rows *sql.Rows, err error) ([]keyedSymbol, error) {
 		var root, p string
 		var s keyedSymbol
 		n, e, r := &s.Location, &s.edit, &s.Range
-		if err := rows.Scan(&root, &p, &s.key, &s.Kind, &s.Name, &s.Container,
+		if err := rows.Scan(&s.facts, &root, &p, &s.key, &s.Kind, &s.Name, &s.Container,
 			&n.Line, &n.Column, &n.EndLine, &n.EndColumn,
 			&e.Line, &e.Column, &e.EndLine, &e.EndColumn,
 			&r.Line, &r.Column, &r.EndLine, &r.EndColumn, &s.Signature, &s.Doc); err != nil {
@@ -835,15 +836,16 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 			return []string{key}, r.err
 		}
 	}
-	rows, err = ix.q.Query(`SELECT t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
+	rows, err = ix.q.Query(`SELECT x.id, t.kind, t.name, t.receiver `+file+` JOIN php2_members t ON t.facts = x.id WHERE `+at,
 		args...)
 	type memberAccess struct {
+		facts                int64
 		kind, name, receiver string
 	}
 	var accesses []memberAccess
 	if err := scanRows(rows, err, func() error {
 		var a memberAccess
-		if err := rows.Scan(&a.kind, &a.name, &a.receiver); err != nil {
+		if err := rows.Scan(&a.facts, &a.kind, &a.name, &a.receiver); err != nil {
 			return err
 		}
 		accesses = append(accesses, a)
@@ -853,7 +855,7 @@ func (ix *Index) symbolAt(pos agentlsp.Position, r *resolver, includeAnon bool) 
 	}
 	var keys []string
 	for _, a := range accesses {
-		for _, k := range r.targets(a.kind, a.name, a.receiver) {
+		for _, k := range r.targets(place{facts: a.facts}, a.kind, a.name, a.receiver) {
 			if (!includeAnon && facts.IsAnonKey(k)) || slices.Contains(keys, k) {
 				continue
 			}

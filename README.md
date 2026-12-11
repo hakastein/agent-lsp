@@ -244,29 +244,33 @@ from the repository top down to `root`.
   class-like member, `Dynamic` lists direct member accesses in root code with the same kind and name (ASCII
   case-insensitively for methods, case-sensitively for properties and class constants) that resolve to no symbol
   (unknown receiver, supertype without the member, `__call`, undeclared class; for private members, only inside the
-  declaring class-like or classes using its trait). Callbacks, string-name calls, PHPDoc, trait adaptations and vendor
-  code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic` too; name conflicts at
-  unknown receivers cannot be checked. `Sums` holds, by `Edit.File`, the SHA-256 of each edited file's content at
-  `Open` (`nil` when `Edits` is empty; files of renamed `Dynamic` accesses enter `Sums` only with
-  `RenameOptions.Dynamic`); every edit of a file is computed from that content. `Rename` runs all index reads in one
-  read-only transaction and verifies that each edited file's root-map row in that transaction still matches the hash
-  recorded at `Open`, and checks fresh disk reads (variables, parameters, promoted parameters) against that same hash.
-  `Rename` writes nothing; edits and `Dynamic` come in file, line and column order without duplicates. It refuses
-  declarations or uses in vendor code, in the PHP stubs or outside the root (naming the origin in the error), magic
-  methods (`__*`), invalid or reserved names, files changed since `Open` on disk or in the shared cache (`file changed
-  since Open`, naming the file), and name conflicts, each with the location; renaming a namespace fails with
-  `agentlsp.ErrNotSupported`.
+  declaring class-like, traits it uses, classes using its trait, or closures with unknown class scope). Callbacks,
+  string-name calls, PHPDoc, trait adaptations and vendor code are not included. With `RenameOptions.Dynamic`, `Edits`
+  rename the places of `Dynamic` too; name conflicts at unknown receivers cannot be checked. `Sums` holds, by
+  `Edit.File`, the SHA-256 of each edited file's content at `Open` (`nil` when `Edits` is empty; files of renamed
+  `Dynamic` accesses enter `Sums` only with `RenameOptions.Dynamic`); every edit of a file is computed from that
+  content. `Rename` runs all index reads in one read-only transaction and verifies that each edited file's root-map
+  row in that transaction still matches the hash recorded at `Open`, and checks fresh disk reads (variables,
+  parameters, promoted parameters) against that same hash. `Rename` writes nothing; edits and `Dynamic` come in file,
+  line and column order without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or
+  outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names, files changed
+  since `Open` on disk or in the shared cache (`file changed since Open`, naming the file), members whose family or
+  conflict check hits a class-like with several declarations of differing hierarchy (naming every declaration
+  location), and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:
 
-- `new Cart()` and a class name before `::`; `self` and `static` name the class-like around the access, `parent` its
-  parent (with late static binding of `static` return types to the enclosing class-like); `$this` in a method or
-  property hook names the class-like around it, while in a non-static closure or arrow function passed as an argument
-  to a resolved callee (other than `Closure::bind`/`fromCallable`) it takes `@param-closure-this` when present or the
-  surrounding `$this` otherwise (`static` closures, closures stored in variables, closures rebound via
-  `Closure::bind`/`bindTo`/`call`/`fromCallable`, and unresolved callees leave `$this` unknown); `clone $c` takes the receiver
-  of `$c`; an anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
+- `new Cart()` and a class name before `::`; `self` and `static` name the class-like of the access's class scope,
+  `parent` its parent (with late static binding of `static` return types to the class scope). A named function
+  (`function f() {}`) has no class scope wherever it is declared, while closures, arrow functions and classes declared
+  inside it keep their own. `$this` in a method or property hook names the class-like of its class scope, while in a
+  non-static closure or arrow function passed as an argument to a resolved callee (other than
+  `Closure::bind`/`fromCallable`) it takes `@param-closure-this` when present or the surrounding `$this` otherwise
+  (`static` closures, closures stored in variables, closures rebound via
+  `Closure::bind`/`bindTo`/`call`/`fromCallable`, and unresolved callees leave `$this` unknown). `clone $c` takes the
+  receiver of `$c`; an anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give
+  nothing.
 - A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
 - A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
   property, `::CASE` the type of the class constant or enum case (enums implicitly implement `UnitEnum` /
@@ -277,11 +281,12 @@ through its receiver:
   parameter (also typed by compatible `@param`); a write that reads its own variable (`$q = $q->where()`) gives
   nothing. Inside a `catch (A|B $e) { ... }` block, `$e` has that `catch`'s types for the block unless overwritten
   inside it. An inline `/** @var Cart $z */` before any statement in a block gives `$z` that type in the block until a
-  later write. `catch` and inline `@var` bindings do not apply to a variable bound by reference anywhere in the scope
-  (`&`, `global`, `static`, `use (&...)`, `foreach (... as &...)`, `&$param`). An arrow function sees the variables of
-  its parent; a closure sees those it imports with `use` by value. Such a variable is known when, following the chain
-  of arrow functions and `use` captures outward, it comes from a function, method or closure body where it is known; a
-  chain that reaches the top level of the file or a class-like body gives an unknown variable.
+  later write (before `foreach (... as $z)` by value, it takes effect after that statement's write to `$z`). `catch`
+  and inline `@var` bindings do not apply to a variable bound by reference anywhere in the scope (`&`, `global`,
+  `static`, `use (&...)`, `foreach (... as &...)`, `&$param`). An arrow function sees the variables of its parent; a
+  closure sees those it imports with `use` by value. Such a variable is known when, following the chain of arrow
+  functions and `use` captures outward, it comes from a function, method or closure body where it is known; a chain
+  that reaches the top level of the file or a class-like body gives an unknown variable.
 - A variable at the top level of a file or in a class-like body outside a method, function or closure (such as a
   property hook or promoted property hook) is never known, also inside an arrow function or a closure that takes it
   from there; a class-like body (from `{` to `}`, including an anonymous class) does not see or spoil variables of an
@@ -310,13 +315,18 @@ through its receiver:
 - The member is looked up as PHP does: in the class-like, then in its traits (honoring `insteadof` and `as`), its
   parents and its interfaces. For `->`/`?->` accesses inside an ancestor class that declares a private method or
   property with that name, PHP binds directly to that ancestor's private member (`::` accesses look up on the receiver
-  class first); a private member reached while climbing
-  `extends` is visible only inside its declaring class-like (private trait members are visible in the class that uses
-  the trait), otherwise lookup skips it and continues. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
-  inherited concrete method, and a class's own abstract method is not hidden by an interface method). When a key has
-  several declarations across the root, `vendor/` and stubs whose return/member types or hierarchies differ, the
-  receiver is unknown; identical declarations resolve as one. The lookup runs at the question over the declarations of
-  the root, `vendor/` and the stubs, so an edit of a parent changes the answer without parsing its subclasses.
+  class first). A private member resolves only from the scope of its declaring class-like (for a trait, also from the
+  class using the trait), otherwise lookup skips it and continues; a PHPDoc reference `Foo::m()` names own and trait
+  private members of `Foo` from any scope. Inside a closure whose runtime class scope is unknown — passed to a callee
+  parameter declaring `@param-closure-this`, passed to `Closure::bind`, or a closure or arrow-function literal standing
+  as the receiver of `->call`/`->bindTo` — a private member does not resolve on any receiver. Concrete declarations take
+  precedence over abstract ones (an abstract trait method does not hide an inherited concrete method, and a class's own
+  abstract method is not hidden by an interface method). When the receiver's class equals the access's class scope and
+  the access's file declares that key, lookup reads that file's declaration (unless the file itself declares differing
+  hierarchies); parent and trait lookups stay by key. For any other receiver, when a key has several declarations across
+  the root, `vendor/` and stubs whose return/member types or hierarchies differ, the receiver is unknown; identical
+  declarations resolve as one. The lookup runs at the question over the declarations of the root, `vendor/` and the
+  stubs, so an edit of a parent changes the answer without parsing its subclasses.
 - String literals are resolved only as callbacks or in `method_exists`/`property_exists`:
   - an argument of a call whose resolved parameter accepts a callable of that form (string or array) without accepting
     plain `string` (for strings) or `array`/`iterable` (for arrays) outside `callable` (native `callable`, `?callable`,
@@ -325,7 +335,11 @@ through its receiver:
     `'Foo::m'` and `['Foo', 'm']` (class and method), `[Foo::class, 'm']` and `[$obj, 'm']` (method). String names
     ignore `namespace` and `use` (leading `\` is stripped); `Foo::class` resolves by `use`.
   - unqualified or global `method_exists(X, 'm')` and `property_exists(X, 'p')`, where `X` is an expression,
-    `Foo::class` or a class-name string.
+    `Foo::class` or a class-name string. `method_exists` on an object expression matches any method of the class
+    regardless of visibility, including inherited private methods and private methods of traits used by ancestors;
+    `method_exists` and `property_exists` on `Foo::class` or a class-name string match own and trait private members
+    regardless of caller scope, never inherited private members. `property_exists` on an object expression also
+    matches an inherited private property from inside the class that declares it.
 - Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
   `instanceof`, `$this` rebinding via `Closure::bind`/`bindTo`/`call`/`fromCallable`, `new Cart()` as a use of
   `Cart::__construct`, and strings outside callbacks.

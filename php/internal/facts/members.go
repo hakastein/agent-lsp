@@ -118,6 +118,19 @@ func parseGuard(s string) (Guard, bool) {
 	return Guard{Callee: callee, ArgPos: pos}, true
 }
 
+// MemberScope controls how private visibility is checked when resolving a member access.
+type MemberScope int
+
+const (
+	// ScopeCaller is an ordinary access: a private member is visible only in its declaring class-like or trait user.
+	ScopeCaller MemberScope = iota
+	// ScopeClass is method_exists with a class name, property_exists and trait adaptations: own and trait private
+	// members are found, inherited private members never.
+	ScopeClass
+	// ScopeAny is method_exists with an object: any private member, including inherited ones.
+	ScopeAny
+)
+
 // Receiver is what a file knows of the value a member is accessed on: the keys of class-likes (Classes, with optional
 // DocClasses from PHPDoc checked against Classes at query time), a function whose return type gives them (Func, with
 // optional Fallback for an unqualified call in a namespace), or a closure `$this` call chain (This, with optional
@@ -129,10 +142,12 @@ type Receiver struct {
 	Func         string
 	Fallback     string
 	This         []Guard
+	Scope        []Guard // enclosing closure call chain whose callee may rebind class scope
 	Caller       string
 	Parent       bool
-	StaticAccess bool // true when the final access uses `::` syntax (not `->`/`?->`)
-	Indirect     bool // true for non-access sites: string-name calls, PHPDoc, trait adaptations
+	StaticAccess bool        // true when the final access uses `::` syntax (not `->`/`?->`)
+	Indirect     bool        // true for non-access sites: string-name calls, PHPDoc, trait adaptations
+	MemberScope  MemberScope // private visibility rule for the final lookup
 	Steps        []Step
 	Guards       []Guard
 }
@@ -182,7 +197,7 @@ func (r Receiver) String() string {
 			b.WriteString(s.Name)
 		}
 	}
-	if r.Caller != "" || r.Parent || r.StaticAccess || r.Indirect {
+	if r.Caller != "" || r.Parent || r.StaticAccess || r.Indirect || r.MemberScope != ScopeCaller || len(r.Scope) > 0 {
 		b.WriteByte('<')
 		if r.Parent {
 			b.WriteByte('^')
@@ -193,12 +208,28 @@ func (r Receiver) String() string {
 		if r.Indirect {
 			b.WriteByte('~')
 		}
+		switch r.MemberScope {
+		case ScopeClass:
+			b.WriteByte('*')
+		case ScopeAny:
+			b.WriteByte('+')
+		}
 		if r.Caller != "" {
 			if len(r.Classes) == 1 && r.Classes[0] == r.Caller && len(r.This) == 0 && r.Func == "" {
 				b.WriteByte('=')
 			} else {
 				b.WriteString(r.Caller)
 			}
+		}
+		if len(r.Scope) > 0 {
+			b.WriteByte('{')
+			for i, g := range r.Scope {
+				if i > 0 {
+					b.WriteByte(';')
+				}
+				b.WriteString(g.String())
+			}
+			b.WriteByte('}')
 		}
 		b.WriteByte('>')
 	}
@@ -242,6 +273,25 @@ func ParseReceiver(s string) Receiver {
 			if strings.HasPrefix(meta, "~") {
 				r.Indirect = true
 				meta = meta[1:]
+			}
+			switch {
+			case strings.HasPrefix(meta, "*"):
+				r.MemberScope = ScopeClass
+				meta = meta[1:]
+			case strings.HasPrefix(meta, "+"):
+				r.MemberScope = ScopeAny
+				meta = meta[1:]
+			}
+			if strings.HasSuffix(meta, "}") {
+				if scopeOpen := matchBracketBack(meta, '{', '}'); scopeOpen >= 0 {
+					scopeBody := meta[scopeOpen+1 : len(meta)-1]
+					meta = meta[:scopeOpen]
+					for _, part := range splitGuards(scopeBody) {
+						if g, ok := parseGuard(part); ok {
+							r.Scope = append(r.Scope, g)
+						}
+					}
+				}
 			}
 			r.Caller = meta
 		}
@@ -448,6 +498,8 @@ type site struct {
 	caller       string
 	staticAccess bool
 	indirect     bool
+	memberScope  MemberScope
+	offset       int
 	at           Range
 }
 
@@ -469,7 +521,7 @@ func staticPropName(v ast.Vertex) string {
 	return ""
 }
 
-func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess, indirect bool) {
+func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess, indirect bool, ms MemberScope) {
 	name := identName(id)
 	if name == "" || kind == MemberConst && Fold(name) == "class" {
 		return
@@ -478,12 +530,26 @@ func (c *collector) memberSite(kind string, id ast.Vertex, r recv, staticAccess,
 	if p == nil {
 		return
 	}
-	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, indirect: indirect, at: c.lines.span(p)})
+	c.sites = append(c.sites, site{kind: kind, name: name, r: r, caller: c.classKeyAt(p.StartPos), staticAccess: staticAccess, indirect: indirect, memberScope: ms, offset: p.StartPos, at: c.lines.span(p)})
+}
+
+// closureMethodRebind attaches a Closure::call or Closure::bindTo guard to a closure/arrow-function literal
+// standing as the receiver of that method call, so scopeUnknown sees the scope rebind through isClosureRebind.
+func (c *collector) closureMethodRebind(target, method ast.Vertex) {
+	switch e := unbracket(target).(type) {
+	case *ast.ExprClosure, *ast.ExprArrowFunction:
+		m := Fold(identName(method))
+		if m == "call" || m == "bindto" {
+			callee := rawCallee{r: recv{classes: []string{classKey("Closure")}}, method: m}
+			c.closureCall[e] = rawGuard{callee: callee, argPos: 0}
+		}
+	}
 }
 
 func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
+	c.closureMethodRebind(n.Var, n.Method)
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r, false, false)
+	c.memberSite(MemberMethod, n.Method, r, false, false, ScopeCaller)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -502,8 +568,9 @@ func (c *collector) ExprMethodCall(n *ast.ExprMethodCall) {
 }
 
 func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
+	c.closureMethodRebind(n.Var, n.Method)
 	r := c.recv(n.Var)
-	c.memberSite(MemberMethod, n.Method, r, false, false)
+	c.memberSite(MemberMethod, n.Method, r, false, false, ScopeCaller)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -522,16 +589,16 @@ func (c *collector) ExprNullsafeMethodCall(n *ast.ExprNullsafeMethodCall) {
 }
 
 func (c *collector) ExprPropertyFetch(n *ast.ExprPropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false)
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false, ScopeCaller)
 }
 
 func (c *collector) ExprNullsafePropertyFetch(n *ast.ExprNullsafePropertyFetch) {
-	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false)
+	c.memberSite(MemberProperty, n.Prop, c.recv(n.Var), false, false, ScopeCaller)
 }
 
 func (c *collector) ExprStaticCall(n *ast.ExprStaticCall) {
 	r := c.staticRecv(n.Class, n.Position)
-	c.memberSite(MemberMethod, n.Call, r, true, false)
+	c.memberSite(MemberMethod, n.Call, r, true, false, ScopeCaller)
 	if len(n.Args) == 0 {
 		return
 	}
@@ -560,11 +627,11 @@ func (c *collector) ExprStaticPropertyFetch(n *ast.ExprStaticPropertyFetch) {
 	}
 	at := c.lines.span(p)
 	at.Start = c.lines.at(p.StartPos + 1)
-	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), caller: c.classKeyAt(p.StartPos), staticAccess: true, at: at})
+	c.sites = append(c.sites, site{kind: MemberProperty, name: name, r: c.staticRecv(n.Class, n.Position), caller: c.classKeyAt(p.StartPos), staticAccess: true, offset: p.StartPos, at: at})
 }
 
 func (c *collector) ExprClassConstFetch(n *ast.ExprClassConstFetch) {
-	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position), true, false)
+	c.memberSite(MemberConst, n.Const, c.staticRecv(n.Class, n.Position), true, false, ScopeCaller)
 }
 
 func classList(key string) []string {
@@ -1010,7 +1077,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 			}
 			if ad.Trait != nil {
 				if trKey := c.classKeyOf(ad.Trait, ad.Position); trKey != "" {
-					c.memberSite(MemberMethod, ad.Method, recv{classes: []string{trKey}, caller: ownerClass}, true, true)
+					c.memberSite(MemberMethod, ad.Method, recv{classes: []string{trKey}, caller: ownerClass}, true, true, ScopeClass)
 				}
 			}
 			if rels != nil {
@@ -1037,7 +1104,7 @@ func (c *collector) StmtTraitUse(n *ast.StmtTraitUse) {
 				targetTraits = slices.Clone(traits)
 			}
 			if len(targetTraits) > 0 {
-				c.memberSite(MemberMethod, ad.Method, recv{classes: targetTraits, caller: ownerClass}, true, true)
+				c.memberSite(MemberMethod, ad.Method, recv{classes: targetTraits, caller: ownerClass}, true, true, ScopeClass)
 			}
 			alias := identName(ad.Alias)
 			if alias == "" || rels == nil {

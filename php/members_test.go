@@ -310,6 +310,52 @@ func TestMemberDefinition(t *testing.T) {
 		{"B7 class with differing hierarchy gives unknown receiver (B)", place{"src/dup_b.php", "bOnly();\n    $sh->aOnly"}, nil},
 		{"B7 class with identical hierarchy resolves", place{"src/dup_b.php", "aOnly();\n}"},
 			[]string{"root src/dup_a.php:6:21 aOnly"}},
+		// #49: inline @var before foreach by value
+		{"inline @var before foreach by value resolves loop variable", place{"src/foreach_var.php", "target(); // before-foreach"},
+			[]string{"root src/foreach_var.php:7:21 target"}},
+		{"inline @var inside foreach body resolves loop variable", place{"src/foreach_var.php", "target(); // inside-foreach"},
+			[]string{"root src/foreach_var.php:7:21 target"}},
+		{"inline @var before foreach by reference is ignored", place{"src/foreach_var.php", "target(); // ref-foreach"}, nil},
+		{"inline @var before foreach cleared by write in body", place{"src/foreach_var.php", "target(); // after-overwrite"}, nil},
+		{"inline @var before foreach does not type key variable", place{"src/foreach_var.php", "target(); // key-foreach"}, nil},
+		{"inline @var before foreach does not type destructured variable", place{"src/foreach_var.php", "target(); // list-foreach"}, nil},
+		// #53: private member visibility outside declaring scope, method_exists/property_exists and @param-closure-this
+		{"#53 private property outside class is empty", place{"src/private_scope.php", "mark; // outside-prop"}, nil},
+		{"#53 private method outside class is empty", place{"src/private_scope.php", "mark(); // outside-method"}, nil},
+		{"#53 private static method outside class is empty", place{"src/private_scope.php", "secret(); // outside-static"}, nil},
+		{"#53 private trait method outside using class is empty", place{"src/private_scope.php", "traitSecret(); // outside-trait-method"}, nil},
+		{"#53 private property on another instance inside class resolves", place{"src/private_scope.php", "mark; // inside-other-prop"},
+			[]string{"root src/private_scope.php:19:21 mark"}},
+		{"#53 private method on another instance inside class resolves", place{"src/private_scope.php", "mark(); // inside-other-method"},
+			[]string{"root src/private_scope.php:22:22 mark"}},
+		{"#53 private trait method inside using class resolves", place{"src/private_scope.php", "traitSecret(); // inside-trait-user"},
+			[]string{"root src/private_scope.php:10:22 traitSecret"}},
+		{"#53 private method callback outside class is empty", place{"src/private_scope.php", "mark'], []); // outside-callback"}, nil},
+		{"#53 method_exists outside class resolves own private method", place{"src/private_scope.php", "mark'); // outside-method-exists"},
+			[]string{"root src/private_scope.php:22:22 mark"}},
+		{"#53 property_exists outside class resolves own private property", place{"src/private_scope.php", "mark'); // outside-prop-exists"},
+			[]string{"root src/private_scope.php:19:21 mark"}},
+		{"#53 method_exists on child for parent private is empty even inside parent", place{"src/private_scope.php", "parentPrivate'); // method-exists-inherited-from-parent"}, nil},
+		{"#53 method_exists on child object inside parent resolves parent private", place{"src/private_scope.php", "parentPrivate'); // method-exists-obj-inside"},
+			[]string{"root src/private_scope.php:26:22 parentPrivate"}},
+		{"#53 method_exists on child object outside class resolves parent private", place{"src/private_scope.php", "parentPrivate'); // method-exists-obj-outside"},
+			[]string{"root src/private_scope.php:26:22 parentPrivate"}},
+		{"#53 method_exists on child object resolves parent trait private method", place{"src/private_scope.php", "traitSecret'); // method-exists-obj-trait-outside"},
+			[]string{"root src/private_scope.php:10:22 traitSecret"}},
+		{"#53 method_exists on child ::class for parent trait private method is empty", place{"src/private_scope.php", "traitSecret'); // method-exists-class-trait-outside"}, nil},
+		{"#53 property_exists on child for parent private is empty even inside parent", place{"src/private_scope.php", "parentProp'); // prop-exists-inherited-from-parent"}, nil},
+		{"#53 property_exists on child object inside parent resolves parent private", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-inside"},
+			[]string{"root src/private_scope.php:20:21 parentProp"}},
+		{"#53 PHPDoc @see outside class resolves own private method", place{"src/private_scope.php", "mark() doc-see-private"},
+			[]string{"root src/private_scope.php:22:22 mark"}},
+		{"#53 property_exists on child object outside class is empty", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-outside"}, nil},
+		{"#53 private property on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark; // closure-this-prop"}, nil},
+		{"#53 private method on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark(); // closure-this-method"}, nil},
+		{"#53 private property on other object inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark; // closure-other-prop"}, nil},
+		{"#53 private method on other object inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark(); // closure-other-method"}, nil},
+		{"#53 private property on other object inside closure->call() is empty", place{"src/private_scope.php", "mark; // closure-call-other-prop"}, nil},
+		{"#53 private property on other object inside closure->bindTo() is empty", place{"src/private_scope.php", "mark; // closure-bindto-other-prop"}, nil},
+		{"#53 private property on other object inside arrow->call() is empty", place{"src/private_scope.php", "mark)->call($x); // arrow-call-other-prop"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -477,6 +523,33 @@ func TestMemberReferences(t *testing.T) {
 			place{"src/visibility.php", "release(): void;\n\n    public function block"}, shownRefs{
 				uses:  []string{"root src/visibility.php:149:16 release"},
 				impls: []string{"root src/visibility.php:155:21 release"}}},
+		// #49: Link::target references include @var before foreach and inside foreach, excluding ref/overwrite/key/list
+		{"inline @var before foreach enters References",
+			place{"src/foreach_var.php", "target(): void"}, shownRefs{
+				uses: []string{
+					"root src/foreach_var.php:16:16 target",
+					"root src/foreach_var.php:24:16 target",
+				}}},
+		// #53: private property and method references exclude outside accesses, callbacks and rebound closures
+		{"#53 private property references include inside and property_exists only",
+			place{"src/private_scope.php", "mark = 'stored'"}, shownRefs{
+				uses: []string{
+					"root src/private_scope.php:45:22 mark",
+					"root src/private_scope.php:84:31 mark",
+				}}},
+		{"#53 private method references include inside, method_exists and PHPDoc only",
+			place{"src/private_scope.php", "mark(): void"}, shownRefs{
+				uses: []string{
+					"root src/private_scope.php:46:17 mark",
+					"root src/private_scope.php:83:29 mark",
+					"root src/private_scope.php:92:17 mark",
+				}}},
+		{"#53 private parent method references include object-form method_exists on child only",
+			place{"src/private_scope.php", "parentPrivate(): void"}, shownRefs{
+				uses: []string{
+					"root src/private_scope.php:49:43 parentPrivate",
+					"root src/private_scope.php:85:39 parentPrivate",
+				}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -517,5 +590,38 @@ func TestPropertySymbolsAndOutline(t *testing.T) {
 			"method Book::price: root src/Store/Book.php:13:21 price",
 			"method Book::title: root src/Store/Book.php:18:21 title",
 		}, shownSymbols(t, root, syms))
+	})
+}
+
+// Inside a class body, $this/self/static/same-class receivers read that class's declaration from the access's file
+// even when another file declares the same class with a different hierarchy; accesses from outside still see the
+// ambiguity.
+func TestDuplicateClassScope(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "dupclass")
+	ix, _ := open(t, root)
+
+	tests := []struct {
+		name string
+		at   place
+		want []string
+	}{
+		{"$this inherited method resolves via local class declaration", place{"src/Order.php", "touch();"},
+			[]string{"root src/Model.php:5:21 touch"}},
+		{"$this private method resolves via local class declaration", place{"src/Order.php", "archive();"},
+			[]string{"root src/Order.php:15:22 archive"}},
+		{"self:: class const resolves via local class declaration", place{"src/Order.php", "STATUS_CLOSED;\n"},
+			[]string{"root src/Order.php:5:18 STATUS_CLOSED"}},
+		{"external class const access remains empty with differing duplicate", place{"src/Other.php", "STATUS_CLOSED;"}, nil},
+		{"same-file duplicate declarations with differing hierarchy remain ambiguous", place{"src/BranchDouble.php", "ping(); // branch-a"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, shownDefinition(t, ix, root, tt.at))
+		})
+	}
+	t.Run("references on private method include $this call", func(t *testing.T) {
+		assert.Equal(t, shownRefs{uses: []string{"root src/Order.php:10:16 archive"}},
+			references(t, ix, root, place{"src/Order.php", "archive(): void"}))
 	})
 }
