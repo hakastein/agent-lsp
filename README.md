@@ -213,16 +213,17 @@ from the repository top down to `root`.
   empty slice disables vendor directories; an absolute path, `.`, or a path escaping the root fails `Open`).
 - When a class-like has several declarations under the root (for example, a real class and a test double), resolution
   and `Definition` follow the root's loading rules, read at `Open` from `composer.json` (`autoload`: `psr-4`, `psr-0`,
-  `classmap`, `files`, `exclude-from-classmap`, applied to `psr-4`/`psr-0` when `config.optimize-autoloader` or
-  `config.classmap-authoritative` is `true`; `autoload-dev`), `<vendor>/composer/installed.json` of each vendor
-  directory, the first PHPUnit configuration found in the root (`phpunit.xml`, `phpunit.dist.xml`, `phpunit.xml.dist`:
-  `<testsuite>` `<directory>` and `<file>` minus `<exclude>`), and explicit `Options.Autoload` and `Options.Tests`
-  (added on top of discovered rules; explicit paths take precedence by longest match, and the same path in both fails
-  `Open`). Non-test code sees only non-test declarations, preferring those loaded by Composer or `Options.Autoload`;
-  test code sees all declarations of the key, filtering member lookups to those that have the member. A declaration
-  holds its range from its first attribute, modifier or keyword, its signature (the text up to the body of a class-like
-  or a function, the whole text of a method without a body, the first line of a constant or property) and its doc
-  comment `/** … */` when it ends right before the declaration.
+  `classmap`, `files`, `exclude-from-classmap`, merged across root and vendor packages and applied to `psr-4`/`psr-0`
+  only when `config.classmap-authoritative` is `true`; `autoload-dev`), `<vendor>/composer/installed.json` of each
+  vendor directory, the first PHPUnit configuration found in the root (`phpunit.xml`, `phpunit.dist.xml`,
+  `phpunit.xml.dist`: `<testsuite>` `<directory>` matching its `prefix`/`suffix`, default `suffix="Test.php"`, and
+  `<file>` minus `<exclude>`), and explicit `Options.Autoload` and `Options.Tests` (added on top of discovered rules;
+  explicit paths take precedence by longest match, and the same path in both fails `Open`). Non-test code sees only
+  non-test declarations, preferring those loaded by Composer or `Options.Autoload`; test code sees all declarations of
+  the key, filtering member lookups to those that have the member; a key with a single declaration is always visible. A
+  declaration holds its range from its first attribute, modifier or keyword, its signature (the text up to the body of a
+  class-like or a function, the whole text of a method without a body, the first line of a constant or property) and its
+  doc comment `/** … */` when it ends right before the declaration.
 - `References` lists in `Uses` every place under the root, `vendor/` included, that names the symbol: the names
   above (also through the fallback; `extends`, `implements` and trait `use` among them), the accesses to members that
   resolve to it (including `method_exists`/`property_exists` and trait aliases), and the callback arguments that

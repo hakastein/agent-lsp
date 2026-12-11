@@ -208,12 +208,188 @@ class Types
 			shownDefinition(t, ix, root, place{"src/Report.php", "INCOME ."}))
 	})
 
+	t.Run("exclude-from-classmap does not apply to PSR-4 when only optimize-autoloader is true", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "config": {
+    "optimize-autoloader": true
+  },
+  "autoload": {
+    "psr-4": {"App\\": "src/"},
+    "exclude-from-classmap": ["src/Types.php"]
+  }
+}`), 0o644))
+		ix, _ := open(t, root)
+		assert.Equal(t, []string{"root src/Types.php:11:18 INCOME"},
+			shownDefinition(t, ix, root, place{"src/Report.php", "INCOME ."}))
+	})
+
+	t.Run("exclude-from-classmap glob matches Composer semantics (** requires at least one char)", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "config": {
+    "classmap-authoritative": true
+  },
+  "autoload": {
+    "psr-4": {"App\\": "src/"},
+    "exclude-from-classmap": ["src/**/Tests/"]
+  }
+}`), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "Tests"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "Foo", "Tests"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "Tests", "Bar.php"), []byte(`<?php
+namespace App\Tests;
+class BarBase {}
+class Bar extends BarBase { public const K = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "legacy", "Bar.php"), []byte(`<?php
+namespace App\Tests;
+class Bar { public const K = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "Foo", "Tests", "Baz.php"), []byte(`<?php
+namespace App\Foo\Tests;
+class BazBase {}
+class Baz extends BazBase { public const K = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "legacy", "Baz.php"), []byte(`<?php
+namespace App\Foo\Tests;
+class Baz { public const K = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "GlobUse.php"), []byte(`<?php
+namespace App;
+class GlobUse {
+    public function run(): int {
+        return \App\Tests\Bar::K + \App\Foo\Tests\Baz::K;
+    }
+}
+`), 0o644))
+		ix, _ := open(t, root)
+		// src/Tests/Bar.php is NOT excluded by src/**/Tests/ (Composer's ** -> .+? requires >= 1 char).
+		assert.Equal(t, []string{"root src/Tests/Bar.php:4:42 K"},
+			shownDefinition(t, ix, root, place{"src/GlobUse.php", "K +"}))
+		// src/Foo/Tests/Baz.php IS excluded by src/**/Tests/, leaving both copies unloaded with differing hierarchies.
+		assert.Empty(t, shownDefinition(t, ix, root, place{"src/GlobUse.php", "K;"}))
+	})
+
+	t.Run("root exclude-from-classmap applies to vendor package classmap", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "autoload": {
+    "psr-4": {"App\\": "src/"},
+    "exclude-from-classmap": ["vendor/acme/lib/extra/"]
+  }
+}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "composer", "installed.json"), []byte(`{
+  "packages": [
+    {
+      "name": "acme/lib",
+      "install-path": "../acme/lib",
+      "autoload": {
+        "classmap": ["extra/"]
+      }
+    }
+  ]
+}`), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "vendor", "acme", "lib", "extra"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "acme", "lib", "extra", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class PkgBase {}
+class Pkg extends PkgBase { public const V = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "copies", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class Pkg { public const V = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "PkgUse.php"), []byte(`<?php
+namespace App;
+class PkgUse { public function v(): int { return \Acme\Pkg::V; } }
+`), 0o644))
+		ix, _ := open(t, root)
+		// vendor/acme/lib/extra/Pkg.php is excluded by root's exclude-from-classmap -> both copies unloaded -> empty.
+		assert.Empty(t, shownDefinition(t, ix, root, place{"src/PkgUse.php", "V;"}))
+	})
+
+	t.Run("PSR-4 path comparison is case-sensitive against declared namespace and class name", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "model"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "model", "User.php"), []byte(`<?php
+namespace App\Model;
+class UserBase {}
+class User extends UserBase { public const ID = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "lib", "User.php"), []byte(`<?php
+namespace App\Model;
+class User { public const ID = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "UserUse.php"), []byte(`<?php
+namespace App;
+class UserUse { public function id(): int { return \App\Model\User::ID; } }
+`), 0o644))
+		ix, _ := open(t, root)
+		// src/model/User.php does not match App\Model\User case-sensitively, so classmap lib/User.php wins.
+		assert.Equal(t, []string{"root lib/User.php:3:27 ID"},
+			shownDefinition(t, ix, root, place{"src/UserUse.php", "ID;"}))
+	})
+
+	t.Run("tests colocated with source via PHPUnit suffix keep single-declaration classes visible", func(t *testing.T) {
+		cache(t)
+		root := filepath.Join(t.TempDir(), "colocated")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "src"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "autoload": {"psr-4": {"App\\": "src/"}}
+}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "phpunit.xml.dist"), []byte(`<?xml version="1.0"?>
+<phpunit><testsuites><testsuite name="unit"><directory suffix="Test.php">src</directory></testsuite></testsuites></phpunit>
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "Clock.php"), []byte(`<?php
+namespace App;
+class Clock {
+    public function now(): int { return 1; }
+}
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "ClockTest.php"), []byte(`<?php
+namespace App;
+class ClockTest {
+    public function check(): int { return (new Clock())->now(); }
+}
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "bin", "run.php"), []byte(`<?php
+use App\Clock;
+(new Clock())->now();
+`), 0o644))
+
+		ix, _ := open(t, root)
+		assert.Equal(t, []string{"root src/Clock.php:4:21 now"},
+			shownDefinition(t, ix, root, place{"bin/run.php", "now();"}))
+		assert.Equal(t, shownRefs{uses: []string{
+			"root bin/run.php:3:16 now",
+			"root src/ClockTest.php:4:58 now",
+		}}, references(t, ix, root, place{"src/Clock.php", "now(): int"}))
+
+		ren, err := ix.Rename(startPos(identLocation(t, root, place{"src/Clock.php", "now(): int"})), "current", agentlsp.RenameOptions{})
+		require.NoError(t, err)
+		wantEdits := renameEdits(t, root, []place{
+			{"bin/run.php", "now();"},
+			{"src/Clock.php", "now(): int"},
+			{"src/ClockTest.php", "now();"},
+		}, "current")
+		assert.Equal(t, agentlsp.Renaming{
+			Edits: wantEdits,
+			Sums:  editSums(t, wantEdits),
+		}, ren)
+	})
+
 	t.Run("byte-identical copy in tests keeps distinct file role despite shared facts", func(t *testing.T) {
 		cache(t)
 		root := newRoot(t, "loading")
 		srcBytes, err := os.ReadFile(filepath.Join(root, "src", "Types.php"))
 		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(root, "tests", "TypesCopy.php"), srcBytes, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "tests", "TypesCopyTest.php"), srcBytes, 0o644))
 		ix, _ := open(t, root)
 		assert.Equal(t, []string{"root src/Types.php:9:7 Types"},
 			shownDefinition(t, ix, root, place{"src/Report.php", "Types();"}))

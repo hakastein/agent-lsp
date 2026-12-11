@@ -41,9 +41,10 @@ _Avoid_: проект, репозиторий, workspace
 
 **Тестовый код** (test code):
 В PHP — файлы корня, отнесённые к тестам по конфигурации PHPUnit корня (`phpunit.xml`, `phpunit.dist.xml` или
-`phpunit.xml.dist`: `<testsuite>` с `<directory>` и `<file>` за вычетом `<exclude>`), путям `autoload-dev` из
-`composer.json` корня или явным путям `Options.Tests` в `Open`; при пересечении явных путей (`Options.Tests` и
-`Options.Autoload`) решает самый длинный подходящий путь, и явное сильнее найденного.
+`phpunit.xml.dist`: `<testsuite>` с `<directory>` по `prefix`/`suffix`, по умолчанию `suffix="Test.php"`, и `<file>` за
+вычетом `<exclude>`), путям `autoload-dev` из `composer.json` корня или явным путям `Options.Tests` в `Open`; при
+пересечении явных путей (`Options.Tests` и `Options.Autoload`) решает самый длинный подходящий путь, и явное сильнее
+найденного.
 
 **Загружаемое объявление** (loaded declaration):
 В PHP — объявление класс-подобного в стабах или в файле корня, который для имени этого класса загружает автозагрузка

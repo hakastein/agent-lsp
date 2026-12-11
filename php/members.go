@@ -1,8 +1,10 @@
 package php
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 
@@ -63,10 +65,12 @@ type closureCtx struct {
 }
 
 type keyDecl struct {
-	facts int64
-	root  string
-	path  string
-	rels  []facts.Relation
+	facts  int64
+	root   string
+	path   string
+	name   string
+	sl, sc int
+	rels   []facts.Relation
 }
 
 // keyInfo is what the declarations of one key in the root and the stubs say about its hierarchy, modifiers and types.
@@ -134,7 +138,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	if info, seen := r.keys[key]; seen || r.err != nil {
 		return info
 	}
-	rows, err := r.ix.q.Query(`SELECT DISTINCT d.facts, f.root, f.path, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
+	rows, err := r.ix.q.Query(`SELECT DISTINCT d.facts, f.root, f.path, d.name, d.sl, d.sc, COALESCE(t.kind, ''), COALESCE(t.target, '')
 		FROM php2_decls d
 		JOIN php2_facts x ON x.id = d.facts JOIN php2_files f ON f.hash = x.hash
 		LEFT JOIN php2_relations t ON t.facts = d.facts AND t.sl = d.sl AND t.sc = d.sc AND t.key = d.key
@@ -142,6 +146,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	type declID struct {
 		facts      int64
 		root, path string
+		name       string
 		sl, sc     int
 	}
 	var order []declID
@@ -149,7 +154,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	r.fail(scanRows(rows, err, func() error {
 		var id declID
 		var kind, target string
-		if err := rows.Scan(&id.facts, &id.root, &id.path, &id.sl, &id.sc, &kind, &target); err != nil {
+		if err := rows.Scan(&id.facts, &id.root, &id.path, &id.name, &id.sl, &id.sc, &kind, &target); err != nil {
 			return err
 		}
 		if _, exists := byDecl[id]; !exists {
@@ -165,7 +170,7 @@ func (r *resolver) loadKey(key string) keyInfo {
 	if len(order) > 0 {
 		entries = make([]keyDecl, len(order))
 		for i, id := range order {
-			entries[i] = keyDecl{facts: id.facts, root: id.root, path: id.path, rels: byDecl[id]}
+			entries[i] = keyDecl{facts: id.facts, root: id.root, path: id.path, name: id.name, sl: id.sl, sc: id.sc, rels: byDecl[id]}
 		}
 	}
 	info := buildKeyInfo(entries)
@@ -295,29 +300,30 @@ func (r *resolver) viewInfo(isTest bool, key string, spec memberSpec) keyInfo {
 	defer delete(r.resolvingViews, ref)
 
 	all := r.loadKey(key)
-	if len(all.entries) == 0 {
+	if len(all.entries) <= 1 {
 		r.views[ref] = all
 		return all
 	}
 	var selected []keyDecl
 	if !isTest {
-		var nonTest, loaded []keyDecl
+		var nonTest []keyDecl
 		for _, e := range all.entries {
-			if e.root == r.ix.stubs {
+			if e.root == r.ix.stubs || !r.ix.load.test(e.path) {
 				nonTest = append(nonTest, e)
-				loaded = append(loaded, e)
-				continue
-			}
-			if r.ix.load.test(e.path) {
-				continue
-			}
-			nonTest = append(nonTest, e)
-			if r.ix.load.loads(e.path, key) {
-				loaded = append(loaded, e)
 			}
 		}
-		if len(loaded) > 0 {
-			selected = loaded
+		if len(nonTest) > 1 {
+			var loaded []keyDecl
+			for _, e := range nonTest {
+				if e.root == r.ix.stubs || r.ix.load.loads(e.path, key, func() string { return r.declFQN(key, e) }) {
+					loaded = append(loaded, e)
+				}
+			}
+			if len(loaded) > 0 {
+				selected = loaded
+			} else {
+				selected = nonTest
+			}
 		} else {
 			selected = nonTest
 		}
@@ -333,6 +339,70 @@ func (r *resolver) viewInfo(isTest bool, key string, spec memberSpec) keyInfo {
 	info := buildKeyInfo(selected)
 	r.views[ref] = info
 	return info
+}
+
+// declFQN returns the original-case fully qualified class name (without leading '\') of declaration e, reading the
+// enclosing namespace statement from e's file only when the class is namespaced.
+func (r *resolver) declFQN(classKey string, e keyDecl) string {
+	qualified := facts.Qualified(classKey)
+	i := strings.LastIndexByte(qualified, '\\')
+	if i < 0 {
+		return e.name
+	}
+	wantNS := qualified[:i]
+	rows, err := r.ix.q.Query(`SELECT sl, sc, el, ec FROM php2_namespaces
+		WHERE facts = ?1 AND (sl < ?2 OR (sl = ?2 AND sc < ?3)) ORDER BY sl DESC, sc DESC`,
+		e.facts, e.sl, e.sc)
+	type nsSpan struct{ sl, sc, el, ec int }
+	var spans []nsSpan
+	r.fail(scanRows(rows, err, func() error {
+		var s nsSpan
+		if err := rows.Scan(&s.sl, &s.sc, &s.el, &s.ec); err != nil {
+			return err
+		}
+		spans = append(spans, s)
+		return nil
+	}))
+	if len(spans) == 0 || r.err != nil {
+		return ""
+	}
+	src, err := os.ReadFile(r.ix.path(e.path))
+	if err != nil {
+		return ""
+	}
+	for _, s := range spans {
+		ns := strings.TrimSpace(sliceRange(src, s.sl, s.sc, s.el, s.ec))
+		if facts.Fold(ns) == wantNS {
+			return ns + `\` + e.name
+		}
+	}
+	return ""
+}
+
+func sliceRange(src []byte, sl, sc, el, ec int) string {
+	start := posOffset(src, sl, sc)
+	end := posOffset(src, el, ec)
+	if start < 0 || end < start || end > len(src) {
+		return ""
+	}
+	return string(src[start:end])
+}
+
+func posOffset(src []byte, line, col int) int {
+	if line < 1 || col < 1 {
+		return -1
+	}
+	cur := 1
+	off := 0
+	for cur < line {
+		idx := bytes.IndexByte(src[off:], '\n')
+		if idx < 0 {
+			return -1
+		}
+		off += idx + 1
+		cur++
+	}
+	return off + col - 1
 }
 
 // entryHasMember reports whether declaration e of class has the member spec directly, via its traits, or via its

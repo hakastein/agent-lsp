@@ -28,14 +28,20 @@ const (
 )
 
 type autoRule struct {
-	kind     autoKind
-	prefix   string
-	path     string // relative to root with '/'; "." means the root itself
-	excludes []*regexp.Regexp
+	kind   autoKind
+	prefix string
+	path   string // relative to root with '/'; "." means the root itself
+}
+
+type phpunitDirRule struct {
+	dir    string
+	prefix string
+	suffix string
 }
 
 type testSuiteRule struct {
-	includes []string
+	dirs     []phpunitDirRule
+	files    []string
 	excludes []string
 }
 
@@ -47,13 +53,16 @@ type loading struct {
 	phpunitSuites    []testSuiteRule
 	autoloadDev      []string
 	autoload         []autoRule
+	excludes         []*regexp.Regexp // merged exclude-from-classmap of root and all vendor packages
+	authoritative    bool             // config.classmap-authoritative
 }
 
 type composerConfig struct {
-	vendorDir   string
-	autoload    []autoRule
-	autoloadDev []string
-	optimized   bool
+	vendorDir     string
+	autoload      []autoRule
+	autoloadDev   []string
+	excludes      []*regexp.Regexp
+	authoritative bool
 }
 
 // test reports whether path (relative to the root with '/') is test code. Explicit Options.Tests and Options.Autoload
@@ -77,7 +86,7 @@ func (l loading) test(p string) bool {
 		return bestTest
 	}
 	for _, s := range l.phpunitSuites {
-		if !matchAnyPrefix(p, s.includes) {
+		if !s.matches(p) {
 			continue
 		}
 		if matchAnyPrefix(p, s.excludes) {
@@ -88,63 +97,145 @@ func (l loading) test(p string) bool {
 	return matchAnyPrefix(p, l.autoloadDev)
 }
 
-// loads reports whether a Composer autoload rule (root or vendor installed.json) or explicit Options.Autoload loads
-// classKey from path (relative to the root with '/').
-func (l loading) loads(p, classKey string) bool {
-	for _, r := range l.autoload {
-		if r.matches(p, classKey) {
+func (s testSuiteRule) matches(p string) bool {
+	for _, f := range s.files {
+		if p == f {
+			return true
+		}
+	}
+	for _, d := range s.dirs {
+		rel, ok := relUnderDir(p, d.dir)
+		if !ok {
+			continue
+		}
+		base := path.Base(rel)
+		if strings.HasPrefix(base, d.prefix) && strings.HasSuffix(base, d.suffix) {
 			return true
 		}
 	}
 	return false
 }
 
-func (r autoRule) matches(p, classKey string) bool {
-	for _, re := range r.excludes {
+func (l loading) isExcluded(p string) bool {
+	for _, re := range l.excludes {
 		if re.MatchString(p) {
-			return false
+			return true
 		}
 	}
-	switch r.kind {
-	case autoExplicit, autoClassmap:
-		return matchPrefix(p, r.path)
-	case autoFiles:
-		return p == r.path
-	case autoPSR4:
-		rel, ok := relUnderDir(p, r.path)
-		if !ok || !strings.HasSuffix(rel, ".php") {
-			return false
+	return false
+}
+
+// loads reports whether a Composer autoload rule (root or vendor installed.json) or explicit Options.Autoload loads
+// the class from path (relative to the root with '/'). fqn is called lazily when a PSR-4 or PSR-0 rule needs the
+// original-case fully qualified class name (without leading '\') for case-sensitive path comparison.
+func (l loading) loads(p, classKey string, fqn func() string) bool {
+	excluded := false
+	excludedChecked := false
+	checkExcluded := func() bool {
+		if !excludedChecked {
+			excluded = l.isExcluded(p)
+			excludedChecked = true
 		}
-		qualified := facts.Qualified(classKey)
-		foldedPrefix := facts.Fold(r.prefix)
-		if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
-			return false
+		return excluded
+	}
+	var resolvedFQN string
+	fqnResolved := false
+	getFQN := func() string {
+		if !fqnResolved {
+			resolvedFQN = fqn()
+			fqnResolved = true
 		}
-		rest := strings.TrimPrefix(qualified, foldedPrefix)
-		expected := strings.ReplaceAll(rest, `\`, "/") + ".php"
-		return facts.Fold(rel) == expected
-	case autoPSR0:
-		rel, ok := relUnderDir(p, r.path)
-		if !ok || !strings.HasSuffix(rel, ".php") {
-			return false
+		return resolvedFQN
+	}
+	for _, r := range l.autoload {
+		switch r.kind {
+		case autoExplicit:
+			if matchPrefix(p, r.path) {
+				return true
+			}
+		case autoFiles:
+			if p == r.path {
+				return true
+			}
+		case autoClassmap:
+			if matchPrefix(p, r.path) && !checkExcluded() {
+				return true
+			}
+		case autoPSR4:
+			if r.matchesPSR4(p, classKey, getFQN) && (!l.authoritative || !checkExcluded()) {
+				return true
+			}
+		case autoPSR0:
+			if r.matchesPSR0(p, classKey, getFQN) && (!l.authoritative || !checkExcluded()) {
+				return true
+			}
 		}
-		qualified := facts.Qualified(classKey)
-		foldedPrefix := facts.Fold(r.prefix)
-		if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
-			return false
-		}
-		var expected string
-		if i := strings.LastIndexByte(qualified, '\\'); i >= 0 {
-			ns := strings.ReplaceAll(qualified[:i], `\`, "/")
-			short := strings.ReplaceAll(qualified[i+1:], "_", "/")
-			expected = ns + "/" + short + ".php"
-		} else {
-			expected = strings.ReplaceAll(qualified, "_", "/") + ".php"
-		}
-		return facts.Fold(rel) == expected
-	default:
+	}
+	return false
+}
+
+func (r autoRule) matchesPSR4(p, classKey string, getFQN func() string) bool {
+	rel, ok := relUnderDir(p, r.path)
+	if !ok || !strings.HasSuffix(rel, ".php") {
 		return false
 	}
+	qualified := facts.Qualified(classKey)
+	foldedPrefix := facts.Fold(r.prefix)
+	if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
+		return false
+	}
+	foldedExpected := strings.ReplaceAll(strings.TrimPrefix(qualified, foldedPrefix), `\`, "/") + ".php"
+	if facts.Fold(rel) != foldedExpected {
+		return false
+	}
+	fqn := getFQN()
+	if fqn == "" {
+		return false
+	}
+	if r.prefix != "" && !strings.HasPrefix(fqn, r.prefix) {
+		return false
+	}
+	expected := strings.ReplaceAll(strings.TrimPrefix(fqn, r.prefix), `\`, "/") + ".php"
+	return rel == expected
+}
+
+func (r autoRule) matchesPSR0(p, classKey string, getFQN func() string) bool {
+	rel, ok := relUnderDir(p, r.path)
+	if !ok || !strings.HasSuffix(rel, ".php") {
+		return false
+	}
+	qualified := facts.Qualified(classKey)
+	foldedPrefix := facts.Fold(r.prefix)
+	if foldedPrefix != "" && !strings.HasPrefix(qualified, foldedPrefix) {
+		return false
+	}
+	var foldedExpected string
+	if i := strings.LastIndexByte(qualified, '\\'); i >= 0 {
+		ns := strings.ReplaceAll(qualified[:i], `\`, "/")
+		short := strings.ReplaceAll(qualified[i+1:], "_", "/")
+		foldedExpected = ns + "/" + short + ".php"
+	} else {
+		foldedExpected = strings.ReplaceAll(qualified, "_", "/") + ".php"
+	}
+	if facts.Fold(rel) != foldedExpected {
+		return false
+	}
+	fqn := getFQN()
+	if fqn == "" {
+		return false
+	}
+	if r.prefix != "" && !strings.HasPrefix(fqn, r.prefix) {
+		return false
+	}
+	var expected string
+	if i := strings.LastIndexByte(fqn, '\\'); i >= 0 {
+		ns := strings.ReplaceAll(fqn[:i], `\`, "/")
+		short := strings.ReplaceAll(fqn[i+1:], "_", "/")
+		expected = ns + "/" + short + ".php"
+	} else {
+		expected = strings.ReplaceAll(fqn, "_", "/") + ".php"
+	}
+	return rel == expected
 }
 
 func matchPrefix(p, dir string) bool {
@@ -194,7 +285,7 @@ func normalizeOptionDirs(kind string, raw []string) ([]string, error) {
 // buildLoading assembles the root's loading rules from composer.json, vendor installed.json files, PHPUnit
 // configuration, and explicit Options.Autoload / Options.Tests.
 func buildLoading(root string, cfg composerConfig, vendors, explicitAutoload, explicitTests []string) (loading, error) {
-	vendorRules, err := readInstalled(root, vendors, cfg.optimized)
+	vendorRules, vendorExcludes, err := readInstalled(root, vendors)
 	if err != nil {
 		return loading{}, err
 	}
@@ -208,17 +299,22 @@ func buildLoading(root string, cfg composerConfig, vendors, explicitAutoload, ex
 	for _, dir := range explicitAutoload {
 		autoload = append(autoload, autoRule{kind: autoExplicit, path: dir})
 	}
+	excludes := make([]*regexp.Regexp, 0, len(cfg.excludes)+len(vendorExcludes))
+	excludes = append(excludes, cfg.excludes...)
+	excludes = append(excludes, vendorExcludes...)
 	return loading{
 		explicitTests:    explicitTests,
 		explicitAutoload: explicitAutoload,
 		phpunitSuites:    suites,
 		autoloadDev:      cfg.autoloadDev,
 		autoload:         autoload,
+		excludes:         excludes,
+		authoritative:    cfg.authoritative,
 	}, nil
 }
 
-// readComposer reads config.vendor-dir, config.optimize-autoloader, config.classmap-authoritative, autoload and
-// autoload-dev from root/composer.json. Without composer.json it defaults vendor-dir to "vendor" and returns no rules.
+// readComposer reads config.vendor-dir, config.classmap-authoritative, autoload and autoload-dev from
+// root/composer.json. Without composer.json it defaults vendor-dir to "vendor" and returns no rules.
 func readComposer(root string) (composerConfig, error) {
 	p := filepath.Join(root, "composer.json")
 	data, err := os.ReadFile(p)
@@ -248,27 +344,21 @@ func readComposer(root string) (composerConfig, error) {
 			}
 			out.vendorDir = normalizeVendorDir(dir)
 		}
-		if rawOpt, ok := cfg["optimize-autoloader"]; ok {
-			var b bool
-			if err := json.Unmarshal(rawOpt, &b); err != nil {
-				return composerConfig{}, fmt.Errorf("php: %s: config.optimize-autoloader: %w", p, err)
-			}
-			out.optimized = out.optimized || b
-		}
 		if rawAuth, ok := cfg["classmap-authoritative"]; ok {
 			var b bool
 			if err := json.Unmarshal(rawAuth, &b); err != nil {
 				return composerConfig{}, fmt.Errorf("php: %s: config.classmap-authoritative: %w", p, err)
 			}
-			out.optimized = out.optimized || b
+			out.authoritative = b
 		}
 	}
 	if rawAuto, ok := doc["autoload"]; ok {
-		rules, err := parseAutoload(p, "autoload", "", rawAuto, out.optimized)
+		rules, excludes, err := parseAutoload(p, "autoload", "", rawAuto)
 		if err != nil {
 			return composerConfig{}, err
 		}
 		out.autoload = rules
+		out.excludes = excludes
 	}
 	if rawDev, ok := doc["autoload-dev"]; ok {
 		paths, err := parseAutoloadDev(p, rawDev)
@@ -339,29 +429,25 @@ func decodeJSONStringOrList(file, field string, raw json.RawMessage) ([]string, 
 	return decodeJSONStringList(file, field, trimmed)
 }
 
-func parseAutoload(file, field, base string, raw json.RawMessage, optimized bool) ([]autoRule, error) {
+func parseAutoload(file, field, base string, raw json.RawMessage) ([]autoRule, []*regexp.Regexp, error) {
 	obj, err := decodeJSONObject(file, field, raw)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(obj) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var excludes []*regexp.Regexp
 	if rawExcl, ok := obj["exclude-from-classmap"]; ok {
 		pats, err := decodeJSONStringList(file, field+".exclude-from-classmap", rawExcl)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, pat := range pats {
 			if re := compileExcludePattern(base, pat); re != nil {
 				excludes = append(excludes, re)
 			}
 		}
-	}
-	var psrExcludes []*regexp.Regexp
-	if optimized {
-		psrExcludes = excludes
 	}
 	var rules []autoRule
 	for _, spec := range []struct {
@@ -377,20 +463,19 @@ func parseAutoload(file, field, base string, raw json.RawMessage, optimized bool
 		}
 		m, err := decodeJSONObject(file, field+"."+spec.key, rawMap)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for prefix, rawPaths := range m {
 			paths, err := decodeJSONStringOrList(file, field+"."+spec.key, rawPaths)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			for _, rel := range paths {
 				if p, ok := resolveRelPath(base, rel); ok {
 					rules = append(rules, autoRule{
-						kind:     spec.kind,
-						prefix:   prefix,
-						path:     p,
-						excludes: psrExcludes,
+						kind:   spec.kind,
+						prefix: prefix,
+						path:   p,
 					})
 				}
 			}
@@ -399,14 +484,13 @@ func parseAutoload(file, field, base string, raw json.RawMessage, optimized bool
 	if rawCM, ok := obj["classmap"]; ok {
 		paths, err := decodeJSONStringList(file, field+".classmap", rawCM)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, rel := range paths {
 			if p, ok := resolveRelPath(base, rel); ok {
 				rules = append(rules, autoRule{
-					kind:     autoClassmap,
-					path:     p,
-					excludes: excludes,
+					kind: autoClassmap,
+					path: p,
 				})
 			}
 		}
@@ -414,7 +498,7 @@ func parseAutoload(file, field, base string, raw json.RawMessage, optimized bool
 	if rawFiles, ok := obj["files"]; ok {
 		paths, err := decodeJSONStringList(file, field+".files", rawFiles)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, rel := range paths {
 			if p, ok := resolveRelPath(base, rel); ok {
@@ -425,11 +509,11 @@ func parseAutoload(file, field, base string, raw json.RawMessage, optimized bool
 			}
 		}
 	}
-	return rules, nil
+	return rules, excludes, nil
 }
 
 func parseAutoloadDev(file string, raw json.RawMessage) ([]string, error) {
-	rules, err := parseAutoload(file, "autoload-dev", "", raw, false)
+	rules, _, err := parseAutoload(file, "autoload-dev", "", raw)
 	if err != nil {
 		return nil, err
 	}
@@ -487,14 +571,11 @@ func compileExcludePattern(base, raw string) *regexp.Regexp {
 	var b strings.Builder
 	b.WriteByte('^')
 	for i := 0; i < len(pat); {
-		if strings.HasPrefix(pat[i:], "**/") {
-			b.WriteString(`(?:.*/)?`)
-			i += 3
-		} else if strings.HasPrefix(pat[i:], "**") {
-			b.WriteString(`.*`)
+		if strings.HasPrefix(pat[i:], "**") {
+			b.WriteString(`.+?`)
 			i += 2
 		} else if pat[i] == '*' {
-			b.WriteString(`[^/]*`)
+			b.WriteString(`[^/]+?`)
 			i++
 		} else {
 			b.WriteString(regexp.QuoteMeta(pat[i : i+1]))
@@ -509,15 +590,17 @@ func compileExcludePattern(base, raw string) *regexp.Regexp {
 	return regexp.MustCompile(b.String())
 }
 
-// readInstalled reads autoload rules of installed packages from <vendor>/composer/installed.json for each vendor
-// directory of the root. Supports both Composer 2 ({"packages": [...]}) and Composer 1 ([...]).
-func readInstalled(root string, vendors []string, optimized bool) ([]autoRule, error) {
+// readInstalled reads autoload rules and exclude-from-classmap patterns of installed packages from
+// <vendor>/composer/installed.json for each vendor directory of the root. Supports both Composer 2
+// ({"packages": [...]}) and Composer 1 ([...]).
+func readInstalled(root string, vendors []string) ([]autoRule, []*regexp.Regexp, error) {
 	type installedPkg struct {
 		Name        string          `json:"name"`
 		InstallPath string          `json:"install-path"`
 		Autoload    json.RawMessage `json:"autoload"`
 	}
 	var all []autoRule
+	var allExcludes []*regexp.Regexp
 	for _, v := range vendors {
 		p := filepath.Join(root, filepath.FromSlash(v), "composer", "installed.json")
 		data, err := os.ReadFile(p)
@@ -525,29 +608,30 @@ func readInstalled(root string, vendors []string, optimized bool) ([]autoRule, e
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		trimmed := bytes.TrimSpace(data)
 		var pkgs []installedPkg
 		switch {
 		case len(trimmed) > 0 && trimmed[0] == '[':
 			if err := json.Unmarshal(trimmed, &pkgs); err != nil {
-				return nil, fmt.Errorf("php: %s: %w", p, err)
+				return nil, nil, fmt.Errorf("php: %s: %w", p, err)
 			}
 		case len(trimmed) > 0 && trimmed[0] == '{':
 			var doc struct {
 				Packages []installedPkg `json:"packages"`
 			}
 			if err := json.Unmarshal(trimmed, &doc); err != nil {
-				return nil, fmt.Errorf("php: %s: %w", p, err)
+				return nil, nil, fmt.Errorf("php: %s: %w", p, err)
 			}
 			pkgs = doc.Packages
 		default:
-			return nil, fmt.Errorf("php: %s: expected a JSON object or array", p)
+			return nil, nil, fmt.Errorf("php: %s: expected a JSON object or array", p)
 		}
 		composerDir := path.Join(v, "composer")
 		for _, pkg := range pkgs {
-			if len(pkg.Autoload) == 0 {
+			rawAuto := bytes.TrimSpace(pkg.Autoload)
+			if len(rawAuto) == 0 || bytes.Equal(rawAuto, []byte("null")) {
 				continue
 			}
 			var pkgDir string
@@ -560,14 +644,15 @@ func readInstalled(root string, vendors []string, optimized bool) ([]autoRule, e
 			if !ok {
 				continue
 			}
-			rules, err := parseAutoload(p, "autoload", pkgDir, pkg.Autoload, optimized)
+			rules, excludes, err := parseAutoload(p, "autoload", pkgDir, rawAuto)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			all = append(all, rules...)
+			allExcludes = append(allExcludes, excludes...)
 		}
 	}
-	return all, nil
+	return all, allExcludes, nil
 }
 
 type phpunitConfigXML struct {
@@ -580,15 +665,22 @@ type phpunitSuitesXML struct {
 	Suites []phpunitSuiteXML `xml:"testsuite"`
 }
 
+type phpunitDirXML struct {
+	Prefix string  `xml:"prefix,attr"`
+	Suffix *string `xml:"suffix,attr"`
+	Path   string  `xml:",chardata"`
+}
+
 type phpunitSuiteXML struct {
-	Dirs     []string          `xml:"directory"`
+	Dirs     []phpunitDirXML   `xml:"directory"`
 	Files    []string          `xml:"file"`
 	Excludes []string          `xml:"exclude"`
 	Nested   []phpunitSuiteXML `xml:"testsuite"`
 }
 
-// readPHPUnit reads testsuite directories, files and excludes from the first PHPUnit configuration file found in
-// root, in PHPUnit's own precedence order: phpunit.xml, phpunit.dist.xml, phpunit.xml.dist.
+// readPHPUnit reads testsuite directories (with prefix/suffix; default suffix is "Test.php"), files and excludes from
+// the first PHPUnit configuration file found in root, in PHPUnit's own precedence order: phpunit.xml,
+// phpunit.dist.xml, phpunit.xml.dist.
 func readPHPUnit(root string) ([]testSuiteRule, error) {
 	var p string
 	var data []byte
@@ -616,15 +708,21 @@ func readPHPUnit(root string) ([]testSuiteRule, error) {
 	collect = func(s phpunitSuiteXML) {
 		var rule testSuiteRule
 		for _, d := range s.Dirs {
-			rule.includes = append(rule.includes, expandPHPUnitPath(root, d, true)...)
+			suffix := "Test.php"
+			if d.Suffix != nil {
+				suffix = *d.Suffix
+			}
+			for _, dir := range expandPHPUnitPath(root, d.Path, true) {
+				rule.dirs = append(rule.dirs, phpunitDirRule{dir: dir, prefix: d.Prefix, suffix: suffix})
+			}
 		}
 		for _, f := range s.Files {
-			rule.includes = append(rule.includes, expandPHPUnitPath(root, f, false)...)
+			rule.files = append(rule.files, expandPHPUnitPath(root, f, false)...)
 		}
 		for _, e := range s.Excludes {
 			rule.excludes = append(rule.excludes, expandPHPUnitPath(root, e, true)...)
 		}
-		if len(rule.includes) > 0 {
+		if len(rule.dirs) > 0 || len(rule.files) > 0 {
 			suites = append(suites, rule)
 		}
 		for _, sub := range s.Nested {
