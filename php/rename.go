@@ -23,18 +23,18 @@ import (
 // file's php2_files row in that transaction still matches the content hash recorded at Open; fresh disk reads for
 // variable, parameter and promoted-parameter renames are verified against that hash too. For a class-like member,
 // Dynamic holds direct accesses in root code with the same kind and name that resolve to no symbol (for a private
-// member, only inside its declaring class-like, traits it uses, classes using its trait, or closures with unknown
-// class scope); with opts.Dynamic, Edits rename them too
-// and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
-// methods (`__*`), invalid or reserved names (including global `__autoload` and any `assert` for functions), renaming a
-// function to `readonly` when it has a bare `use function` import (including a single-segment group `use` item) or, for
-// a namespaced function, an unqualified call, class imports that serve as a namespace prefix of a qualified name, top-level variables, superglobals, `$this`, `$http_response_header` (as source or target),
-// variables or parameters named in a `compact()` literal, variables bound with `global` or in dynamic scopes (`$$`,
-// `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`, dynamic
-// `compact`), files changed since Open (on disk or in the shared cache), members whose family or conflict check hits a
-// class-like with several declarations of differing hierarchy, and name conflicts, each with the conflicting or
-// external location; renaming a namespace returns agentlsp.ErrNotSupported. Its answer to a place where no symbol,
-// variable or parameter is and its errors on a position are those of Definition.
+// member, only inside its declaring class-like, traits it uses, classes using its trait, or closures with unknown class
+// scope); with opts.Dynamic, Edits rename them too and their files enter Sums. It refuses declarations or uses in
+// vendor code, the PHP stubs or outside the root, magic methods (`__*`), invalid or reserved names (including global
+// `__autoload` and any `assert` for functions), renaming a function to `readonly` when it has a bare `use function`
+// import (including a single-segment group `use` item) or, for a namespaced function, an unqualified call, class
+// imports that serve as a namespace prefix of a qualified name, top-level variables, superglobals, `$this`,
+// `$http_response_header` (as source or target), variables or parameters named in a `compact()` literal, variables
+// bound with `global` or in dynamic scopes (`$$`, `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`,
+// 1-arg `parse_str`/`mb_parse_str`, dynamic `compact`), files changed since Open (on disk or in the shared cache),
+// members whose family or conflict check hits a class-like with several declarations of differing hierarchy, and name
+// conflicts, each with the conflicting or external location; renaming a namespace returns agentlsp.ErrNotSupported. Its
+// answer to a place where no symbol, variable or parameter is and its errors on a position are those of Definition.
 func (ix *Index) Rename(pos agentlsp.Position, name string, opts agentlsp.RenameOptions) (agentlsp.Renaming, error) {
 	rel, err := ix.place(pos)
 	if err != nil {

@@ -231,8 +231,8 @@ from the repository top down to `root`.
 - `Index.Origin(path)` is the `Origin` of the file at the absolute path by the rule of the `Origin` of a declaration
   (`"module"` for a path outside the root and the stubs), for the locations of `References` too. The file need not exist.
 - `Rename` returns the edits that rename a named symbol (class, interface, trait, enum, function, constant, method,
-  property, class constant or enum case) across every resolved place under the root, narrowed to the replaced name
-  (the final segment of qualified names, `use`, `define`, callbacks and known string-name calls: `defined`, `constant`,
+  property, class constant or enum case) across every resolved place under the root, narrowed to the replaced name (the
+  final segment of qualified names, `use`, `define`, callbacks and known string-name calls: `defined`, `constant`,
   `class_exists`, `interface_exists`, `trait_exists`, `enum_exists`, `function_exists`, `is_a`, `is_subclass_of`,
   `method_exists`, `property_exists`, `class_alias`, `get_parent_class`, `get_class_methods`, `get_class_vars`,
   `class_implements`, `class_parents`, `class_uses`); places reached through an explicit `use ... as` alias keep the
@@ -240,27 +240,27 @@ from the repository top down to `root`.
   their override/implementation hierarchy; private members stay local to their declaring class-like. Promoted
   constructor parameters also rename their parameter variable inside the constructor body and matching named arguments
   on resolved constructor calls and attributes (`#[Attr(…)]`). Trait aliases (`foo as bar`) rename `foo` in the
-  adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. For a
-  class-like member, `Dynamic` lists direct member accesses in root code with the same kind and name (ASCII
-  case-insensitively for methods, case-sensitively for properties and class constants) that resolve to no symbol
-  (unknown receiver, supertype without the member, `__call`, undeclared class; for private members, only inside the
-  declaring class-like, traits it uses, classes using its trait, or closures with unknown class scope). Callbacks,
-  string-name calls, PHPDoc, trait adaptations and vendor code are not included. With `RenameOptions.Dynamic`, `Edits`
-  rename the places of `Dynamic` too; name conflicts at unknown receivers cannot be checked. `Sums` holds, by
-  `Edit.File`, the SHA-256 of each edited file's content at `Open` (`nil` when `Edits` is empty; files of renamed
-  `Dynamic` accesses enter `Sums` only with `RenameOptions.Dynamic`); every edit of a file is computed from that
-  content. `Rename` runs all index reads in one read-only transaction and verifies that each edited file's root-map
-  row in that transaction still matches the hash recorded at `Open`, and checks fresh disk reads (variables,
-  parameters, promoted parameters) against that same hash. `Rename` writes nothing; edits and `Dynamic` come in file,
-  line and column order without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or
-  outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names (for functions:
-  keywords other than `readonly`, `assert` in any namespace, and `__autoload` in the global namespace), renaming a
-  function to `readonly` when it has a bare `use function` import (including a single-segment group `use` item) or, for
-  a namespaced function, an unqualified call, class imports that serve as a namespace prefix of a qualified name, `$this`, superglobals, `$http_response_header` (as source or target), variables or parameters named
-  in a `compact()` literal, dynamic scopes, files changed since `Open` on disk or in the shared cache (`file changed
-  since Open`, naming the file), members whose family or conflict check hits a class-like with several declarations of
-  differing hierarchy (naming every declaration location), and name conflicts, each with the location; renaming a
-  namespace fails with `agentlsp.ErrNotSupported`.
+  adaptation without touching `bar`, while renaming on `bar` or a call through `bar` renames the alias. For a class-like
+  member, `Dynamic` lists direct member accesses in root code with the same kind and name (ASCII case-insensitively for
+  methods, case-sensitively for properties and class constants) that resolve to no symbol (unknown receiver, supertype
+  without the member, `__call`, undeclared class; for private members, only inside the declaring class-like, traits it
+  uses, classes using its trait, or closures with unknown class scope). Callbacks, string-name calls, PHPDoc, trait
+  adaptations and vendor code are not included. With `RenameOptions.Dynamic`, `Edits` rename the places of `Dynamic`
+  too; name conflicts at unknown receivers cannot be checked. `Sums` holds, by `Edit.File`, the SHA-256 of each edited
+  file's content at `Open` (`nil` when `Edits` is empty; files of renamed `Dynamic` accesses enter `Sums` only with
+  `RenameOptions.Dynamic`); every edit of a file is computed from that content. `Rename` runs all index reads in one
+  read-only transaction and verifies that each edited file's root-map row in that transaction still matches the hash
+  recorded at `Open`, and checks fresh disk reads (variables, parameters, promoted parameters) against that same hash.
+  `Rename` writes nothing; edits and `Dynamic` come in file, line and column order without duplicates. It refuses
+  declarations or uses in vendor code, in the PHP stubs or outside the root (naming the origin in the error), magic
+  methods (`__*`), invalid or reserved names (for functions: keywords other than `readonly`, `assert` in any namespace,
+  and `__autoload` in the global namespace), renaming a function to `readonly` when it has a bare `use function` import
+  (including a single-segment group `use` item) or, for a namespaced function, an unqualified call, class imports that
+  serve as a namespace prefix of a qualified name, `$this`, superglobals, `$http_response_header` (as source or target),
+  variables or parameters named in a `compact()` literal, dynamic scopes, files changed since `Open` on disk or in the
+  shared cache (`file changed since Open`, naming the file), members whose family or conflict check hits a class-like
+  with several declarations of differing hierarchy (naming every declaration location), and name conflicts, each with
+  the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:
