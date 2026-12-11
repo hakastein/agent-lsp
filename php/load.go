@@ -314,11 +314,12 @@ func readComposer(root string) (composerConfig, error) {
 		out.excludes = excludes
 	}
 	if rawDev, ok := doc["autoload-dev"]; ok {
-		paths, err := parseAutoloadDev(p, rawDev)
+		paths, excludes, err := parseAutoloadDev(p, rawDev)
 		if err != nil {
 			return composerConfig{}, err
 		}
 		out.autoloadDev = paths
+		out.excludes = append(out.excludes, excludes...)
 	}
 	return out, nil
 }
@@ -465,10 +466,12 @@ func parseAutoload(file, field, base string, raw json.RawMessage) ([]autoRule, [
 	return rules, excludes, nil
 }
 
-func parseAutoloadDev(file string, raw json.RawMessage) ([]string, error) {
-	rules, _, err := parseAutoload(file, "autoload-dev", "", raw)
+// parseAutoloadDev returns the directories of autoload-dev rules and its exclude-from-classmap patterns, which Composer
+// applies in its default (dev) mode.
+func parseAutoloadDev(file string, raw json.RawMessage) ([]string, []*regexp.Regexp, error) {
+	rules, excludes, err := parseAutoload(file, "autoload-dev", "", raw)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var paths []string
 	for _, r := range rules {
@@ -476,7 +479,7 @@ func parseAutoloadDev(file string, raw json.RawMessage) ([]string, error) {
 			paths = append(paths, r.path)
 		}
 	}
-	return paths, nil
+	return paths, excludes, nil
 }
 
 // resolveRelPath resolves rel (from a Composer or PHPUnit file) relative to base (relative to root, with '/').
@@ -521,6 +524,31 @@ func compileExcludePattern(base, raw string) *regexp.Regexp {
 		pat = base + "/" + pat
 	}
 	dirOnly := strings.HasSuffix(pat, "/")
+	// Composer resolves the literal directory part before the first wildcard with realpath, so `..` and `.` segments
+	// there are cleaned; a pattern escaping the root matches nothing under it.
+	head, tail := pat, ""
+	if i := strings.IndexByte(pat, '*'); i >= 0 {
+		k := strings.LastIndexByte(pat[:i], '/')
+		head, tail = pat[:k+1], pat[k+1:]
+	}
+	if head != "" {
+		clean := path.Clean(head)
+		if clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil
+		}
+		if clean == "." {
+			clean = ""
+		} else if strings.HasSuffix(head, "/") || tail != "" {
+			clean += "/"
+		}
+		pat = clean + tail
+		if dirOnly && !strings.HasSuffix(pat, "/") {
+			pat += "/"
+		}
+	}
+	if pat == "" {
+		return nil
+	}
 	var b strings.Builder
 	b.WriteByte('^')
 	for i := 0; i < len(pat); {

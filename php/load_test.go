@@ -312,6 +312,86 @@ class PkgUse { public function v(): int { return \Acme\Pkg::V; } }
 		assert.Empty(t, shownDefinition(t, ix, root, place{"src/PkgUse.php", "V;"}))
 	})
 
+	t.Run("autoload-dev exclude-from-classmap applies in dev mode", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "autoload": {
+    "psr-4": {"App\\": "src/"}
+  },
+  "autoload-dev": {
+    "exclude-from-classmap": ["vendor/acme/lib/extra/"]
+  }
+}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "composer", "installed.json"), []byte(`{
+  "packages": [
+    {
+      "name": "acme/lib",
+      "install-path": "../acme/lib",
+      "autoload": {
+        "classmap": ["extra/"]
+      }
+    }
+  ]
+}`), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "vendor", "acme", "lib", "extra"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "acme", "lib", "extra", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class PkgBase {}
+class Pkg extends PkgBase { public const V = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "copies", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class Pkg { public const V = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "PkgUse.php"), []byte(`<?php
+namespace App;
+class PkgUse { public function v(): int { return \Acme\Pkg::V; } }
+`), 0o644))
+		ix, _ := open(t, root)
+		// vendor/acme/lib/extra/Pkg.php is excluded by autoload-dev exclude-from-classmap -> both copies unloaded -> empty.
+		assert.Empty(t, shownDefinition(t, ix, root, place{"src/PkgUse.php", "V;"}))
+	})
+
+	t.Run("package exclude-from-classmap with .. resolves from the install path", func(t *testing.T) {
+		cache(t)
+		root := newRoot(t, "loading")
+		require.NoError(t, os.WriteFile(filepath.Join(root, "composer.json"), []byte(`{
+  "autoload": {
+    "psr-4": {"App\\": "src/"}
+  }
+}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "composer", "installed.json"), []byte(`{
+  "packages": [
+    {
+      "name": "acme/lib",
+      "install-path": "../acme/lib",
+      "autoload": {
+        "classmap": ["extra/"],
+        "exclude-from-classmap": ["../lib/extra/"]
+      }
+    }
+  ]
+}`), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "vendor", "acme", "lib", "extra"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "vendor", "acme", "lib", "extra", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class PkgBase {}
+class Pkg extends PkgBase { public const V = 1; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "copies", "Pkg.php"), []byte(`<?php
+namespace Acme;
+class Pkg { public const V = 2; }
+`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "src", "PkgUse.php"), []byte(`<?php
+namespace App;
+class PkgUse { public function v(): int { return \Acme\Pkg::V; } }
+`), 0o644))
+		ix, _ := open(t, root)
+		// vendor/acme/lib/extra/Pkg.php is excluded by the package's ../lib/extra/ -> both copies unloaded -> empty.
+		assert.Empty(t, shownDefinition(t, ix, root, place{"src/PkgUse.php", "V;"}))
+	})
+
 	t.Run("PSR-4 path comparison is case-sensitive against declared namespace and class name", func(t *testing.T) {
 		cache(t)
 		root := newRoot(t, "loading")

@@ -118,9 +118,10 @@ status: accepted
   - `psr-0` — префикс не срезается, в namespace `\` → `/`, в коротком имени класса `_` → `/`, плюс `.php`, с учётом
     регистра;
   - `classmap`, `files` и явный `Options.Autoload` — любой класс под указанным путём (для `files` — в указанном файле).
-  Исключения `exclude-from-classmap` корня и всех пакетов vendor сливаются и действуют на весь `classmap` всегда, а на
-  `psr-4` и `psr-0` — только когда в `composer.json` корня `config.classmap-authoritative` равно `true`; шаблоны
-  сопоставляются как в Composer (`**` → `.+?`, `*` → `[^/]+?`).
+  Исключения `exclude-from-classmap` корня (из `autoload` и `autoload-dev`) и всех пакетов vendor сливаются и действуют
+  на весь `classmap` всегда, а на `psr-4` и `psr-0` — только когда в `composer.json` корня
+  `config.classmap-authoritative` равно `true`; шаблоны сопоставляются как в Composer (`**` → `.+?`, `*` → `[^/]+?`, `.`
+  и `..` в части пути до первой маски — от каталога своего `composer.json` или установки пакета).
 - Отсутствующий `composer.json`, `installed.json` или конфиг PHPUnit означает отсутствие правил из этого источника;
   невалидный файл (битый JSON/XML, нестроковый путь) завершает `Open` ошибкой с путём.
 
