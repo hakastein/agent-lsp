@@ -27,7 +27,9 @@ func TestPseudoTypeOverride(t *testing.T) {
 	gaugeMeasure := place{pseudoModel, "measure(): void"}
 	holderHold := place{pseudoModel, "hold(): void"}
 	markerMark := place{pseudoModel, "mark(): void"}
+	nsNumericClass := place{pseudoNsDeclared, "Numeric\n"}
 	nsNumericValue := place{pseudoNsDeclared, "value(): void"}
+	nsCbFn := place{pseudoNsDeclared, "cbfn(): void"}
 	nsAbsentPing := place{pseudoNsAbsent, "ping(): void"}
 	cbFn := place{pseudoGlobal, "pseudo_cb_fn(): void"}
 
@@ -51,6 +53,7 @@ func TestPseudoTypeOverride(t *testing.T) {
 			{"builtin int never overridden", place{pseudoImports, "hold(/*int*/)"}, nil},
 			{"builtin mixed never overridden", place{pseudoImports, "hold(/*mixed*/)"}, nil},
 			{"namespace class Numeric without use", place{pseudoNsDeclared, "value();"}, []place{nsNumericValue}},
+			{"callback with declared namespace Scalar", place{pseudoNsDeclared, `Pseudo\WithClass\cbfn')`}, []place{nsCbFn}},
 			{"absent namespace Numeric stays pseudo-type in union", place{pseudoNsAbsent, "ping();"}, []place{nsAbsentPing}},
 			{"global class Numeric without use stays pseudo-type", place{pseudoGlobal, "globalVal();"}, nil},
 		}
@@ -85,10 +88,24 @@ func TestPseudoTypeOverride(t *testing.T) {
 				},
 			},
 			{
+				"namespace class Numeric through @var numeric",
+				nsNumericClass,
+				[]place{
+					{pseudoNsDeclared, "numeric $n"},
+				},
+			},
+			{
 				"callback with imported Scalar vs plain scalar",
 				cbFn,
 				[]place{
 					{pseudoImports, "pseudo_cb_fn')"},
+				},
+			},
+			{
+				"callback with declared namespace Scalar",
+				nsCbFn,
+				[]place{
+					{pseudoNsDeclared, `Pseudo\WithClass\cbfn')`},
 				},
 			},
 		}
@@ -123,6 +140,24 @@ func TestPseudoTypeOverride(t *testing.T) {
 				[]place{
 					badgeClass,
 					{pseudoImports, "Badge as Resource"},
+				},
+			},
+			{
+				"namespace class Numeric edits @var numeric",
+				nsNumericClass,
+				"NumValue",
+				[]place{
+					nsNumericClass,
+					{pseudoNsDeclared, "numeric $n"},
+				},
+			},
+			{
+				"callback function with declared namespace Scalar",
+				nsCbFn,
+				"cbRenamed",
+				[]place{
+					nsCbFn,
+					{pseudoNsDeclared, "cbfn')"},
 				},
 			},
 		}

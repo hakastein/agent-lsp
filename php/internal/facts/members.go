@@ -66,7 +66,12 @@ func ParseConditionalKey(key string) (raw string, conditional bool) {
 
 // HasConditionalKey reports whether a union branch contains any conditional class key.
 func HasConditionalKey(branch string) bool {
-	return strings.Contains(branch, conditionalPrefix)
+	for _, part := range strings.Split(branch, "&") {
+		if strings.HasPrefix(part, conditionalPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // TraitAlias encodes a RelTraitAlias target: alias name (lower case) mapped to an optional trait key and original

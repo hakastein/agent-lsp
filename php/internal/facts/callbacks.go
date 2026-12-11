@@ -19,12 +19,13 @@ const (
 
 // Param is a parameter of a function or method with flags that matter at query time.
 type Param struct {
-	Pos         int
-	Name        string
-	Callable    int // bitmask of CallableString / CallableArray
-	ByRef       bool
-	Variadic    bool
-	ClosureThis string // "|"-joined class keys, Static or Self from @param-closure-this
+	Pos            int
+	Name           string
+	Callable       int    // bitmask of CallableString / CallableArray
+	CallableIfDecl string // class key: when non-empty, CallableString also holds if this class-like is declared
+	ByRef          bool
+	Variadic       bool
+	ClosureThis    string // "|"-joined class keys, Static or Self from @param-closure-this
 }
 
 // Callee is the function or method a call invokes: either Func (with optional Fallback for an unqualified call in a
@@ -134,17 +135,18 @@ func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Par
 		if name != "" {
 			paramDoc = pd.docType("param", name)
 		}
-		callable := c.paramCallableMask(param.Type, paramDoc)
+		callable, condKey := c.paramCallableMask(param.Type, paramDoc, at)
 		closureThis := strings.Join(compactStrings(c.docTypes(pd.docClosureThis(name), at)), "|")
 		byRef := param.AmpersandTkn != nil
-		if callable != 0 || byRef || closureThis != "" {
+		if callable != 0 || condKey != "" || byRef || closureThis != "" {
 			out = append(out, Param{
-				Pos:         i,
-				Name:        name,
-				Callable:    callable,
-				ByRef:       byRef,
-				Variadic:    param.VariadicTkn != nil,
-				ClosureThis: closureThis,
+				Pos:            i,
+				Name:           name,
+				Callable:       callable,
+				CallableIfDecl: condKey,
+				ByRef:          byRef,
+				Variadic:       param.VariadicTkn != nil,
+				ClosureThis:    closureThis,
 			})
 		}
 	}
@@ -153,7 +155,9 @@ func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Par
 
 // paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
 // as callable: a candidate form is accepted only when the type does not accept string (or array) outside callable.
-func (c *collector) paramCallableMask(native ast.Vertex, doc string) int {
+// When PHPDoc mentions unqualified `scalar` in a namespace without `use`, CallableString is conditional on `<ns>\Scalar`
+// being declared and returned as condKey instead of in mask.
+func (c *collector) paramCallableMask(native ast.Vertex, doc string, at int) (mask int, condKey string) {
 	hasCall, plainStr, plainArr, untyped := nativeCallableInfo(native)
 	nativeMask := CallableNone
 	if hasCall {
@@ -171,18 +175,21 @@ func (c *collector) paramCallableMask(native ast.Vertex, doc string) int {
 	if untyped || hasCall || plainArr {
 		nativeAllowed |= CallableArray
 	}
-	docCall, docCallStr, docPlainStr, docPlainArr := c.docCallableInfo(doc)
+	docCall, docCallStr, docPlainStr, docCondStr, docPlainArr := c.docCallableInfo(doc)
 	if docCall || docCallStr {
 		docMask := CallableNone
-		if !docPlainStr {
+		if !docPlainStr && !docCondStr {
 			docMask |= CallableString
 		}
 		if docCall && !docPlainArr {
 			docMask |= CallableArray
 		}
-		return docMask & nativeAllowed
+		if !docPlainStr && docCondStr && nativeAllowed&CallableString != 0 {
+			condKey = c.classKeyOf(docNameVertex("scalar"), &position.Position{StartPos: at})
+		}
+		return docMask & nativeAllowed, condKey
 	}
-	return nativeMask
+	return nativeMask, ""
 }
 
 func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped bool) {
@@ -234,9 +241,9 @@ func nativeCallableInfo(v ast.Vertex) (hasCallable, plainStr, plainArr, untyped 
 	return hasCallable, plainStr, plainArr, false
 }
 
-func (c *collector) docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, plainArr bool) {
+func (c *collector) docCallableInfo(text string) (hasCallable, hasCallableStr, plainStr, condStr, plainArr bool) {
 	if text == "" {
-		return false, false, false, false
+		return false, false, false, false, false
 	}
 	for _, t := range splitDocTopTerms(text) {
 		t = strings.TrimPrefix(t, "?")
@@ -265,14 +272,17 @@ func (c *collector) docCallableInfo(text string) (hasCallable, hasCallableStr, p
 			strings.HasPrefix(base, "'") || strings.HasPrefix(base, `"`):
 			plainStr = true
 		case base == "scalar":
-			if kw, cond := c.docKeyword(base); kw || cond {
+			kw, cond := c.docKeyword(base)
+			if kw {
 				plainStr = true
+			} else if cond {
+				condStr = true
 			}
 		case base == "array" || base == "list" || base == "non-empty-array" || base == "non-empty-list" || base == "iterable":
 			plainArr = true
 		}
 	}
-	return hasCallable, hasCallableStr, plainStr, plainArr
+	return hasCallable, hasCallableStr, plainStr, condStr, plainArr
 }
 
 // recordNamedArgs records every named argument `name: expr` in args for a known callee.

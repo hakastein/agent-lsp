@@ -436,13 +436,15 @@ func (r *resolver) declParams(key string) []facts.Param {
 	if ps, seen := r.params[key]; seen || r.err != nil {
 		return ps
 	}
-	rows, err := r.ix.q.Query(`SELECT DISTINCT t.pos, t.name, t.callable, t.byref, t.variadic, t.closure_this FROM php2_params t
+	rows, err := r.ix.q.Query(`SELECT DISTINCT t.pos, t.name, t.callable, COALESCE(c.class_key, ''), t.byref, t.variadic, t.closure_this
+		FROM php2_params t
 		JOIN php2_facts x ON x.id = t.facts JOIN php2_files f ON f.hash = x.hash
+		LEFT JOIN php2_param_conds c ON c.facts = t.facts AND c.key = t.key AND c.pos = t.pos
 		WHERE t.key = ?1 AND x.salt = ?2 AND f.root IN (?3, ?4)`, key, r.ix.salt, r.ix.root, r.ix.stubs)
 	var ps []facts.Param
 	r.fail(scanRows(rows, err, func() error {
 		var p facts.Param
-		if err := rows.Scan(&p.Pos, &p.Name, &p.Callable, &p.ByRef, &p.Variadic, &p.ClosureThis); err != nil {
+		if err := rows.Scan(&p.Pos, &p.Name, &p.Callable, &p.CallableIfDecl, &p.ByRef, &p.Variadic, &p.ClosureThis); err != nil {
 			return err
 		}
 		ps = append(ps, p)
@@ -1093,7 +1095,12 @@ func (r *resolver) targets(at place, kind, name, receiver string) []string {
 // argName) accepts a callable of the given form (CallableString or CallableArray).
 func (r *resolver) isCallableArg(at place, rawCallee string, argPos int, argName string, form int) bool {
 	callee := facts.ParseCallee(rawCallee)
-	accepts := func(p facts.Param) bool { return p.Callable&form != 0 }
+	accepts := func(p facts.Param) bool {
+		if p.Callable&form != 0 {
+			return true
+		}
+		return form == facts.CallableString && p.CallableIfDecl != "" && r.isDeclared(p.CallableIfDecl)
+	}
 	if callee.Method == "" {
 		if callee.Func == "" {
 			return false

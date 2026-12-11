@@ -15,3 +15,22 @@ function nsDeclaredNumeric($raw): void
     $n = $raw;
     $n->value();
 }
+
+class Scalar
+{
+}
+
+function cbfn(): void
+{
+}
+
+/** @param callable|scalar $cb */
+function takesScalar($cb): void
+{
+    $cb();
+}
+
+function callTakesScalar(): void
+{
+    takesScalar('Pseudo\WithClass\cbfn');
+}
