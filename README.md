@@ -253,10 +253,14 @@ from the repository top down to `root`.
   row in that transaction still matches the hash recorded at `Open`, and checks fresh disk reads (variables,
   parameters, promoted parameters) against that same hash. `Rename` writes nothing; edits and `Dynamic` come in file,
   line and column order without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or
-  outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names, files changed
-  since `Open` on disk or in the shared cache (`file changed since Open`, naming the file), members whose family or
-  conflict check hits a class-like with several declarations of differing hierarchy (naming every declaration
-  location), and name conflicts, each with the location; renaming a namespace fails with `agentlsp.ErrNotSupported`.
+  outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names (for functions:
+  keywords other than `readonly`, `assert` in any namespace, and `__autoload` in the global namespace), renaming a
+  namespaced function to `readonly` when it has an unqualified call, class imports that serve as a namespace prefix of
+  a qualified name, `$this`, superglobals, `$http_response_header` (as source or target), variables or parameters named
+  in a `compact()` literal, dynamic scopes, files changed since `Open` on disk or in the shared cache (`file changed
+  since Open`, naming the file), members whose family or conflict check hits a class-like with several declarations of
+  differing hierarchy (naming every declaration location), and name conflicts, each with the location; renaming a
+  namespace fails with `agentlsp.ErrNotSupported`.
 
 An access to a member — `->add()`, `?->add()`, `->items`, `?->items`, `::create()`, `::$count`, `::TAX` — resolves
 through its receiver:
@@ -438,7 +442,7 @@ program that imports agent-lsp copies both `replace` lines into its own `go.mod`
 
 ```
 replace (
-	github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261208150447-3b994a33ee02
+	github.com/VKCOM/php-parser => github.com/hakastein/php-parser v0.8.3-0.20261208195825-03ca2540d6e8
 	github.com/go-git/go-git/v6 => github.com/hakastein/go-git/v6 v6.0.0-20261204120950-4eab87ae5321
 )
 ```
@@ -447,11 +451,11 @@ replace (
   `Enum`, strings with the `b` prefix, DNF types (`(A&B)|null`), dynamic class constant fetch (`Foo::{$name}`), typed
   class constants, property hooks (including with default values and on promoted constructor parameters), asymmetric
   visibility (`private(set)`, `protected(set)`, `public(set)`), `new` without parentheses before `->`, `::` and `[`,
-  `readonly` anonymous classes, attributes on `const`, reserved words as enum `case` names, and `exit`/`die`/`clone`
-  declarations in the stubs; simple string interpolation takes a single property or index, leaving a trailing `->x` or
-  `[0]` as literal text. The removed PHP 7 curly-brace offset rules (`$a{0}`) are dropped from the grammar (it was
-  already a parse error; only the recovered tree changes). Without the `replace` line the program is built with the
-  upstream parser, which loses code that uses this syntax.
+  `readonly` anonymous classes, `function readonly()` declarations and `readonly()` calls, attributes on `const`,
+  reserved words as enum `case` names, and `exit`/`die`/`clone` declarations in the stubs; simple string interpolation
+  takes a single property or index, leaving a trailing `->x` or `[0]` as literal text. The removed PHP 7 curly-brace
+  offset rules (`$a{0}`) are dropped from the grammar (it was already a parse error; only the recovered tree changes).
+  Without the `replace` line the program is built with the upstream parser, which loses code that uses this syntax.
 - **gitignore matcher** (`github.com/go-git/go-git/v6`): beyond upstream `go-git/v6`, the fork's
   `plumbing/format/gitignore` matches git's directory-first evaluation, exact-path pattern matching, `[!x]` wildmatch
   brackets, and trailing segment alignment after `**` (such as `a/**/*` with `!a/b`). Without the `replace` line the

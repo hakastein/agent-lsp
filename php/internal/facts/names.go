@@ -115,6 +115,15 @@ func ReplaceKeyName(key, newName string) string {
 	return prefix + ns + Fold(newName)
 }
 
+// KeyNamespace returns the namespace part of a non-member key (without a trailing `\`), or "" for the global namespace.
+func KeyNamespace(key string) string {
+	q := Qualified(key)
+	if i := strings.LastIndex(q, `\`); i >= 0 {
+		return q[:i]
+	}
+	return ""
+}
+
 // ImportKindForKey returns the `use` import kind ("", "function", "const") for a non-member key.
 func ImportKindForKey(key string) string {
 	switch {
@@ -795,13 +804,14 @@ func (c *collector) NameRelative(n *ast.NameRelative)             { c.name(n) }
 // statements, returning its key and, for an unqualified non-imported function or constant in a namespace, its
 // global fallback key.
 func (c *collector) resolveName(n ast.Vertex, kind string) (key, fallback string) {
-	key, fallback, _, _ = c.resolveLink(n, kind)
+	key, fallback, _, _, _ = c.resolveLink(n, kind)
 	return key, fallback
 }
 
 // resolveLink extends resolveName with whether n is an unqualified use through an explicit `use ... as` alias
-// (aliased) or an unqualified non-aliased name (unqual).
-func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string, aliased, unqual bool) {
+// (aliased), an unqualified non-aliased name (unqual), and the imported class key when n is a qualified name
+// whose leading segment resolves through a class `use` import (prefix).
+func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string, aliased, unqual bool, prefix string) {
 	var parts []ast.Vertex
 	var plain bool
 	switch nm := n.(type) {
@@ -812,10 +822,10 @@ func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string
 	case *ast.NameRelative:
 		parts = nm.Parts
 	default:
-		return "", "", false, false
+		return "", "", false, false, ""
 	}
 	if len(parts) == 0 {
-		return "", "", false, false
+		return "", "", false, false, ""
 	}
 	single := ""
 	if plain && len(parts) == 1 {
@@ -824,11 +834,16 @@ func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string
 		}
 	}
 	if reserved[kind][Fold(single)] {
-		return "", "", false, false
+		return "", "", false, false, ""
+	}
+	// PHP's grammar always parses an unqualified `readonly(...)` call as global `\readonly`, ignoring namespace and
+	// `use function` imports.
+	if kind == functionRef && Fold(single) == "readonly" {
+		return functionKey("readonly"), "", false, true, ""
 	}
 	fqn, err := c.ns.ResolveName(n, kind)
 	if err != nil {
-		return "", "", false, false
+		return "", "", false, false, ""
 	}
 	key = keyOf(kind, fqn)
 	if single != "" {
@@ -842,8 +857,12 @@ func (c *collector) resolveLink(n ast.Vertex, kind string) (key, fallback string
 				fallback = keyOf(kind, single)
 			}
 		}
+	} else if plain && len(parts) >= 2 {
+		if target, err := c.ns.ResolveAlias(&ast.Name{Parts: parts[:1]}, classRef); err == nil {
+			prefix = classKey(target)
+		}
 	}
-	return key, fallback, aliased, unqual
+	return key, fallback, aliased, unqual, prefix
 }
 
 func nameParts(n ast.Vertex) []ast.Vertex {
@@ -865,7 +884,7 @@ func (c *collector) name(n ast.Vertex) {
 	if c.skip[n] || p == nil {
 		return
 	}
-	key, fallback, aliased, unqual := c.resolveLink(n, c.kinds[n])
+	key, fallback, aliased, unqual, prefix := c.resolveLink(n, c.kinds[n])
 	if key == "" {
 		return
 	}
@@ -873,12 +892,16 @@ func (c *collector) name(n ast.Vertex) {
 	if !aliased {
 		edit = c.lastPartRange(nameParts(n), p)
 	}
+	span := c.lines.span(p)
 	c.links = append(c.links, Link{
 		Key:      key,
 		Fallback: fallback,
-		Name:     c.lines.span(p),
+		Name:     span,
 		Edit:     edit,
 		Unqual:   unqual,
 		NS:       c.nsID,
 	})
+	if prefix != "" {
+		c.prefixes = append(c.prefixes, Prefix{Target: prefix, Name: span})
+	}
 }

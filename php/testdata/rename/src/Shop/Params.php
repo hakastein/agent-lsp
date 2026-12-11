@@ -10,8 +10,12 @@ use Acme\Lib\VendorParams;
  */
 function computeFee(int $units, int $rate = 10): int
 {
-    $packed = compact('units');
-    return $units * $rate + count($packed);
+    return $units * $rate;
+}
+
+function packFeeParam(int $packedUnit): array
+{
+    return compact('packedUnit');
 }
 
 /**
@@ -152,6 +156,19 @@ class ConflictChild extends ConflictParent
     {
         $bodyTaken = $first + $other;
         return $bodyTaken;
+    }
+}
+
+interface CompactContract
+{
+    public function packItem(int $contractItem): array;
+}
+
+class CompactImpl implements CompactContract
+{
+    public function packItem(int $implItem): array
+    {
+        return compact('implItem');
     }
 }
 

@@ -50,13 +50,20 @@ func ValidIdent(name string) bool {
 	return true
 }
 
-// ReservedForKind reports whether name is reserved in PHP for declarations of kind.
-func ReservedForKind(kind agentlsp.Kind, name string) bool {
+// ReservedForKind reports whether name is reserved in PHP for declarations of kind in namespace ns ("" for global or
+// class members).
+func ReservedForKind(kind agentlsp.Kind, ns, name string) bool {
 	lower := Fold(name)
 	switch kind {
 	case agentlsp.KindClass, agentlsp.KindInterface, agentlsp.KindTrait, agentlsp.KindEnum:
 		return hardKeywords[lower] || reserved[classRef][lower]
 	case agentlsp.KindFunc:
+		if lower == "readonly" {
+			return false
+		}
+		if lower == "assert" || ns == "" && lower == "__autoload" {
+			return true
+		}
 		return hardKeywords[lower]
 	case agentlsp.KindConst:
 		return hardKeywords[lower] || reserved[constRef][lower]
@@ -186,8 +193,8 @@ func PromotedParamEdits(src []byte, propPos Position, newName string) ([]Range, 
 }
 
 // VarAt finds the variable or parameter standing at pos in vf. It returns a *RenameIssueError for `$this`,
-// superglobals, variable variables, top-level variables, or variables in opaque scopes (such as class bodies outside
-// methods).
+// superglobals, `$http_response_header`, variable variables, top-level variables, or variables in opaque scopes (such
+// as class bodies outside methods).
 func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
 	// 1. Parameter declarations on any function, method, closure, or arrow function.
 	for _, s := range vf.scopes[1:] {
@@ -198,8 +205,8 @@ func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
 			if p.name == "this" {
 				return VarTarget{}, &RenameIssueError{Pos: p.r.Start, Msg: "cannot rename $this"}
 			}
-			if superglobals[p.name] {
-				return VarTarget{}, &RenameIssueError{Pos: p.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", p.name)}
+			if label := phpDefinedVar(p.name); label != "" {
+				return VarTarget{}, &RenameIssueError{Pos: p.r.Start, Msg: "cannot rename " + label}
 			}
 			return vf.targetForScope(s, p.name, p.r.Start), nil
 		}
@@ -229,6 +236,9 @@ func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
 			return true
 		})
 		if found {
+			if label := phpDefinedVar(hit.name); label != "" {
+				return VarTarget{}, &RenameIssueError{Pos: hit.r.Start, Msg: "cannot rename " + label}
+			}
 			return vf.targetForScope(s, hit.name, hit.r.Start), nil
 		}
 	}
@@ -242,8 +252,8 @@ func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
 			if !rangeContains(u.full, pos) {
 				continue
 			}
-			if superglobals[name] {
-				return VarTarget{}, &RenameIssueError{Pos: u.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", name)}
+			if label := phpDefinedVar(name); label != "" {
+				return VarTarget{}, &RenameIssueError{Pos: u.r.Start, Msg: "cannot rename " + label}
 			}
 			return vf.resolveVarTarget(s.parent, name, u.r.Start)
 		}
@@ -264,8 +274,8 @@ func (vf *VarFile) VarAt(pos Position) (VarTarget, error) {
 		case "this":
 			return VarTarget{}, &RenameIssueError{Pos: occ.r.Start, Msg: "cannot rename $this"}
 		case "var", "global", "compact", "docvar":
-			if superglobals[occ.name] {
-				return VarTarget{}, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename superglobal $%s", occ.name)}
+			if label := phpDefinedVar(occ.name); label != "" {
+				return VarTarget{}, &RenameIssueError{Pos: occ.r.Start, Msg: "cannot rename " + label}
 			}
 			s := innermostVarScope(vf.scopes, occ.at)
 			return vf.resolveVarTarget(s, occ.name, occ.r.Start)
@@ -408,12 +418,24 @@ func (vf *VarFile) declScopeAt(declPos Position) *varScope {
 	return nil
 }
 
+// phpDefinedVar returns the refusal label for a variable name defined by PHP itself (a superglobal or
+// `$http_response_header`), or "" for a regular variable name.
+func phpDefinedVar(name string) string {
+	switch {
+	case superglobals[name]:
+		return "superglobal $" + name
+	case name == "http_response_header":
+		return "$http_response_header"
+	}
+	return ""
+}
+
 func checkVarTargetName(newName string, at Position, subject string) error {
 	if newName == "this" {
 		return &RenameIssueError{Pos: at, Msg: fmt.Sprintf("cannot rename %s to $this", subject)}
 	}
-	if superglobals[newName] {
-		return &RenameIssueError{Pos: at, Msg: fmt.Sprintf("cannot rename %s to superglobal $%s", subject, newName)}
+	if label := phpDefinedVar(newName); label != "" {
+		return &RenameIssueError{Pos: at, Msg: fmt.Sprintf("cannot rename %s to %s", subject, label)}
 	}
 	return nil
 }
@@ -1028,10 +1050,17 @@ func (vf *VarFile) resolve(root *varScope, oldName, newName string, isParam bool
 				if newName != oldName && occ.name == newName {
 					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with global $%s", newName)}
 				}
-			case "var", "compact":
+			case "var":
 				if occ.name == oldName {
 					edits = append(edits, occ.r)
 				} else if newName != oldName && occ.name == newName {
+					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with variable $%s", newName)}
+				}
+			case "compact":
+				if occ.name == oldName {
+					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("cannot rename %s named in compact()", subject)}
+				}
+				if newName != oldName && occ.name == newName {
 					return nil, &RenameIssueError{Pos: occ.r.Start, Msg: fmt.Sprintf("would conflict with variable $%s", newName)}
 				}
 			case "docvar":

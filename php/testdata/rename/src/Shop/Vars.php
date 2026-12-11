@@ -61,8 +61,7 @@ function localFlow(mixed $raw): array
         }
     };
     $otherStatic = Box::$val;
-    $packed = compact('val', ['m']);
-    return [$byVal, $byRef, $arrow, $shadowArrow, $isolated, $anon, $otherStatic, $packed, $interp];
+    return [$byVal, $byRef, $arrow, $shadowArrow, $isolated, $anon, $otherStatic, $m, $interp];
 }
 
 function typedLocal(mixed $raw): int
@@ -149,6 +148,20 @@ function usesSuperglobal(): mixed
     return $_GET['k'];
 }
 
+function readsHttpResponseHeader(string $url): string
+{
+    file_get_contents($url);
+    $fn = function () use ($http_response_header) {
+        return $http_response_header[0];
+    };
+    return $fn();
+}
+
+function takesHttpResponseHeader(array $http_response_header): array
+{
+    return $http_response_header;
+}
+
 function localConflicts(int $existingParam): int
 {
     $srcVar = 1;
@@ -180,6 +193,19 @@ function dynamicCompactSpread(array $fields): array
 function dynamicCompactArrayItem(string $field): array
 {
     $cmpArr = 1;
-    return compact(['cmpArr', $field]);
+    return compact(['fixed', $field]);
+}
+
+function compactLiteralLocal(): array
+{
+    $tones = ['red'];
+    $free = 1;
+    return compact('tones', ['free']);
+}
+
+function compactLiteralConflict(): array
+{
+    $srcCompact = 1;
+    return [$srcCompact, compact('keptKey')];
 }
 
