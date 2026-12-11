@@ -31,7 +31,7 @@ import (
 
 // rules names the rules by which facts are extracted from a file and resolved. An incompatible change of them gets
 // a new name; an incompatible change of the tables gets new tables (php3_…).
-const rules = "php2 rules 8"
+const rules = "php2 rules 9"
 
 // parserModule is the module of the PHP parser; the binary may be linked with a module that replaces it.
 const parserModule = "github.com/VKCOM/php-parser"
@@ -97,8 +97,8 @@ func executableSum() ([sha256.Size]byte, error) {
 // php2_files is the map «path → sha256 of the content» of each root, with the size and the modification time the
 // file was hashed at: a file whose size and time are the same is not read again. The stubs are a root of their own.
 // php2_facts names the facts of a content extracted by a salt; php2_decls, php2_relations, php2_params,
-// php2_param_conds, php2_links, php2_members, php2_candidates, php2_imports, php2_namespaces, php2_trait_aliases and
-// php2_named_args are those facts, deleted with their row of php2_facts.
+// php2_param_conds, php2_links, php2_prefixes, php2_members, php2_candidates, php2_imports, php2_namespaces,
+// php2_trait_aliases and php2_named_args are those facts, deleted with their row of php2_facts.
 const schema = `
 CREATE TABLE IF NOT EXISTS php2_files (
 	root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash BLOB NOT NULL,
@@ -184,6 +184,11 @@ CREATE TABLE IF NOT EXISTS php2_named_args (
 	sl INTEGER NOT NULL, sc INTEGER NOT NULL, el INTEGER NOT NULL, ec INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS php2_named_args_facts ON php2_named_args (facts);
 CREATE INDEX IF NOT EXISTS php2_named_args_name ON php2_named_args (name);
+CREATE TABLE IF NOT EXISTS php2_prefixes (
+	facts INTEGER NOT NULL REFERENCES php2_facts (id) ON DELETE CASCADE,
+	target TEXT NOT NULL, sl INTEGER NOT NULL, sc INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS php2_prefixes_facts ON php2_prefixes (facts);
+CREATE INDEX IF NOT EXISTS php2_prefixes_target ON php2_prefixes (target);
 `
 
 // Options are the rules of a root that its files do not state.
@@ -643,6 +648,18 @@ func (ix *Index) storeFacts(tx *sql.Tx, hash []byte, f facts.Facts, now int64) e
 		for _, a := range f.NamedArgs {
 			if _, err := na.Exec(id, a.Callee.String(), a.Name,
 				a.Range.Start.Line, a.Range.Start.Column, a.Range.End.Line, a.Range.End.Column); err != nil {
+				return err
+			}
+		}
+	}
+	if len(f.Prefixes) > 0 {
+		pf, err := tx.Prepare(`INSERT INTO php2_prefixes (facts, target, sl, sc) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer pf.Close()
+		for _, pr := range f.Prefixes {
+			if _, err := pf.Exec(id, pr.Target, pr.Name.Start.Line, pr.Name.Start.Column); err != nil {
 				return err
 			}
 		}

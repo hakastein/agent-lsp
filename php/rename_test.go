@@ -16,22 +16,26 @@ import (
 )
 
 const (
-	renAliased      = "src/App/Aliased.php"
-	renConflicts    = "src/App/Conflicts.php"
-	renUsage        = "src/App/Usage.php"
-	renAnon         = "src/Shop/AnonFamily.php"
-	renCart         = "src/Shop/Cart.php"
-	renPriced       = "src/Shop/Contracts/Priced.php"
-	renOrder        = "src/Shop/Order.php"
-	renParams       = "src/Shop/Params.php"
-	renCaller       = "src/Shop/ParamsCaller.php"
-	renStrings      = "src/Shop/Strings.php"
-	renAuditable    = "src/Shop/Traits/Auditable.php"
-	renTraits       = "src/Shop/TraitsAdapt.php"
-	renHelpers      = "src/Shop/Util/helpers.php"
-	renVars         = "src/Shop/Vars.php"
-	renGlobal       = "src/global.php"
-	renGlobalParams = "src/global_params.php"
+	renAliased        = "src/App/Aliased.php"
+	renConflicts      = "src/App/Conflicts.php"
+	renUsage          = "src/App/Usage.php"
+	renAnon           = "src/Shop/AnonFamily.php"
+	renCart           = "src/Shop/Cart.php"
+	renPriced         = "src/Shop/Contracts/Priced.php"
+	renOrder          = "src/Shop/Order.php"
+	renParams         = "src/Shop/Params.php"
+	renCaller         = "src/Shop/ParamsCaller.php"
+	renStrings        = "src/Shop/Strings.php"
+	renAuditable      = "src/Shop/Traits/Auditable.php"
+	renTraits         = "src/Shop/TraitsAdapt.php"
+	renHelpers        = "src/Shop/Util/helpers.php"
+	renVars           = "src/Shop/Vars.php"
+	renGlobal         = "src/global.php"
+	renGlobalParams   = "src/global_params.php"
+	renGlobalReadonly = "src/global_readonly.php"
+	renFuncNames      = "src/Shop/FuncNames.php"
+	renFuncNamesSub   = "src/Shop/FuncNamesSub.php"
+	renFuncCaller     = "src/Shop/FuncNamesCaller.php"
 )
 
 // identLocation is the location of the leading PHP identifier (without backslashes) of p.needle in p.file.
@@ -501,7 +505,7 @@ func TestRename(t *testing.T) {
 			checkUse:  place{renCart, "hidden = $init;"},
 		},
 		{
-			name: "promoted constructor parameter edits property, constructor variable, captures, compact, @param and named args",
+			name: "promoted constructor parameter edits property, constructor variable, captures, @param and named args",
 			at:   place{renOrder, "sku,\n"},
 			to:   "partNo",
 			edits: []place{
@@ -512,7 +516,6 @@ func TestRename(t *testing.T) {
 				{renOrder, "sku) {\n            return"},
 				{renOrder, "sku;\n        };\n        $isolated"},
 				{renOrder, "sku) {\n            public function inside"},
-				{renOrder, "sku');\n        $this->sku"},
 				{renOrder, "sku = $copy;"},
 				{renOrder, "sku;\n    }\n}\n\nclass SubOrder"},
 				{renOrder, "sku: $s);"},
@@ -536,6 +539,67 @@ func TestRename(t *testing.T) {
 			},
 			checkDecl: place{renOrder, "title)\n"},
 			checkUse:  place{renOrder, "title;\n    }\n}"},
+		},
+		{
+			name: "global function to readonly",
+			at:   place{renGlobal, "globalHelper(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renHelpers, "globalHelper() + GLOBAL_FLAG;"},
+				{renGlobal, "globalHelper(): int"},
+			},
+			checkDecl: place{renGlobal, "readonly(): int"},
+			checkUse:  place{renHelpers, "readonly() + GLOBAL_FLAG;"},
+		},
+		{
+			name: "namespaced function to __autoload",
+			at:   place{renFuncNames, "onlyQualified(): int"},
+			to:   "__autoload",
+			edits: []place{
+				{renFuncNames, "onlyQualified(): int"},
+				{renFuncNames, "onlyQualified();\n    $b"},
+				{renFuncNames, "onlyQualified();\n    $c"},
+				{renFuncCaller, "onlyQualified as ro;"},
+			},
+			checkDecl: place{renFuncNames, "__autoload(): int"},
+			checkUse:  place{renFuncNames, "__autoload();\n    $b"},
+		},
+		{
+			name: "namespaced function with only qualified and aliased calls to readonly",
+			at:   place{renFuncNames, "onlyQualified(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renFuncNames, "onlyQualified(): int"},
+				{renFuncNames, "onlyQualified();\n    $b"},
+				{renFuncNames, "onlyQualified();\n    $c"},
+				{renFuncCaller, "onlyQualified as ro;"},
+			},
+			checkDecl: place{renFuncNames, "readonly(): int\n{\n    return 1;"},
+			checkUse:  place{renFuncNames, "readonly();\n    $b"},
+		},
+		{
+			name: "global function with leading-backslash use function to readonly",
+			at:   place{renGlobalReadonly, "globalLeadSlash(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renFuncCaller, "globalLeadSlash;\nuse function \\globalLeadSlash as"},
+				{renFuncCaller, "globalLeadSlash as gls;"},
+				{renFuncCaller, "globalLeadSlash() + gls();"},
+				{renGlobalReadonly, "globalLeadSlash(): int"},
+			},
+			checkDecl: place{renGlobalReadonly, "readonly(): int"},
+			checkUse:  place{renFuncCaller, "readonly() + gls();"},
+		},
+		{
+			name: "namespaced function with multi-segment group use to readonly",
+			at:   place{renFuncNamesSub, "subGrouped(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renFuncCaller, "subGrouped as sg};"},
+				{renFuncNamesSub, "subGrouped(): int"},
+			},
+			checkDecl: place{renFuncNamesSub, "readonly(): int"},
+			checkUse:  place{renFuncCaller, "readonly as sg};"},
 		},
 		{
 			name:  "whitespace returns empty answer",
@@ -637,6 +701,78 @@ func startPos(l agentlsp.Location) agentlsp.Position {
 	return agentlsp.Position{File: l.File, Line: l.Line, Column: l.Column}
 }
 
+func formatLoc(l agentlsp.Location) string {
+	return fmt.Sprintf("%s:%d:%d", l.File, l.Line, l.Column)
+}
+
+func TestRenameImportPrefix(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "renameprefix")
+	ix, _ := open(t, root)
+
+	const (
+		netFile       = "Net.php"
+		consumersFile = "Consumers.php"
+	)
+
+	refusals := []struct {
+		name string
+		at   place
+		want string
+	}{
+		{"qualified class name in code", place{netFile, "CodeClient {}"},
+			"import of CodeClient is a namespace prefix at " + formatLoc(identLocation(t, root, place{consumersFile, `CodeClient\Config $cfg`}))},
+		{"qualified class name in PHPDoc", place{netFile, "DocClient {}"},
+			"import of DocClient is a namespace prefix at " + formatLoc(identLocation(t, root, place{consumersFile, `DocClient\Config $cfg`}))},
+		{"qualified function call", place{netFile, "FuncClient {}"},
+			"import of FuncClient is a namespace prefix at " + formatLoc(identLocation(t, root, place{consumersFile, `FuncClient\helper()`}))},
+		{"explicit import alias as prefix", place{netFile, "AliasClient {}"},
+			"import of AliasClient is a namespace prefix at " + formatLoc(identLocation(t, root, place{consumersFile, `AC\Config $cfg`}))},
+		{"group use import as prefix", place{netFile, "GroupClient {}"},
+			"import of GroupClient is a namespace prefix at " + formatLoc(identLocation(t, root, place{consumersFile, `GroupClient\Config $cfg`}))},
+	}
+	for _, tt := range refusals {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ix.Rename(startPos(identLocation(t, root, tt.at)), "HttpClient", agentlsp.RenameOptions{})
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	t.Run("qualified names without import prefix succeed", func(t *testing.T) {
+		ren, err := ix.Rename(startPos(identLocation(t, root, place{netFile, "SafeClient\n{"})), "HttpClient", agentlsp.RenameOptions{})
+		require.NoError(t, err)
+		want := renameEdits(t, root, []place{
+			{consumersFile, "SafeClient\n    {"},
+			{consumersFile, "SafeClient();"},
+			{netFile, "SafeClient\n{"},
+		}, "HttpClient")
+		assert.Equal(t, want, ren.Edits)
+	})
+}
+
+func TestReadonlyFunctionResolution(t *testing.T) {
+	cache(t)
+	root := newRoot(t, "readonlyfunc")
+	ix, _ := open(t, root)
+
+	const file = "ReadonlyFunc.php"
+	unqualCall := startPos(identLocation(t, root, place{file, "readonly();\n    $b"}))
+	defs, err := ix.Definition(unqualCall)
+	require.NoError(t, err)
+	assert.Empty(t, defs)
+
+	refs, err := ix.References(unqualCall)
+	require.NoError(t, err)
+	assert.Empty(t, refs.Uses)
+
+	declRefs, err := ix.References(startPos(identLocation(t, root, place{file, "readonly(): int"})))
+	require.NoError(t, err)
+	assert.Equal(t, []agentlsp.Location{
+		place{file, `Shop\ReadonlyFunc\readonly;`}.location(t, root),
+		place{file, `\Shop\ReadonlyFunc\readonly();`}.location(t, root),
+	}, declRefs.Uses)
+}
+
 func TestRenameRefusals(t *testing.T) {
 	cache(t)
 	root := newRoot(t, "rename")
@@ -665,6 +801,26 @@ func TestRenameRefusals(t *testing.T) {
 		{"type keyword for class", place{renCart, "Cart extends BaseCart"}, "int", `"int" is a reserved name for class`},
 		{"self keyword for class", place{renCart, "Cart extends BaseCart"}, "self", `"self" is a reserved name for class`},
 		{"reserved keyword for function", place{renHelpers, "formatPrice(int"}, "function", `"function" is a reserved name for func`},
+		{"global function to __autoload", place{renGlobal, "globalHelper(): int"}, "__autoload", `"__autoload" is a reserved name for func`},
+		{"global function to __AUTOLOAD", place{renGlobal, "globalHelper(): int"}, "__AUTOLOAD", `"__AUTOLOAD" is a reserved name for func`},
+		{"namespaced function to assert", place{renFuncNames, "onlyQualified(): int"}, "assert", `"assert" is a reserved name for func`},
+		{"namespaced function to Assert", place{renFuncNames, "onlyQualified(): int"}, "Assert", `"Assert" is a reserved name for func`},
+		{"readonly still reserved for class", place{renCart, "Cart extends BaseCart"}, "readonly", `"readonly" is a reserved name for class`},
+		{"readonly still reserved for const", place{renHelpers, "TAX_RATE = 20"}, "readonly", `"readonly" is a reserved name for const`},
+		{"namespaced function to readonly with unqualified call", place{renFuncNames, "directUnqual(): int"}, "readonly",
+			"unqualified call would call global readonly() at " + formatLoc(identLocation(t, root, place{renFuncNames, "directUnqual();"}))},
+		{"namespaced function to readonly with imported unqualified call", place{renFuncNames, "importedUnqual(): int"}, "readonly",
+			"unqualified call would call global readonly() at " + formatLoc(identLocation(t, root, place{renFuncCaller, "importedUnqual();"}))},
+		{"global function to readonly with bare use function", place{renGlobalReadonly, "globalImported(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "globalImported;\n"}))},
+		{"global function to readonly with bare aliased use function", place{renGlobalReadonly, "globalAliased(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "globalAliased as ga;"}))},
+		{"namespaced function to readonly with group use function", place{renFuncNames, "groupImported(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "groupImported, groupAliased"}))},
+		{"namespaced function to readonly with aliased group use function", place{renFuncNames, "groupAliased(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "groupAliased as gga"}))},
+		{"namespaced function to readonly with mixed group use function", place{renFuncNames, "mixedGroup(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "mixedGroup};"}))},
 		{"true reserved for const", place{renHelpers, "TAX_RATE = 20"}, "true", `"true" is a reserved name for const`},
 		{"class reserved for class const", place{renCart, "DEFAULT_QTY = 1"}, "class", `"class" is a reserved name for classconst`},
 		{"class FQN conflict in namespace (case-insensitive)", place{renCart, "Cart extends BaseCart"}, "specialcart",
@@ -705,6 +861,8 @@ func TestRenameRefusals(t *testing.T) {
 			"would conflict with variable $taken at " + filepath.Join(root, "src", "Shop", "Order.php")},
 		{"promoted property constructor with extract", place{renOrder, "item)\n"}, "thing",
 			"cannot rename promoted parameter in constructor with extract at " + filepath.Join(root, "src", "Shop", "Order.php")},
+		{"promoted property constructor named in compact", place{renOrder, "badge)\n"}, "label",
+			"cannot rename promoted parameter in constructor named in compact() at " + formatLoc(identLocation(t, root, place{renOrder, "badge');"}))},
 		{"promoted property cannot rename to this", place{renOrder, "code)\n"}, "this",
 			"cannot rename promoted parameter to $this at " + filepath.Join(root, "src", "Shop", "Order.php")},
 	}
@@ -930,7 +1088,7 @@ func TestRenamePromotedParamFileChanged(t *testing.T) {
 	}
 }
 
-// TestRenameVarsAndParams verifies PHP Rename for local variables, capture chains in both directions, compact,
+// TestRenameVarsAndParams verifies PHP Rename for local variables, capture chains in both directions,
 // inline @var, function/closure/arrow parameters, method parameter families across interfaces/traits/subclasses,
 // named arguments, variadics, constructors, and promoted parameters from body/named-arg positions.
 func TestRenameVarsAndParams(t *testing.T) {
@@ -947,13 +1105,11 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{renVars, "val = new Box();"},
 		{renVars, "val;\n    $shadowArrow"},
 		{renVars, "val) {\n        public function run"},
-		{renVars, "val', ['m']);"},
 	}
 	computeFeeUnitsEdits := []place{
 		{renParams, "units\n * @phpstan-param"},
 		{renParams, "units\n */"},
 		{renParams, "units, int $rate"},
-		{renParams, "units');"},
 		{renParams, "units * $rate"},
 		{renParams, "units: 3"},
 		{renCaller, "units: 7"},
@@ -982,7 +1138,6 @@ func TestRenameVarsAndParams(t *testing.T) {
 		{renOrder, "sku) {\n            return"},
 		{renOrder, "sku;\n        };\n        $isolated"},
 		{renOrder, "sku) {\n            public function inside"},
-		{renOrder, "sku');\n        $this->sku"},
 		{renOrder, "sku = $copy;"},
 		{renOrder, "sku;\n    }\n}\n\nclass SubOrder"},
 		{renOrder, "sku: $s);"},
@@ -1042,7 +1197,7 @@ func TestRenameVarsAndParams(t *testing.T) {
 		edits []place
 	}{
 		{
-			name:  "local variable across inline @var, interpolation, closures by val and ref, arrows, new class and compact",
+			name:  "local variable across inline @var, interpolation, closures by val and ref, arrows and new class",
 			at:    place{renVars, "val = $raw;"},
 			to:    "item",
 			edits: localValEdits,
@@ -1130,7 +1285,7 @@ func TestRenameVarsAndParams(t *testing.T) {
 			},
 		},
 		{
-			name:  "function parameter across @param, @phpstan-param, compact, direct and aliased cross-file named args",
+			name:  "function parameter across @param, @phpstan-param, direct and aliased cross-file named args",
 			at:    place{renParams, "units, int $rate"},
 			to:    "qty",
 			edits: computeFeeUnitsEdits,
@@ -1515,6 +1670,9 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		{"top-level variable from arrow function", place{renVars, "topVar + 1;"}, "renamed", "cannot rename top-level variable $topVar"},
 		{"$this", place{renVars, "this->measure();"}, "selfObj", "cannot rename $this"},
 		{"superglobal $_GET", place{renVars, "_GET['k']"}, "query", "cannot rename superglobal $_GET"},
+		{"$http_response_header on read", place{renVars, "http_response_header[0]"}, "headers", "cannot rename $http_response_header"},
+		{"$http_response_header on closure use", place{renVars, "http_response_header) {"}, "headers", "cannot rename $http_response_header"},
+		{"$http_response_header on parameter", place{renVars, "http_response_header): array"}, "headers", "cannot rename $http_response_header"},
 		{"variable variables $$", place{renVars, "dynTarget = 'a'"}, "other", "variable variables"},
 		{"brace variable ${...}", place{renVars, "braceTarget = 1"}, "other", "variable variables"},
 		{"extract in scope", place{renVars, "extVar = 1"}, "other", "with extract"},
@@ -1525,6 +1683,16 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		{"non-literal compact variable argument", place{renVars, "cmpVar = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
 		{"compact spread argument", place{renVars, "cmpSpread = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
 		{"compact array with non-literal item", place{renVars, "cmpArr = 1"}, "other", "with dynamic compact at " + filepath.Join(root, "src", "Shop", "Vars.php")},
+		{"local variable named in compact literal", place{renVars, "tones = ['red']"}, "palette",
+			"cannot rename variable named in compact() at " + formatLoc(identLocation(t, root, place{renVars, "tones', ['free'])"}))},
+		{"local variable named in compact nested array literal", place{renVars, "free = 1;"}, "other",
+			"cannot rename variable named in compact() at " + formatLoc(identLocation(t, root, place{renVars, "free']);"}))},
+		{"local variable conflict with compact literal", place{renVars, "srcCompact = 1;"}, "keptKey",
+			"would conflict with variable $keptKey at " + formatLoc(identLocation(t, root, place{renVars, "keptKey')"}))},
+		{"function parameter named in compact literal", place{renParams, "packedUnit): array"}, "item",
+			"cannot rename parameter named in compact() at " + formatLoc(identLocation(t, root, place{renParams, "packedUnit');"}))},
+		{"method parameter family named in compact literal in implementation", place{renParams, "contractItem): array"}, "entry",
+			"cannot rename parameter named in compact() at " + formatLoc(identLocation(t, root, place{renParams, "implItem');"}))},
 		{"base method rename conflict with anonymous subclass method", place{renAnon, "run(int $a): int"}, "clash",
 			"would conflict with method clash at " + filepath.Join(root, "src", "Shop", "AnonFamily.php")},
 		{"global $globVar on declaration", place{renVars, "globVar;\n    return"}, "other", "bound with global $globVar"},
@@ -1537,6 +1705,7 @@ func TestRenameVarAndParamRefusals(t *testing.T) {
 		{"arrow parameter hijacking outer variable capture", place{renVars, "arrowX) =>"}, "outerY", "would conflict with variable $outerY"},
 		{"renaming variable to this", place{renVars, "kept = 1;"}, "this", "cannot rename variable to $this"},
 		{"renaming variable to superglobal", place{renVars, "kept = 1;"}, "_GET", "cannot rename variable to superglobal $_GET"},
+		{"renaming variable to $http_response_header", place{renVars, "kept = 1;"}, "http_response_header", "cannot rename variable to $http_response_header"},
 		{"dollar prefix rejected for variable", place{renVars, "kept = 1;"}, "$stay", `invalid PHP identifier "$stay"`},
 		{"function parameter conflict with sibling parameter", place{renParams, "units, int $rate"}, "rate", "would conflict with parameter $rate"},
 		{"method parameter implementing vendor interface", place{renParams, "limit): void"}, "max",

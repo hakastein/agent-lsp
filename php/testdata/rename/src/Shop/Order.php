@@ -41,7 +41,6 @@ class Order
             }
         };
         $otherStatic = StaticBox::$sku;
-        $packed = compact('sku');
         $this->sku = $copy;
     }
 
@@ -78,6 +77,14 @@ class DynamicOrder
     {
         extract(['a' => 1]);
         $this->item = $item;
+    }
+}
+
+class CompactOrder
+{
+    public function __construct(public string $badge)
+    {
+        compact('badge');
     }
 }
 

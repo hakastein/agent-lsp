@@ -83,6 +83,13 @@ type NamedArg struct {
 	Range  Range
 }
 
+// Prefix is a qualified name whose leading segment resolves through a class `use` import in the current
+// namespace block. Target is the class key of that import.
+type Prefix struct {
+	Target string
+	Name   Range
+}
+
 // Facts is what one file contributes to the index.
 type Facts struct {
 	Decls        []Decl
@@ -93,6 +100,7 @@ type Facts struct {
 	Namespaces   []Range
 	TraitAliases []TraitAliasDecl
 	NamedArgs    []NamedArg
+	Prefixes     []Prefix
 }
 
 // parsePHP parses PHP source with the parser configuration shared across fact extraction and Rename.
@@ -159,6 +167,7 @@ type collector struct {
 	decls          []Decl
 	members        []member
 	links          []Link
+	prefixes       []Prefix
 	imports        []Import
 	namespaces     []Range
 	traitAliases   []TraitAliasDecl
@@ -238,6 +247,7 @@ func (c *collector) facts() Facts {
 	f := Facts{
 		Decls:        c.decls,
 		Links:        c.links,
+		Prefixes:     c.prefixes,
 		Imports:      c.imports,
 		Namespaces:   c.namespaces,
 		TraitAliases: c.traitAliases,

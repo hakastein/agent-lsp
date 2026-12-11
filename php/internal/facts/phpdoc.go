@@ -377,13 +377,16 @@ func (c *collector) collectDoc(node ast.Vertex, scopeNode bool) *parsedDoc {
 		span := Range{Start: c.lines.at(docStart + r.start), End: c.lines.at(docStart + r.end)}
 		switch r.kind {
 		case classRef, functionRef, constRef:
-			if key, fallback, aliased, unqual := c.resolveLink(docNameVertex(r.name), r.kind); key != "" {
+			if key, fallback, aliased, unqual, prefix := c.resolveLink(docNameVertex(r.name), r.kind); key != "" {
 				var edit Range
 				if !aliased {
 					segOff := strings.LastIndex(r.name, `\`) + 1
 					edit = Range{Start: c.lines.at(docStart + r.start + segOff), End: c.lines.at(docStart + r.end)}
 				}
 				c.links = append(c.links, Link{Key: key, Fallback: fallback, Name: span, Edit: edit, Unqual: unqual, NS: c.nsID})
+				if prefix != "" {
+					c.prefixes = append(c.prefixes, Prefix{Target: prefix, Name: span})
+				}
 			}
 		case MemberMethod, MemberProperty, MemberConst:
 			rec := c.docStaticRecv(r.class, at)
