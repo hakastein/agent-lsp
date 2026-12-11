@@ -316,17 +316,17 @@ through its receiver:
   parents and its interfaces. For `->`/`?->` accesses inside an ancestor class that declares a private method or
   property with that name, PHP binds directly to that ancestor's private member (`::` accesses look up on the receiver
   class first). A private member resolves only from the scope of its declaring class-like (for a trait, also from the
-  class using the trait), otherwise lookup skips it and continues. Inside a closure whose runtime class scope is
-  unknown — passed to a callee parameter declaring `@param-closure-this`, passed to `Closure::bind`, or a closure or
-  arrow-function literal standing as the receiver of `->call`/`->bindTo` — a private member does not resolve on any
-  receiver. Concrete declarations take precedence over abstract ones (an abstract trait method does not hide an
-  inherited concrete method, and a class's own abstract method is not hidden by an interface method). When the
-  receiver's class equals the access's class scope and the access's file declares that key, lookup reads that file's
-  declaration (unless the file itself declares differing hierarchies); parent and trait lookups stay by key. For any
-  other receiver, when a key has several declarations across the root, `vendor/` and stubs whose return/member types
-  or hierarchies differ, the receiver is unknown; identical declarations resolve as one. The lookup runs at the
-  question over the declarations of the root, `vendor/` and the stubs, so an edit of a parent changes the answer
-  without parsing its subclasses.
+  class using the trait), otherwise lookup skips it and continues; a PHPDoc reference `Foo::m()` names own and trait
+  private members of `Foo` from any scope. Inside a closure whose runtime class scope is unknown — passed to a callee
+  parameter declaring `@param-closure-this`, passed to `Closure::bind`, or a closure or arrow-function literal standing
+  as the receiver of `->call`/`->bindTo` — a private member does not resolve on any receiver. Concrete declarations take
+  precedence over abstract ones (an abstract trait method does not hide an inherited concrete method, and a class's own
+  abstract method is not hidden by an interface method). When the receiver's class equals the access's class scope and
+  the access's file declares that key, lookup reads that file's declaration (unless the file itself declares differing
+  hierarchies); parent and trait lookups stay by key. For any other receiver, when a key has several declarations across
+  the root, `vendor/` and stubs whose return/member types or hierarchies differ, the receiver is unknown; identical
+  declarations resolve as one. The lookup runs at the question over the declarations of the root, `vendor/` and the
+  stubs, so an edit of a parent changes the answer without parsing its subclasses.
 - String literals are resolved only as callbacks or in `method_exists`/`property_exists`:
   - an argument of a call whose resolved parameter accepts a callable of that form (string or array) without accepting
     plain `string` (for strings) or `array`/`iterable` (for arrays) outside `callable` (native `callable`, `?callable`,
@@ -337,8 +337,9 @@ through its receiver:
   - unqualified or global `method_exists(X, 'm')` and `property_exists(X, 'p')`, where `X` is an expression,
     `Foo::class` or a class-name string. `method_exists` on an object expression matches any method of the class
     regardless of visibility, including inherited private methods and private methods of traits used by ancestors;
-    `method_exists` on `Foo::class` or a class-name string and `property_exists` in either form match own and trait
-    private members regardless of caller scope, never inherited private members.
+    `method_exists` and `property_exists` on `Foo::class` or a class-name string match own and trait private members
+    regardless of caller scope, never inherited private members. `property_exists` on an object expression also
+    matches an inherited private property from inside the class that declares it.
 - Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
   `instanceof`, `$this` rebinding via `Closure::bind`/`bindTo`/`call`/`fromCallable`, `new Cart()` as a use of
   `Cart::__construct`, and strings outside callbacks.

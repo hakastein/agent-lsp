@@ -344,7 +344,10 @@ func TestMemberDefinition(t *testing.T) {
 			[]string{"root src/private_scope.php:10:22 traitSecret"}},
 		{"#53 method_exists on child ::class for parent trait private method is empty", place{"src/private_scope.php", "traitSecret'); // method-exists-class-trait-outside"}, nil},
 		{"#53 property_exists on child for parent private is empty even inside parent", place{"src/private_scope.php", "parentProp'); // prop-exists-inherited-from-parent"}, nil},
-		{"#53 property_exists on child object inside parent is empty", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-inside"}, nil},
+		{"#53 property_exists on child object inside parent resolves parent private", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-inside"},
+			[]string{"root src/private_scope.php:20:21 parentProp"}},
+		{"#53 PHPDoc @see outside class resolves own private method", place{"src/private_scope.php", "mark() doc-see-private"},
+			[]string{"root src/private_scope.php:22:22 mark"}},
 		{"#53 property_exists on child object outside class is empty", place{"src/private_scope.php", "parentProp'); // prop-exists-obj-outside"}, nil},
 		{"#53 private property on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark; // closure-this-prop"}, nil},
 		{"#53 private method on $this inside @param-closure-this closure is empty", place{"src/private_scope.php", "mark(); // closure-this-method"}, nil},
@@ -534,11 +537,12 @@ func TestMemberReferences(t *testing.T) {
 					"root src/private_scope.php:45:22 mark",
 					"root src/private_scope.php:84:31 mark",
 				}}},
-		{"#53 private method references include inside and method_exists only",
+		{"#53 private method references include inside, method_exists and PHPDoc only",
 			place{"src/private_scope.php", "mark(): void"}, shownRefs{
 				uses: []string{
 					"root src/private_scope.php:46:17 mark",
 					"root src/private_scope.php:83:29 mark",
+					"root src/private_scope.php:92:17 mark",
 				}}},
 		{"#53 private parent method references include object-form method_exists on child only",
 			place{"src/private_scope.php", "parentPrivate(): void"}, shownRefs{

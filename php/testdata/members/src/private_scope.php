@@ -87,3 +87,10 @@ function parcelOutside(Parcel $parcel): void
     method_exists(ParcelChild::class, 'traitSecret'); // method-exists-class-trait-outside
     property_exists(new ParcelChild(), 'parentProp'); // prop-exists-obj-outside
 }
+
+/**
+ * @see Parcel::mark() doc-see-private
+ */
+function parcelDoc(): void
+{
+}

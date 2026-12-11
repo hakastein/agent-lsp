@@ -481,8 +481,9 @@ func isClassNameExpr(e ast.Vertex) bool {
 
 // memberExists records a class link when the first argument is a class string literal, and a member access for
 // method_exists(X, 'm') or property_exists(X, 'p'). For method_exists on an object expression, PHP checks the full
-// method table including inherited private methods (ScopeAny); class-name forms and property_exists never match
-// inherited private members (ScopeClass).
+// method table including inherited private methods (ScopeAny); class-name forms never match inherited private members
+// (ScopeClass). property_exists on an object expression also checks the object's properties from the calling scope,
+// so it is recorded as an object access: an ancestor's private property is found from inside that ancestor.
 func (c *collector) memberExists(kind string, args []ast.Vertex) {
 	c.classStringArg(args, 0, "object_or_class")
 	arg0 := callArg(args, 0, "object_or_class")
@@ -495,7 +496,8 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		return
 	}
 	ms := ScopeClass
-	if kind == MemberMethod && !isClassNameExpr(arg0.Expr) {
+	className := isClassNameExpr(arg0.Expr)
+	if kind == MemberMethod && !className {
 		ms = ScopeAny
 	}
 	c.sites = append(c.sites, site{
@@ -503,7 +505,7 @@ func (c *collector) memberExists(kind string, args []ast.Vertex) {
 		name:         raw,
 		r:            c.classOrRecv(arg0.Expr),
 		caller:       c.classKeyAt(from),
-		staticAccess: true,
+		staticAccess: kind == MemberMethod || className,
 		indirect:     true,
 		memberScope:  ms,
 		offset:       from,
