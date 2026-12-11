@@ -255,8 +255,8 @@ from the repository top down to `root`.
   line and column order without duplicates. It refuses declarations or uses in vendor code, in the PHP stubs or
   outside the root (naming the origin in the error), magic methods (`__*`), invalid or reserved names (for functions:
   keywords other than `readonly`, `assert` in any namespace, and `__autoload` in the global namespace), renaming a
-  namespaced function to `readonly` when it has an unqualified call, class imports that serve as a namespace prefix of
-  a qualified name, `$this`, superglobals, `$http_response_header` (as source or target), variables or parameters named
+  function to `readonly` when it has a bare `use function` import (including a single-segment group `use` item) or, for
+  a namespaced function, an unqualified call, class imports that serve as a namespace prefix of a qualified name, `$this`, superglobals, `$http_response_header` (as source or target), variables or parameters named
   in a `compact()` literal, dynamic scopes, files changed since `Open` on disk or in the shared cache (`file changed
   since Open`, naming the file), members whose family or conflict check hits a class-like with several declarations of
   differing hierarchy (naming every declaration location), and name conflicts, each with the location; renaming a

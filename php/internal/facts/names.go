@@ -760,9 +760,13 @@ func (c *collector) use(typ ast.Vertex, prefix []ast.Vertex, uses []ast.Vertex) 
 			})
 		}
 		if name.Position != nil {
+			nameSpan := c.lines.span(name.Position)
+			if len(prefix) == 0 && name.Position.StartPos > 0 && c.lines.src[name.Position.StartPos-1] == '\\' {
+				nameSpan.Start = c.lines.at(name.Position.StartPos - 1)
+			}
 			c.links = append(c.links, Link{
 				Key:    key,
-				Name:   c.lines.span(name.Position),
+				Name:   nameSpan,
 				Edit:   c.lastPartRange(name.Parts, name.Position),
 				Unqual: !explicit,
 				NS:     c.nsID,

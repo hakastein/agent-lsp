@@ -27,8 +27,8 @@ import (
 // class scope); with opts.Dynamic, Edits rename them too
 // and their files enter Sums. It refuses declarations or uses in vendor code, the PHP stubs or outside the root, magic
 // methods (`__*`), invalid or reserved names (including global `__autoload` and any `assert` for functions), renaming a
-// namespaced function to `readonly` when it has an unqualified call, class imports that serve as a namespace prefix of
-// a qualified name, top-level variables, superglobals, `$this`, `$http_response_header` (as source or target),
+// function to `readonly` when it has a bare `use function` import (including a single-segment group `use` item) or, for
+// a namespaced function, an unqualified call, class imports that serve as a namespace prefix of a qualified name, top-level variables, superglobals, `$this`, `$http_response_header` (as source or target),
 // variables or parameters named in a `compact()` literal, variables bound with `global` or in dynamic scopes (`$$`,
 // `${…}`, `extract`, `eval`, `include*`/`require*`, `get_defined_vars`, 1-arg `parse_str`/`mb_parse_str`, dynamic
 // `compact`), files changed since Open (on disk or in the shared cache), members whose family or conflict check hits a
@@ -152,59 +152,78 @@ func (ix *Index) renameTopLevel(r *resolver, keys []string, name string) ([]agen
 				return nil, fmt.Errorf("would conflict with %s %s at %s:%d:%d", e.Kind, e.Name, e.File, e.Line, e.Column)
 			}
 			// Namespaced function/constant renamed to a name with unqualified fallback uses in that namespace,
-			// or a namespaced function renamed to readonly with an unqualified call (which PHP resolves globally).
+			// or a function renamed to readonly with a bare `use function` import (parse error in PHP 8) or,
+			// when namespaced, an unqualified call (which PHP resolves globally).
 			if facts.IsFunctionKey(k) || facts.IsConstKey(k) {
-				checkReadonly := facts.IsFunctionKey(k) && facts.KeyNamespace(k) != "" && facts.Fold(name) == "readonly"
+				toReadonly := facts.IsFunctionKey(k) && facts.Fold(name) == "readonly"
+				checkReadonlyCall := toReadonly && facts.KeyNamespace(k) != ""
 				var p string
 				var sl, sc int
-				var isReadonly bool
-				var found bool
-				rows, err := ix.q.Query(`SELECT f.path, r.sl, r.sc, r.key = ?4 FROM php2_links r
+				var reason string
+				rows, err := ix.q.Query(`SELECT f.path, r.sl, r.sc,
+					CASE
+						WHEN ?5 AND r.key = ?4 AND r.esl > 0 AND r.sl = r.esl AND r.sc = r.esc
+							AND (r.unqual = 0 OR EXISTS (SELECT 1 FROM php2_imports i WHERE i.facts = r.facts AND i.sl = r.esl AND i.sc = r.esc))
+							THEN 'use'
+						WHEN ?6 AND r.key = ?4 AND r.unqual = 1
+							AND NOT EXISTS (SELECT 1 FROM php2_imports i WHERE i.facts = r.facts AND i.sl = r.esl AND i.sc = r.esc)
+							THEN 'call'
+						ELSE 'fallback'
+					END
+					FROM php2_links r
 					JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 					WHERE x.salt = ?1 AND f.root = ?2
 					AND ((r.key = ?3 AND r.fallback != '')
-						OR (?5 AND r.key = ?4 AND r.unqual = 1
+						OR (?5 AND r.key = ?4 AND r.esl > 0 AND r.sl = r.esl AND r.sc = r.esc
+							AND (r.unqual = 0 OR EXISTS (SELECT 1 FROM php2_imports i WHERE i.facts = r.facts AND i.sl = r.esl AND i.sc = r.esc)))
+						OR (?6 AND r.key = ?4 AND r.unqual = 1
 							AND NOT EXISTS (SELECT 1 FROM php2_imports i WHERE i.facts = r.facts AND i.sl = r.esl AND i.sc = r.esc)))
-					ORDER BY f.path, r.sl, r.sc LIMIT 1`, ix.salt, ix.root, newKey, k, checkReadonly)
+					ORDER BY f.path, r.sl, r.sc LIMIT 1`, ix.salt, ix.root, newKey, k, toReadonly, checkReadonlyCall)
 				if err := scanRows(rows, err, func() error {
-					found = true
-					return rows.Scan(&p, &sl, &sc, &isReadonly)
+					return rows.Scan(&p, &sl, &sc, &reason)
 				}); err != nil {
 					return nil, ix.db.Err(err)
 				}
-				if found {
-					if isReadonly {
-						return nil, fmt.Errorf("unqualified call would call global readonly() at %s:%d:%d",
-							ix.path(p), sl, sc)
-					}
+				switch reason {
+				case "use":
+					return nil, fmt.Errorf("cannot import readonly in use statement at %s:%d:%d",
+						ix.path(p), sl, sc)
+				case "call":
+					return nil, fmt.Errorf("unqualified call would call global readonly() at %s:%d:%d",
+						ix.path(p), sl, sc)
+				case "fallback":
 					return nil, fmt.Errorf("would capture fallback %s %s at %s:%d:%d",
 						symKind, name, ix.path(p), sl, sc)
 				}
 			}
 			// Class import that also serves as a namespace prefix for a qualified name would break that name.
 			if facts.IsClassKey(k) {
-				var p string
-				var sl, sc int
-				var found bool
 				rows, err := ix.q.Query(`SELECT f.path, r.sl, r.sc FROM php2_prefixes r
 					JOIN php2_facts x ON x.id = r.facts JOIN php2_files f ON f.hash = x.hash
 					WHERE x.salt = ?1 AND f.root = ?2 AND r.target = ?3
 					ORDER BY f.path, r.sl, r.sc`, ix.salt, ix.root, k)
-				if err := scanRows(rows, err, func() error {
-					if found {
-						return nil
-					}
+				if err != nil {
+					return nil, ix.db.Err(err)
+				}
+				var p string
+				var sl, sc int
+				var found bool
+				for rows.Next() {
 					var path string
 					var line, col int
 					if err := rows.Scan(&path, &line, &col); err != nil {
-						return err
+						rows.Close()
+						return nil, ix.db.Err(err)
 					}
 					if ix.Origin(ix.path(path)) == agentlsp.OriginRoot {
 						p, sl, sc, found = path, line, col, true
+						break
 					}
-					return nil
-				}); err != nil {
-					return nil, ix.db.Err(err)
+				}
+				rowsErr := rows.Err()
+				rows.Close()
+				if rowsErr != nil {
+					return nil, ix.db.Err(rowsErr)
 				}
 				if found {
 					return nil, fmt.Errorf("import of %s is a namespace prefix at %s:%d:%d",

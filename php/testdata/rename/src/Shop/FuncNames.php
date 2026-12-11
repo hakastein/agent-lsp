@@ -17,6 +17,21 @@ function importedUnqual(): int
     return 3;
 }
 
+function groupImported(): int
+{
+    return 4;
+}
+
+function groupAliased(): int
+{
+    return 5;
+}
+
+function mixedGroup(): int
+{
+    return 6;
+}
+
 function callInNs(): int
 {
     $a = \Shop\FuncNames\onlyQualified();

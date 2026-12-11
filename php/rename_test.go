@@ -16,24 +16,26 @@ import (
 )
 
 const (
-	renAliased      = "src/App/Aliased.php"
-	renConflicts    = "src/App/Conflicts.php"
-	renUsage        = "src/App/Usage.php"
-	renAnon         = "src/Shop/AnonFamily.php"
-	renCart         = "src/Shop/Cart.php"
-	renPriced       = "src/Shop/Contracts/Priced.php"
-	renOrder        = "src/Shop/Order.php"
-	renParams       = "src/Shop/Params.php"
-	renCaller       = "src/Shop/ParamsCaller.php"
-	renStrings      = "src/Shop/Strings.php"
-	renAuditable    = "src/Shop/Traits/Auditable.php"
-	renTraits       = "src/Shop/TraitsAdapt.php"
-	renHelpers      = "src/Shop/Util/helpers.php"
-	renVars         = "src/Shop/Vars.php"
-	renGlobal       = "src/global.php"
-	renGlobalParams = "src/global_params.php"
-	renFuncNames    = "src/Shop/FuncNames.php"
-	renFuncCaller   = "src/Shop/FuncNamesCaller.php"
+	renAliased        = "src/App/Aliased.php"
+	renConflicts      = "src/App/Conflicts.php"
+	renUsage          = "src/App/Usage.php"
+	renAnon           = "src/Shop/AnonFamily.php"
+	renCart           = "src/Shop/Cart.php"
+	renPriced         = "src/Shop/Contracts/Priced.php"
+	renOrder          = "src/Shop/Order.php"
+	renParams         = "src/Shop/Params.php"
+	renCaller         = "src/Shop/ParamsCaller.php"
+	renStrings        = "src/Shop/Strings.php"
+	renAuditable      = "src/Shop/Traits/Auditable.php"
+	renTraits         = "src/Shop/TraitsAdapt.php"
+	renHelpers        = "src/Shop/Util/helpers.php"
+	renVars           = "src/Shop/Vars.php"
+	renGlobal         = "src/global.php"
+	renGlobalParams   = "src/global_params.php"
+	renGlobalReadonly = "src/global_readonly.php"
+	renFuncNames      = "src/Shop/FuncNames.php"
+	renFuncNamesSub   = "src/Shop/FuncNamesSub.php"
+	renFuncCaller     = "src/Shop/FuncNamesCaller.php"
 )
 
 // identLocation is the location of the leading PHP identifier (without backslashes) of p.needle in p.file.
@@ -576,6 +578,30 @@ func TestRename(t *testing.T) {
 			checkUse:  place{renFuncNames, "readonly();\n    $b"},
 		},
 		{
+			name: "global function with leading-backslash use function to readonly",
+			at:   place{renGlobalReadonly, "globalLeadSlash(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renFuncCaller, "globalLeadSlash;\nuse function \\globalLeadSlash as"},
+				{renFuncCaller, "globalLeadSlash as gls;"},
+				{renFuncCaller, "globalLeadSlash() + gls();"},
+				{renGlobalReadonly, "globalLeadSlash(): int"},
+			},
+			checkDecl: place{renGlobalReadonly, "readonly(): int"},
+			checkUse:  place{renFuncCaller, "readonly() + gls();"},
+		},
+		{
+			name: "namespaced function with multi-segment group use to readonly",
+			at:   place{renFuncNamesSub, "subGrouped(): int"},
+			to:   "readonly",
+			edits: []place{
+				{renFuncCaller, "subGrouped as sg};"},
+				{renFuncNamesSub, "subGrouped(): int"},
+			},
+			checkDecl: place{renFuncNamesSub, "readonly(): int"},
+			checkUse:  place{renFuncCaller, "readonly as sg};"},
+		},
+		{
 			name:  "whitespace returns empty answer",
 			at:    place{renUsage, "\nfunction runApp"},
 			to:    "ignored",
@@ -785,6 +811,16 @@ func TestRenameRefusals(t *testing.T) {
 			"unqualified call would call global readonly() at " + formatLoc(identLocation(t, root, place{renFuncNames, "directUnqual();"}))},
 		{"namespaced function to readonly with imported unqualified call", place{renFuncNames, "importedUnqual(): int"}, "readonly",
 			"unqualified call would call global readonly() at " + formatLoc(identLocation(t, root, place{renFuncCaller, "importedUnqual();"}))},
+		{"global function to readonly with bare use function", place{renGlobalReadonly, "globalImported(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "globalImported;\n"}))},
+		{"global function to readonly with bare aliased use function", place{renGlobalReadonly, "globalAliased(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "globalAliased as ga;"}))},
+		{"namespaced function to readonly with group use function", place{renFuncNames, "groupImported(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "groupImported, groupAliased"}))},
+		{"namespaced function to readonly with aliased group use function", place{renFuncNames, "groupAliased(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "groupAliased as gga"}))},
+		{"namespaced function to readonly with mixed group use function", place{renFuncNames, "mixedGroup(): int"}, "readonly",
+			"cannot import readonly in use statement at " + formatLoc(identLocation(t, root, place{renFuncCaller, "mixedGroup};"}))},
 		{"true reserved for const", place{renHelpers, "TAX_RATE = 20"}, "true", `"true" is a reserved name for const`},
 		{"class reserved for class const", place{renCart, "DEFAULT_QTY = 1"}, "class", `"class" is a reserved name for classconst`},
 		{"class FQN conflict in namespace (case-insensitive)", place{renCart, "Cart extends BaseCart"}, "specialcart",
