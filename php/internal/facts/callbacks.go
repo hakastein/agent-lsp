@@ -155,8 +155,8 @@ func (c *collector) declParams(params []ast.Vertex, pd *parsedDoc, at int) []Par
 
 // paramCallableMask returns the callback forms (CallableString / CallableArray) that a parameter guarantees to treat
 // as callable: a candidate form is accepted only when the type does not accept string (or array) outside callable.
-// When PHPDoc mentions unqualified `scalar` in a namespace without `use`, CallableString is conditional on `<ns>\Scalar`
-// being declared and returned as condKey instead of in mask.
+// When PHPDoc mentions unqualified `scalar` in a namespace without `use`, CallableString is conditional on
+// `<ns>\Scalar` being declared and returned as condKey instead of in mask.
 func (c *collector) paramCallableMask(native ast.Vertex, doc string, at int) (mask int, condKey string) {
 	hasCall, plainStr, plainArr, untyped := nativeCallableInfo(native)
 	nativeMask := CallableNone
