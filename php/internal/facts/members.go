@@ -131,11 +131,12 @@ const (
 
 // Level is one closure or arrow function enclosing a place, innermost first: how it can run.
 type Level struct {
-	Static  bool   // `static function` / `static fn`: no $this
-	Arg     *Guard // passed as an argument of a call: `@param-closure-this` of the parameter, checked at query time
-	Binds   []Bind // visible rebindings of this literal
-	Lexical bool   // with Binds: the literal also runs as written (its variable has other uses)
-	Unknown bool   // a rebinding is visible but the literal it rebinds is not provable
+	Static  bool    // `static function` / `static fn`: no $this
+	Arg     *Guard  // passed as an argument of a call: `@param-closure-this` of the parameter, checked at query time
+	Binds   []Bind  // visible rebindings of this literal
+	Guards  []Guard // pass-by-reference guards on the variable holding this literal when Binds is non-empty
+	Lexical bool    // with Binds: the literal also runs as written (its variable has other uses)
+	Unknown bool    // a rebinding is visible but the literal it rebinds is not provable
 }
 
 // Bind is a visible rebinding: Closure::bind(lit, …), lit->bindTo(…), lit->call(…), or the same on a variable
@@ -218,6 +219,13 @@ func (lv Level) String() string {
 	for _, b := range lv.Binds {
 		sb.WriteString(b.String())
 	}
+	for _, g := range lv.Guards {
+		if gs := g.String(); gs != "" {
+			sb.WriteString("g(")
+			sb.WriteString(gs)
+			sb.WriteByte(')')
+		}
+	}
 	return sb.String()
 }
 
@@ -249,6 +257,17 @@ func parseLevel(s string) Level {
 			if i+1 < len(s) && s[i+1] == '(' {
 				if close := matchBracketFwd(s[i+1:], '(', ')'); close > 0 {
 					lv.Binds = append(lv.Binds, parseBind(s[i+2:i+1+close]))
+					i += close + 2
+					continue
+				}
+			}
+			i++
+		case 'g':
+			if i+1 < len(s) && s[i+1] == '(' {
+				if close := matchBracketFwd(s[i+1:], '(', ')'); close > 0 {
+					if g, ok := parseGuard(s[i+2 : i+1+close]); ok {
+						lv.Guards = append(lv.Guards, g)
+					}
 					i += close + 2
 					continue
 				}
@@ -813,14 +832,78 @@ func (c *collector) parseMethodBind(method string, args []ast.Vertex) rawBind {
 	return rawBind{thisR: thisR, noThis: noThis, scopeR: scopeR, keep: keep, noScope: noScope}
 }
 
+func bindClosureArg(args []ast.Vertex) ast.Vertex {
+	spread := false
+	for i, a := range args {
+		arg, ok := a.(*ast.Argument)
+		if !ok {
+			continue
+		}
+		if arg.VariadicTkn != nil {
+			spread = true
+			continue
+		}
+		if arg.Name != nil {
+			if identName(arg.Name) == "closure" {
+				return arg.Expr
+			}
+			continue
+		}
+		if !spread && i == 0 {
+			return arg.Expr
+		}
+	}
+	return nil
+}
+
+// rebindChainRoot unwraps nested Closure::bind(...) and ->bindTo(...) calls to find the underlying closure literal or
+// variable. chained is true when at least one bind or bindTo call was unwrapped.
+func (c *collector) rebindChainRoot(e ast.Vertex) (ast.Vertex, bool) {
+	chained := false
+	for {
+		e = unbracket(e)
+		switch n := e.(type) {
+		case *ast.ExprMethodCall:
+			if Fold(identName(n.Method)) == "bindto" {
+				e = n.Var
+				chained = true
+				continue
+			}
+		case *ast.ExprNullsafeMethodCall:
+			if Fold(identName(n.Method)) == "bindto" {
+				e = n.Var
+				chained = true
+				continue
+			}
+		case *ast.ExprStaticCall:
+			if Fold(identName(n.Call)) == "bind" && c.classKeyOf(n.Class, n.Position) == classKey("Closure") {
+				if ce := bindClosureArg(n.Args); ce != nil {
+					e = ce
+					chained = true
+					continue
+				}
+			}
+		}
+		return e, chained
+	}
+}
+
 func (c *collector) recordClosureRebind(call ast.Vertex, target ast.Vertex, rb rawBind) {
-	e := unbracket(target)
+	e, chained := c.rebindChainRoot(target)
+	if chained {
+		rb = rawBind{unknown: true}
+	}
 	switch e.(type) {
 	case *ast.ExprClosure, *ast.ExprArrowFunction:
+		if existing, ok := c.closureBind[e]; ok && existing.unknown {
+			return
+		}
 		c.closureBind[e] = rb
 	case *ast.ExprVariable:
 		if v := variable(e); v != "" && !superglobals[v] {
-			c.ignoreVarRead[e] = true
+			if !chained {
+				c.ignoreVarRead[e] = true
+			}
 			c.event(call, event{kind: closureRebind, name: v, bind: rb})
 		}
 	}

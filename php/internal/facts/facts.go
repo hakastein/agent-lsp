@@ -207,7 +207,8 @@ type event struct {
 	r       recv       // write/catchBind/varHint: what the variable gets
 	guard   rawGuard   // pass: the call and argument through which the variable was passed
 	bind    rawBind    // closureRebind: visible rebinding applied to the variable
-	closure ast.Vertex // closureWrite: closure or arrow-function literal assigned to the variable
+	closure ast.Vertex // closureWrite/closureDerived: closure or arrow-function literal
+	srcVar  string     // closureDerived: variable from which name was copied or rebound
 }
 
 type rawGuard struct {
@@ -220,16 +221,17 @@ type rawGuard struct {
 type eventKind int
 
 const (
-	write         eventKind = iota // the variable gets a known receiver
-	spoil                          // the variable gets something else or may be rebound
-	refSpoil                       // the variable is bound by reference (&, global, static, use (&...))
-	pass                           // the variable was passed as a call argument: valid unless parameter is by-reference
-	dynamic                        // any variable of the scope may be rebound
-	catchBind                      // catch (T $e) { ... }: scoped to the catch block
-	varHint                        // inline /** @var T $z */ before a statement: scoped to the block
-	closureWrite                   // the variable is assigned a closure or arrow-function literal
-	closureRebind                  // the variable is visibly rebound via Closure::bind / ->bindTo / ->call
-	varRead                        // any other read of the variable in its scope
+	write          eventKind = iota // the variable gets a known receiver
+	spoil                           // the variable gets something else or may be rebound
+	refSpoil                        // the variable is bound by reference (&, global, static, use (&...))
+	pass                            // the variable was passed as a call argument: valid unless parameter is by-reference
+	dynamic                         // any variable of the scope may be rebound
+	catchBind                       // catch (T $e) { ... }: scoped to the catch block
+	varHint                         // inline /** @var T $z */ before a statement: scoped to the block
+	closureWrite                    // the variable is assigned a closure or arrow-function literal
+	closureRebind                   // the variable is visibly rebound via Closure::bind / ->bindTo / ->call
+	closureDerived                  // the variable is assigned a copy or rebind result of a closure literal or variable
+	varRead                         // any other read of the variable in its scope
 )
 
 func (c *collector) facts() Facts {
@@ -338,6 +340,7 @@ func (c *collector) flow() *flow {
 			if u.byRef {
 				s.parent.spoilRef(u.name, s.start)
 				s.spoilRef(u.name, s.start)
+				s.refImports[u.name] = true
 			} else {
 				s.imports[u.name] = true
 				s.parent.markRead(u.name)
@@ -369,17 +372,36 @@ func (c *collector) flow() *flow {
 			}
 		case closureRebind:
 			s.closureRebind(e.name, e.bind)
+		case closureDerived:
+			if e.closure != nil {
+				if cs := c.closureScopes[e.closure]; cs != nil {
+					s.closureDerivedLiteral(e.name, cs)
+				}
+			} else if e.srcVar != "" {
+				s.closureDerivedVar(e.name, e.srcVar)
+			}
 		case varRead:
 			s.markRead(e.name)
 		}
 	}
-	for i := len(scopes) - 1; i >= 1; i-- {
+	// Walk innermost to outermost: propagate derived-variable rebinds within each scope, and propagate reads and
+	// rebindings of captured variables from closures and arrow functions up to their enclosing scope.
+	for i := len(scopes) - 1; i >= 0; i-- {
 		s := scopes[i]
-		if !s.arrow || s.parent == nil {
+		s.propagateDerivedRebinds()
+		if !s.closure || s.parent == nil {
 			continue
 		}
 		for name, b := range s.vars {
-			if b.hasOtherRead && len(b.writePos) == 0 && !b.ref {
+			captured := (s.arrow && len(b.writePos) == 0 && !b.ref) || s.imports[name] || s.refImports[name]
+			if !captured {
+				continue
+			}
+			if b.hasOtherRead {
+				s.parent.markRead(name)
+			}
+			if len(b.rebinds) > 0 {
+				s.parent.closureRebind(name, rawBind{unknown: true})
 				s.parent.markRead(name)
 			}
 		}
@@ -418,6 +440,9 @@ func (c *collector) flow() *flow {
 				} else {
 					cs.rawBinds = append(cs.rawBinds, rb)
 				}
+			}
+			if len(b.guards) > 0 {
+				cs.bindGuards = append(cs.bindGuards, b.guards...)
 			}
 			if b.hasOtherRead {
 				cs.lexical = true
@@ -476,6 +501,21 @@ func (f *flow) levelsAt(at int) []Level {
 						b.Scope = f.final(rb.scopeR)
 					}
 					lv.Binds = append(lv.Binds, b)
+				}
+				if !lv.Unknown && len(s.bindGuards) > 0 {
+					for _, rg := range s.bindGuards {
+						callee, ok := f.callee(rg.callee)
+						if !ok {
+							lv.Unknown = true
+							lv.Binds = nil
+							lv.Guards = nil
+							break
+						}
+						g := Guard{Callee: callee, ArgPos: rg.argPos, ArgName: rg.argName}
+						if !hasGuard(lv.Guards, g) {
+							lv.Guards = append(lv.Guards, g)
+						}
+					}
 				}
 			} else if s.closureArg != nil {
 				if callee, ok := f.callee(s.closureArg.callee); ok {
@@ -898,7 +938,7 @@ func (c *collector) ExprArrowFunction(n *ast.ExprArrowFunction) {
 
 func (c *collector) ExprClosure(n *ast.ExprClosure) {
 	c.collectDoc(n, true)
-	s := &scope{imports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
+	s := &scope{imports: map[string]bool{}, refImports: map[string]bool{}, closure: true, staticClosure: n.StaticTkn != nil}
 	if rb, ok := c.closureBind[n]; ok {
 		if rb.unknown {
 			s.unknown = true
@@ -940,6 +980,20 @@ func (c *collector) ExprAssign(n *ast.ExprAssign) {
 	switch rhs := unbracket(n.Expr).(type) {
 	case *ast.ExprClosure, *ast.ExprArrowFunction:
 		c.event(n, event{kind: closureWrite, name: name, closure: rhs})
+	default:
+		root, chained := c.rebindChainRoot(rhs)
+		if chained {
+			switch root.(type) {
+			case *ast.ExprClosure, *ast.ExprArrowFunction:
+				c.event(n, event{kind: closureDerived, name: name, closure: root})
+			case *ast.ExprVariable:
+				if v := variable(root); v != "" && !superglobals[v] {
+					c.event(n, event{kind: closureDerived, name: name, srcVar: v})
+				}
+			}
+		} else if v := variable(rhs); v != "" && !superglobals[v] {
+			c.event(n, event{kind: closureDerived, name: name, srcVar: v})
+		}
 	}
 	r := c.recv(n.Expr)
 	// `/** @var T $x */` or `/** @var T */` right before the assignment states what it gives.
@@ -1318,10 +1372,12 @@ type scope struct {
 	staticClosure bool            // `static function` / `static fn`: no `$this`
 	closureArg    *rawGuard       // non-nil when directly passed as an argument to a known call
 	rawBinds      []rawBind       // visible rebindings of this closure literal
+	bindGuards    []rawGuard      // pass-by-reference guards on the variable holding this literal when rawBinds is non-empty
 	lexical       bool            // with rawBinds: the literal also runs as written (its variable has other uses)
 	unknown       bool            // a rebinding is visible but the literal it rebinds is not provable
 	uses          []closureUse    // a closure's `use` list
 	imports       map[string]bool // a closure sees the variables of its parent it imports by value with `use`
+	refImports    map[string]bool // variables imported by reference with `use (&...)`
 	dynamic       bool            // something in the scope may write any of its variables
 	vars          map[string]*binding
 	catches       []scopedBind
@@ -1342,16 +1398,18 @@ type scopedBind struct {
 
 // binding is what the scope's writes say about a variable.
 type binding struct {
-	writes        []recv
-	writePos      []int      // start offset of every write or spoil in this scope
-	guards        []rawGuard // calls that received the variable as an argument
-	closureWrites []*scope   // closure/arrow-function literals assigned to this variable in this scope
-	rebinds       []rawBind  // visible rebindings on this variable in this scope
-	hasOtherRead  bool       // variable is read in this scope outside write targets and rebind targets
-	first         int        // the start of the first write
-	after         int        // the variable holds what its writes give only after this byte offset: the end of the first write
-	bad           bool       // some write gives an unknown receiver, or the variable may be rebound
-	ref           bool       // bound by reference (`&`, `global`, `static`, `use (&...)`): disables catch and `@var` hints too
+	writes          []recv
+	writePos        []int      // start offset of every write or spoil in this scope
+	guards          []rawGuard // calls that received the variable as an argument
+	closureWrites   []*scope   // closure/arrow-function literals assigned to this variable in this scope
+	rebinds         []rawBind  // visible rebindings on this variable in this scope
+	derivedClosures []*scope   // closure literals whose rebind result was assigned to this variable
+	derivedVars     []string   // variables copied or rebound into this variable
+	hasOtherRead    bool       // variable is read in this scope outside write targets and rebind targets
+	first           int        // the start of the first write
+	after           int        // the variable holds what its writes give only after this byte offset: the end of the first write
+	bad             bool       // some write gives an unknown receiver, or the variable may be rebound
+	ref             bool       // bound by reference (`&`, `global`, `static`, `use (&...)`): disables catch and `@var` hints too
 }
 
 func (s *scope) closureWrite(name string, cs *scope) {
@@ -1368,6 +1426,55 @@ func (s *scope) closureRebind(name string, rb rawBind) {
 	}
 	b := s.binding(name)
 	b.rebinds = append(b.rebinds, rb)
+}
+
+func (s *scope) closureDerivedLiteral(name string, cs *scope) {
+	if name == "" {
+		return
+	}
+	b := s.binding(name)
+	b.derivedClosures = append(b.derivedClosures, cs)
+}
+
+func (s *scope) closureDerivedVar(name, src string) {
+	if name == "" || src == "" || name == src {
+		return
+	}
+	b := s.binding(name)
+	if !slices.Contains(b.derivedVars, src) {
+		b.derivedVars = append(b.derivedVars, src)
+	}
+}
+
+// propagateDerivedRebinds marks any closure literal or source variable whose rebound copy or alias is visibly rebound
+// in this scope as having an unknown rebinding.
+func (s *scope) propagateDerivedRebinds() {
+	var queue []string
+	seen := map[string]bool{}
+	for name, b := range s.vars {
+		if len(b.rebinds) > 0 && (len(b.derivedClosures) > 0 || len(b.derivedVars) > 0) {
+			queue = append(queue, name)
+			seen[name] = true
+		}
+	}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		b := s.vars[name]
+		if b == nil {
+			continue
+		}
+		for _, cs := range b.derivedClosures {
+			cs.unknown = true
+		}
+		for _, src := range b.derivedVars {
+			s.closureRebind(src, rawBind{unknown: true})
+			if !seen[src] {
+				seen[src] = true
+				queue = append(queue, src)
+			}
+		}
+	}
 }
 
 func (s *scope) markRead(name string) {

@@ -150,5 +150,56 @@ class RebindA
                 $_ = self::N; // rebind-nested-static-class
             }, null, static::class);
         }, new RebindC(), RebindB::class);
+
+        \Closure::bind(function () {
+            return self::N; // rebind-chain-bind-call
+        }, null, RebindB::class)->call(new RebindC());
+
+        $ch = function () {
+            return self::N; // rebind-chain-var-call
+        };
+        $gCh = $ch->bindTo(null, RebindB::class);
+        $gCh->call(new RebindC());
+
+        $ar = function () {
+            return self::N; // rebind-arrow-rebind
+        };
+        $h = $ar->bindTo(null, RebindB::class);
+        $h();
+        $k = fn () => $ar->call(new RebindC());
+        $k();
+
+        $arRead = function () {
+            return self::N; // rebind-arrow-read
+        };
+        $hRead = $arRead->bindTo(null, RebindB::class);
+        $hRead();
+        $kRead = fn () => $arRead();
+        $kRead();
+
+        $u = function () {
+            return self::N; // rebind-use-val
+        };
+        (function () use ($u) {
+            $u->call(new RebindC());
+        })();
+
+        $uRef = function () {
+            return self::N; // rebind-use-ref
+        };
+        (function () use (&$uRef) {
+            $uRef->call(new RebindC());
+        })();
+
+        $swapped = function () {
+            return self::N; // rebind-byref-swap
+        };
+        $swapped->bindTo(null, RebindB::class);
+        swapRebindClosure($swapped);
+        $swapped->call(new RebindC());
     }
+}
+
+function swapRebindClosure(\Closure &$f): void
+{
 }

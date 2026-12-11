@@ -757,6 +757,21 @@ func (r *resolver) closureContext(at place, levels []facts.Level, lexical string
 				ctx = closureCtx{}
 			}
 		case len(lv.Binds) > 0:
+			guardsOK := true
+			for _, g := range lv.Guards {
+				if !r.guardOK(at, g) {
+					guardsOK = false
+					break
+				}
+			}
+			if !guardsOK {
+				if lv.Static {
+					ctx = closureCtx{thisOK: true}
+				} else {
+					ctx = closureCtx{}
+				}
+				continue
+			}
 			var nextThis, nextScopes, nextStatic []string
 			nextThisOK, nextScopeOK, nextStaticOK := true, true, true
 			if lv.Lexical {

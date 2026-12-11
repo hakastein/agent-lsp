@@ -270,15 +270,17 @@ through its receiver:
   variables, passed to unresolved callees, or wrapped in `Closure::fromCallable`; a `static` closure has no `$this`
   while keeping the class scope). Visible rebindings are `Closure::bind(lit, ...)`, `lit->bindTo(...)`, and
   `lit->call(...)` (also `?->`, with positional or named arguments) on a closure/arrow-function literal or on a
-  variable whose only write in the body is that literal (with no `&`, `global`, `static`, `use (&...)` or dynamic scope;
-  any other read of the variable unions the rebindings with the enclosing scope; argument unpacking `...$a` or an
-  unprovable variable leaves `$this` and the scope unknown). In a rebinding, `$this` is `newThis` (`null` or a `static`
-  closure has no `$this`) and the class scope is `newScope` (`X::class`, a class-name string, or the declared class of
-  an object without subtypes; omitted or `'static'` keeps the enclosing scope; `null` removes the class scope; `call`
-  uses the declared class of `newThis`). A closure passed to a parameter declaring `@param-closure-this` takes `$this`
-  and `static` from that tag while its class scope (`self`, `parent`, and `private` visibility) is unknown. `clone $c`
-  takes the receiver of `$c`; an anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`,
-  `Foo::{$n}`) give nothing.
+  variable whose only write in the body is that literal (with no `&`, `global`, `static`, `use (&...)`, by-reference
+  call argument, or dynamic scope; any other read of the variable, including in an arrow function, unions the
+  rebindings with the enclosing scope; rebinding the result of a rebinding, rebinding a variable captured via `use` or
+  an arrow function, argument unpacking `...$a`, or an unprovable variable leaves `$this` and the scope unknown). In a
+  rebinding, `$this` is `newThis` (`null` or a `static` closure has no `$this`) and the class scope is `newScope`
+  (`X::class`, a class-name string, or the declared class of an object without subtypes; omitted or `'static'` keeps
+  the enclosing scope; `null` removes the class scope; `call` uses the declared class of `newThis`). A closure passed
+  to a parameter declaring `@param-closure-this` takes `$this` and `static` from that tag while its class scope
+  (`self`, `parent`, and `private` visibility) is unknown. A closure or arrow-function literal is itself a receiver of
+  class `Closure`, so `->call` and `->bindTo` resolve to `Closure` methods. `clone $c` takes the receiver of `$c`; an
+  anonymous class and a dynamic class or member name (`$x->$m()`, `Foo::$m()`, `Foo::{$n}`) give nothing.
 - A function call (`helper()->add()`): takes the return type of the function (with namespace fallback).
 - A chain: `->add()` and `::create()` take the return type of the method, `->items` and `::$count` the type of the
   property, `::CASE` the type of the class constant or enum case (enums implicitly implement `UnitEnum` /
@@ -326,16 +328,16 @@ through its receiver:
   class first). A private member resolves only from the scope of its declaring class-like (for a trait, also from the
   class using the trait), otherwise lookup skips it and continues; a PHPDoc reference `Foo::m()` names own and trait
   private members of `Foo` from any scope. Inside a closure whose runtime class scope is unknown or ambiguous — passed
-  to a callee parameter declaring `@param-closure-this`, with an unresolved scope argument, with argument unpacking or an
-  unprovable variable on a visible rebinding, or with multiple class scopes — a private member does not resolve on any
-  receiver. Concrete declarations take
-  precedence over abstract ones (an abstract trait method does not hide an inherited concrete method, and a class's own
-  abstract method is not hidden by an interface method). When the receiver's class equals the access's class scope and
-  the access's file declares that key, lookup reads that file's declaration (unless the file itself declares differing
-  hierarchies); parent and trait lookups stay by key. For any other receiver, when a key has several declarations across
-  the root, `vendor/` and stubs whose return/member types or hierarchies differ, the receiver is unknown; identical
-  declarations resolve as one. The lookup runs at the question over the declarations of the root, `vendor/` and the
-  stubs, so an edit of a parent changes the answer without parsing its subclasses.
+  to a callee parameter declaring `@param-closure-this`, with an unresolved scope argument, with argument unpacking,
+  rebinding of a rebinding result or captured variable, or an unprovable variable on a visible rebinding, or with
+  multiple class scopes — a private member does not resolve on any receiver. Concrete declarations take precedence over
+  abstract ones (an abstract trait method does not hide an inherited concrete method, and a class's own abstract method
+  is not hidden by an interface method). When the receiver's class equals the access's class scope and the access's file
+  declares that key, lookup reads that file's declaration (unless the file itself declares differing hierarchies);
+  parent and trait lookups stay by key. For any other receiver, when a key has several declarations across the root,
+  `vendor/` and stubs whose return/member types or hierarchies differ, the receiver is unknown; identical declarations
+  resolve as one. The lookup runs at the question over the declarations of the root, `vendor/` and the stubs, so an edit
+  of a parent changes the answer without parsing its subclasses.
 - String literals are resolved only as callbacks or in `method_exists`/`property_exists`:
   - an argument of a call whose resolved parameter accepts a callable of that form (string or array) without accepting
     plain `string` (for strings) or `array`/`iterable` (for arrays) outside `callable` (native `callable`, `?callable`,
@@ -350,9 +352,8 @@ through its receiver:
     regardless of caller scope, never inherited private members. `property_exists` on an object expression also
     matches an inherited private property from inside the class that declares it.
 - Not followed: `foreach` and array element types, `@property`, `@method`, `@mixin`, `@template`, narrowing by
-  `instanceof`, `self`/`static` in PHPDoc or parameter types of a rebound closure, `instanceof self`, rebinding a
-  closure from another body (e.g. via `use ($fn)`), `$x::bind(...)` with a class in a variable, `new Cart()` as a use
-  of `Cart::__construct`, and strings outside callbacks.
+  `instanceof`, `self`/`static` in PHPDoc or parameter types of a rebound closure, `instanceof self`, `$x::bind(...)`
+  with a class in a variable, `new Cart()` as a use of `Cart::__construct`, and strings outside callbacks.
 
 These rules are recorded in [ADR 0001](docs/adr/0001-workspace-index-on-disk.md) (in Russian).
 

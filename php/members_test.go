@@ -411,6 +411,14 @@ func TestMemberDefinition(t *testing.T) {
 			[]string{"root src/rebind.php:13:21 secret"}},
 		{"#74 self::N in nested Closure::bind(null, static::class) resolves outer $this C::N", place{"src/rebind.php", "N; // rebind-nested-static-class"},
 			[]string{"root src/rebind.php:23:18 N"}},
+		{"#74 self::N in Closure::bind(...)->call(...) chained rebind is empty", place{"src/rebind.php", "N; // rebind-chain-bind-call"}, nil},
+		{"#74 self::N in $g = $fn->bindTo(...); $g->call(...) chained rebind is empty", place{"src/rebind.php", "N; // rebind-chain-var-call"}, nil},
+		{"#74 self::N in variable rebound inside arrow function is empty", place{"src/rebind.php", "N; // rebind-arrow-rebind"}, nil},
+		{"#74 self::N in variable read inside arrow function unions outer and bound scope", place{"src/rebind.php", "N; // rebind-arrow-read"},
+			[]string{"root src/rebind.php:33:18 N", "root src/rebind.php:12:18 N"}},
+		{"#74 self::N in variable captured by use ($u) and rebound inside closure is empty", place{"src/rebind.php", "N; // rebind-use-val"}, nil},
+		{"#74 self::N in variable captured by use (&$u) and rebound inside closure is empty", place{"src/rebind.php", "N; // rebind-use-ref"}, nil},
+		{"#74 self::N in rebound variable passed to by-ref parameter is empty", place{"src/rebind.php", "N; // rebind-byref-swap"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
