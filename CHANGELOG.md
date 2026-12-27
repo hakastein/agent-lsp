@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.22.1
+
+- Форки в `replace` названы по версиям: `github.com/hakastein/php-parser v0.8.3-hakastein.1` и
+  `github.com/hakastein/go-git/v6 v6.0.0-hakastein.1`; модуль-потребитель повторяет эти строки (#81).
+
 ## v0.22.0
 
 - PHP: `php.Options{Autoload, Tests}` — каталоги собственного автозагрузчика проекта и тестового кода, которые из
